@@ -11,6 +11,7 @@ terminated.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import signal
@@ -27,6 +28,7 @@ from mathmind.core.config import get_settings
 from mathmind.core.errors import CancelledError
 from mathmind.core.reproducibility import (
     build_execution_environment,
+    probe_mathlib_available,
     resolve_lake_executable,
     resolve_lean_executable,
     utc_now_iso,
@@ -41,6 +43,19 @@ ALLOWED_STANDARD_AXIOMS: frozenset[str] = frozenset(
 
 ALLOWED_IMPORT_ROOTS: frozenset[str] = frozenset({"Init", "Std", "MathMindLean"})
 
+# Mathlib modules that are pure mathematical data/algebra/logic libraries.  They
+# are accepted only when Mathlib is actually available in the Lean workspace;
+# Mathlib.Tactic (and everything metaprogramming-related) stays blocked because
+# it would let submitted source install tactics, macros and elaborators.
+ALLOWED_MATHLIB_MODULE_PREFIXES: tuple[str, ...] = (
+    "Mathlib.Data",
+    "Mathlib.Algebra",
+    "Mathlib.NumberTheory",
+    "Mathlib.Logic",
+)
+
+_LOGGER = logging.getLogger(__name__)
+
 # Upper bounds applied to each Lean subprocess (output bytes / job memory / poll).
 MAX_LEAN_OUTPUT_BYTES: int = 262_144
 MAX_LEAN_MEMORY_MB: int = 2048
@@ -48,6 +63,14 @@ _LEAN_POLL_INTERVAL_S: float = 0.02
 # Cancellation is polled at this cadence while Lean runs (matches the
 # CancellationToken persisted-status throttle in core/cancellation.py).
 _LEAN_CANCELLATION_POLL_S: float = 0.05
+
+# A Lean process tree terminated through the Win32 Job Object can keep its
+# ``.lean`` file handles open for a short, load-dependent interval after the
+# tree is killed.  Cleanup therefore retries with bounded exponential backoff
+# instead of a fixed handful of attempts.
+_TEMP_FILE_CLEANUP_TIMEOUT_S: float = 10.0
+_TEMP_FILE_CLEANUP_INITIAL_DELAY_S: float = 0.02
+_TEMP_FILE_CLEANUP_MAX_DELAY_S: float = 0.25
 
 # Admission control: at most this many Lean verifications run at once.  The
 # cap is configurable through MATHMIND_MAX_CONCURRENT_LEAN (default 4).
@@ -360,6 +383,25 @@ def _extract_import_modules(lean_source: str) -> list[str]:
     return modules
 
 
+def _is_allowed_import(module_name: str) -> bool:
+    """Return True when ``module_name`` is an accepted import for submitted source.
+
+    ``Init``/``Std``/``MathMindLean`` are always accepted.  A small allowlist of
+    purely mathematical Mathlib modules is accepted only when Mathlib is really
+    available in the Lean workspace; ``Mathlib.Tactic`` and other
+    metaprogramming modules never match the allowlist and stay rejected.
+    """
+    root = module_name.split(".", 1)[0]
+    if root in ALLOWED_IMPORT_ROOTS:
+        return True
+    if root != "Mathlib" or not probe_mathlib_available():
+        return False
+    return any(
+        module_name == prefix or module_name.startswith(f"{prefix}.")
+        for prefix in ALLOWED_MATHLIB_MODULE_PREFIXES
+    )
+
+
 def scan_forbidden_constructs(lean_source: str) -> tuple[bool, list[str]]:
     """Stage 1: comment/literal-aware scan for forbidden Lean constructs and imports."""
     stripped = _mask_lean_literals(strip_lean_comments(lean_source))
@@ -389,8 +431,7 @@ def scan_forbidden_constructs(lean_source: str) -> tuple[bool, list[str]]:
 
     # Import check: ``import`` may be followed by a newline before the module.
     for module_name in _extract_import_modules(lean_source):
-        root = module_name.split(".", 1)[0]
-        if root not in ALLOWED_IMPORT_ROOTS:
+        if not _is_allowed_import(module_name):
             tag = f"unauthorized_import:{module_name}"
             if tag not in found:
                 found.append(tag)
@@ -652,6 +693,35 @@ def _terminate_lean_process_tree(
         pass
 
 
+def _remove_temporary_files(paths: list[Path]) -> None:
+    """Delete per-run Lean temp files, retrying past Windows sharing violations.
+
+    After the process tree is terminated the just-killed Lean children can keep
+    the ``.lean`` file open for a short while.  ``unlink`` is retried with
+    bounded exponential backoff until each file is gone or the deadline
+    expires; a file that still cannot be removed is logged rather than silently
+    leaked.
+    """
+    for path in paths:
+        deadline = time.monotonic() + _TEMP_FILE_CLEANUP_TIMEOUT_S
+        delay = _TEMP_FILE_CLEANUP_INITIAL_DELAY_S
+        while True:
+            try:
+                path.unlink(missing_ok=True)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    _LOGGER.warning(
+                        "Could not remove temporary Lean file %s within %.1fs: %s",
+                        path,
+                        _TEMP_FILE_CLEANUP_TIMEOUT_S,
+                        exc,
+                    )
+                    break
+                time.sleep(delay)
+                delay = min(delay * 2, _TEMP_FILE_CLEANUP_MAX_DELAY_S)
+
+
 _LEAN_SEMAPHORE_LOCK = threading.Lock()
 _LEAN_SEMAPHORE: threading.BoundedSemaphore | None = None
 _LEAN_SEMAPHORE_LIMIT: int | None = None
@@ -734,8 +804,14 @@ def _run_lean_process(
             stderr=subprocess.PIPE,
             start_new_session=(os.name != "nt"),
         )
-        if job is not None:
-            job.assign_pid(proc.pid)
+        if job is not None and not job.assign_pid(proc.pid):
+            # Without the Job Object assignment the memory cap and whole-tree
+            # termination are silently absent for this run (C2T-10).
+            _LOGGER.warning(
+                "Failed to assign Lean process %s to the Win32 Job Object; "
+                "memory cap and job-wide termination are not enforced for this run.",
+                proc.pid,
+            )
         drainer = _PipeDrainer(
             proc.stdout,
             proc.stderr,
@@ -1234,18 +1310,29 @@ def verify_lean_code(
                 notation_sig = signatures[0]
 
         statement_matched = False
+        # A theorem of type `True` is only accepted against the literal claim
+        # `True` (C4T-02); it still cannot certify any substantive statement.
+        expected_is_true = expected_stmt.strip() == "True"
         if "ambiguous" not in (stdout + stderr).lower():
             if core_sig is not None and clean_sig is not None:
                 norm_core = normalize_lean_statement(core_sig)
                 norm_clean = normalize_lean_statement(clean_sig)
-                if norm_core != "True" and norm_core == norm_clean:
+                if norm_core == norm_clean and (
+                    norm_core != "True" or expected_is_true
+                ):
                     statement_matched = True
-            elif notation_sig is not None:
+            elif notation_sig is not None and clean_sig is not None:
                 # Fallback for statements that only elaborate against
                 # source-declared names: compare the notation-enabled print.
+                # It is only reached when the expected statement elaborated in
+                # the clean (imports-only) context (C4T-01): otherwise the name
+                # is defined by the submitted source itself and the textual
+                # match would certify an ambiguous claim.
                 norm_elab = normalize_lean_statement(notation_sig)
                 norm_expected = normalize_lean_statement(expected_stmt)
-                if norm_elab != "True" and norm_elab == norm_expected:
+                if norm_elab == norm_expected and (
+                    norm_elab != "True" or expected_is_true
+                ):
                     statement_matched = True
 
         verified = (
@@ -1278,14 +1365,6 @@ def verify_lean_code(
         return artifact
     finally:
         # Guaranteed cleanup: a just-killed Lean child may briefly keep the
-        # file open on Windows, so retry before giving up.
-        for created in created_files:
-            for attempt in range(10):
-                try:
-                    created.unlink(missing_ok=True)
-                    break
-                except OSError:
-                    if attempt == 9:
-                        break
-                    time.sleep(0.05)
+        # file open on Windows, so retry until the handle is released.
+        _remove_temporary_files(created_files)
         semaphore.release()
