@@ -1,0 +1,289 @@
+{
+  "seed_id": "prior_knowledge_seed",
+  "description": "General background mathematical lemmas (algebraic templates, recurrence schemas, invariant principles, abstract algebra theorems, Lean 4 core lemmas). Strictly disjoint by structural_fingerprint from public_core.json and synthetic_heldout.json.",
+  "items": [
+    {
+      "id": "seed_alg_square_sum",
+      "title": "Binomial Square Identity",
+      "domain": "algebra",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "(a + b)**2 = a**2 + 2*a*b + b**2",
+      "canonical_form": "seed_binomial_square: (a + b)**2 - a**2 - 2*a*b - b**2 = 0",
+      "structural_fingerprint": "a7c32f4143b9fb5f712fec74f3f9a51c28d7b609edf3f49d28a81090767d4066",
+      "payload": {
+        "hints": [
+          "expand polynomial",
+          "check zero boundary",
+          "check negative integers"
+        ],
+        "role": "background_identity"
+      }
+    },
+    {
+      "id": "seed_alg_diff_squares",
+      "title": "Difference of Squares Identity",
+      "domain": "algebra",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "a**2 - b**2 = (a - b)*(a + b)",
+      "canonical_form": "seed_diff_squares: a**2 - b**2 - (a - b)*(a + b) = 0",
+      "structural_fingerprint": "1e82eef9418e50d153d88126cb5b12583a3dcc357c4cb1e17222123fe1002394",
+      "payload": {
+        "hints": [
+          "factor difference of squares",
+          "polynomial identity"
+        ],
+        "role": "background_identity"
+      }
+    },
+    {
+      "id": "seed_alg_cube_sum",
+      "title": "Binomial Cube Expansion",
+      "domain": "algebra",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "(a + b)**3 = a**3 + 3*a**2*b + 3*a*b**2 + b**3",
+      "canonical_form": "seed_binomial_cube: (a + b)**3 - a**3 - 3*a**2*b - 3*a*b**2 - b**3 = 0",
+      "structural_fingerprint": "d2e780e10966b1cae3b58415c98dc57836ebe4222436bb45b02012de1a012a9e",
+      "payload": {
+        "hints": [
+          "expand cubic polynomial",
+          "symmetric elementary basis"
+        ],
+        "role": "background_identity"
+      }
+    },
+    {
+      "id": "seed_alg_arith_series",
+      "title": "Triangular Number Sum Formula",
+      "domain": "algebra",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "sum_{k=1}^n k = n*(n + 1)/2",
+      "canonical_form": "seed_triangular_sum: n*(n + 1)/2",
+      "structural_fingerprint": "c9a8d0f10ee3128d7a9653f79ef7f5a34d76d53a4bc86df48ad4bdad4d518c74",
+      "payload": {
+        "hints": [
+          "telescoping sum",
+          "finite differences"
+        ],
+        "role": "background_identity"
+      }
+    },
+    {
+      "id": "seed_alg_vieta_quadratic",
+      "title": "Vieta Quadratic Root Relations",
+      "domain": "algebra",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "(x - r1)*(x - r2) = x**2 - (r1 + r2)*x + r1*r2",
+      "canonical_form": "seed_vieta_quadratic: x**2 - (r1 + r2)*x + r1*r2",
+      "structural_fingerprint": "6d1960d7ee7ff6f24ca0255ebbd36facc89df53a205428b17c3ee904fc8217ad",
+      "payload": {
+        "hints": [
+          "symmetric polynomials",
+          "elementary symmetric functions"
+        ],
+        "role": "background_identity"
+      }
+    },
+    {
+      "id": "seed_rec_geometric",
+      "title": "Geometric Recurrence Schema",
+      "domain": "recurrence",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "a(n) = r * a(n - 1) implies a(n) = a(0) * r**n",
+      "canonical_form": "seed_geometric_recurrence: a(n) - r*a(n-1) = 0",
+      "structural_fingerprint": "a945fc58f6976b54ef65ce1ed343e0cc7697f269e1ce4cdc3977c54b70d9c258",
+      "payload": {
+        "hints": [
+          "characteristic root",
+          "generating function"
+        ],
+        "role": "background_recurrence"
+      }
+    },
+    {
+      "id": "seed_rec_companion",
+      "title": "Linear Recurrence Companion Matrix Principle",
+      "domain": "recurrence",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "Order-k constant-coefficient linear recurrence corresponds to k x k companion matrix shift operator",
+      "canonical_form": "seed_companion_matrix_principle",
+      "structural_fingerprint": "4b9caeac8b3dd9859b039179c175548f7c326e05b11094c778dea5d62b5643ae",
+      "payload": {
+        "hints": [
+          "Hankel matrix rank",
+          "characteristic polynomial"
+        ],
+        "role": "background_recurrence"
+      }
+    },
+    {
+      "id": "seed_inv_trace_similarity",
+      "title": "Matrix Trace Similarity Invariance",
+      "domain": "matrix",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "Trace(P * A * P^(-1)) = Trace(A) and det(P * A * P^(-1)) = det(A)",
+      "canonical_form": "seed_trace_det_similarity_invariance",
+      "structural_fingerprint": "6949d8c69a6854498bc6e01ad8d7492ce8fd06364c2b43065718aae8149d231a",
+      "payload": {
+        "hints": [
+          "trace",
+          "determinant",
+          "eigenvalues"
+        ],
+        "role": "background_invariant"
+      }
+    },
+    {
+      "id": "seed_inv_handshake",
+      "title": "Graph Handshaking Lemma",
+      "domain": "graph",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "Sum of vertex degrees equals 2 * |E| and is always even",
+      "canonical_form": "seed_graph_handshake_lemma",
+      "structural_fingerprint": "09f9b8a18d14081c651dff7c5a4eda679e5063b3dca3f468dd6de1d8954d5567",
+      "payload": {
+        "hints": [
+          "degree sum parity",
+          "bipartite odd cycle absence"
+        ],
+        "role": "background_invariant"
+      }
+    },
+    {
+      "id": "seed_inv_noether_conserved",
+      "title": "Discrete Transition Conservation Criterion",
+      "domain": "transition",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "Function I(x) is conserved under T iff I(T(x)) - I(x) = 0",
+      "canonical_form": "seed_transition_conservation_criterion",
+      "structural_fingerprint": "1960e3f5ca00cbac6964016fa259153979182cc59b378cb9f8a4e8ca20ff5ec8",
+      "payload": {
+        "hints": [
+          "linear nullspace",
+          "polynomial Vandermonde nullspace"
+        ],
+        "role": "background_invariant"
+      }
+    },
+    {
+      "id": "seed_false_boundary_rule",
+      "title": "Falsification Boundary & Sign Heuristic",
+      "domain": "integers",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "Always test boundary values 0, -1, 1, 2 and non-integer rationals when testing inequalities",
+      "canonical_form": "seed_falsification_boundary_heuristic",
+      "structural_fingerprint": "c43c4919072451c58a1704ae899609fcd69e2abd40452f276a8982e720b9b1dd",
+      "payload": {
+        "hints": [
+          "test x=0",
+          "test x=-1",
+          "test x=-2",
+          "test fractions"
+        ],
+        "boundary_probes": [
+          0,
+          -1,
+          1,
+          -2,
+          2
+        ],
+        "role": "background_heuristic"
+      }
+    },
+    {
+      "id": "seed_ana_cayley",
+      "title": "Cayley Group Representation Principle",
+      "domain": "analogy",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "Every finite group of order n is isomorphic to a subgroup of permutation matrices of order n",
+      "canonical_form": "seed_cayley_permutation_isomorphism",
+      "structural_fingerprint": "b2247e9d7e9cf40844e333eb05b70e6484766d94bdce13fa75a4838f6b7f02fc",
+      "payload": {
+        "hints": [
+          "Cayley table",
+          "permutation matrix"
+        ],
+        "role": "background_analogy"
+      }
+    },
+    {
+      "id": "seed_abs_mod_ring",
+      "title": "Modular Ring Zero-Divisor Criterion",
+      "domain": "algebra",
+      "tier": "CANDIDATE_KNOWLEDGE",
+      "verification_status": "CANDIDATE",
+      "statement_text": "Z/mZ is a field iff m is prime; composite m admits zero-divisors",
+      "canonical_form": "seed_modular_ring_prime_field_criterion",
+      "structural_fingerprint": "1f272d806ae7783da54de9943b243f466ca70939963d1f24a6ae2a45106eaeeb",
+      "payload": {
+        "hints": [
+          "zero divisors",
+          "composite modulus"
+        ],
+        "role": "background_abstraction"
+      }
+    },
+    {
+      "id": "seed_lean_add_zero",
+      "title": "MathMindLean.add_zero_right",
+      "domain": "lean4",
+      "tier": "VERIFIED_KNOWLEDGE",
+      "verification_status": "VERIFIED",
+      "statement_text": "theorem add_zero_right (n : Nat) : n + 0 = n",
+      "canonical_form": "seed_lean_add_zero_right",
+      "structural_fingerprint": "41475b1b2c4e189a723439c1c78a74ac2d842277bb4f8cf7002c01e49f7acf46",
+      "payload": {
+        "theorem_name": "MathMindLean.add_zero_right",
+        "expected_statement": "(n : Nat) : n + 0 = n",
+        "lean_source": "import MathMindLean.Basic\ntheorem seed_add_zero (n : Nat) : n + 0 = n := by\n  exact MathMindLean.add_zero_right n\n",
+        "verify_theorem_name": "seed_add_zero",
+        "role": "lean_core_lemma"
+      }
+    },
+    {
+      "id": "seed_lean_mul_comm",
+      "title": "MathMindLean.mul_comm_nat",
+      "domain": "lean4",
+      "tier": "VERIFIED_KNOWLEDGE",
+      "verification_status": "VERIFIED",
+      "statement_text": "theorem mul_comm_nat (a b : Nat) : a * b = b * a",
+      "canonical_form": "seed_lean_mul_comm_nat",
+      "structural_fingerprint": "5eb09a7b559878df830840f2f11b3f81fe7563f0cb7d86239bcce7639b137ca0",
+      "payload": {
+        "theorem_name": "MathMindLean.mul_comm_nat",
+        "expected_statement": "(a b : Nat) : a * b = b * a",
+        "lean_source": "import MathMindLean.Basic\ntheorem seed_mul_comm (a b : Nat) : a * b = b * a := by\n  exact MathMindLean.mul_comm_nat a b\n",
+        "verify_theorem_name": "seed_mul_comm",
+        "role": "lean_core_lemma"
+      }
+    },
+    {
+      "id": "seed_lean_add_assoc",
+      "title": "MathMindLean.add_assoc_nat",
+      "domain": "lean4",
+      "tier": "VERIFIED_KNOWLEDGE",
+      "verification_status": "VERIFIED",
+      "statement_text": "theorem add_assoc_nat (a b c : Nat) : (a + b) + c = a + (b + c)",
+      "canonical_form": "seed_lean_add_assoc_nat",
+      "structural_fingerprint": "e8a3e81c583eab22df92a1f2919efff6c4c26904b774fe41726109681017dc52",
+      "payload": {
+        "theorem_name": "MathMindLean.add_assoc_nat",
+        "expected_statement": "(a b c : Nat) : (a + b) + c = a + (b + c)",
+        "lean_source": "import MathMindLean.Basic\ntheorem seed_add_assoc (a b c : Nat) : (a + b) + c = a + (b + c) := by\n  exact MathMindLean.add_assoc_nat a b c\n",
+        "verify_theorem_name": "seed_add_assoc",
+        "role": "lean_core_lemma"
+      }
+    }
+  ]
+}

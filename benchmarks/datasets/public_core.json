@@ -1,0 +1,546 @@
+{
+  "dataset_id": "public_core",
+  "description": "Curated public mathematical reasoning benchmark suite (20 tasks across algebraic identities, linear recurrences, invariants, false conjectures, cross-domain analogies/abstractions, and Lean-4-verifiable Nat theorems).",
+  "tasks": [
+    {
+      "task_id": "pub_alg_01",
+      "dataset": "public_core",
+      "category": "algebraic_identity",
+      "domain": "equation",
+      "title": "Sum of Cubes Factorization Identity",
+      "problem": {
+        "expression": "(a + b)*(a**2 - a*b + b**2) = a**3 + b**3",
+        "domain": "equation"
+      },
+      "goal": "Verify sum-of-cubes identity and discover canonical/expanded representations.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "(a + b)*(a**2 - a*b + b**2) = a**3 + b**3",
+      "structural_fingerprint": "a1599e5aff40a42037a84bd0cb271302fe0777745f64675d313e6639ebd9f267",
+      "expected_keywords": [
+        "representation",
+        "expanded",
+        "0"
+      ],
+      "requires_operator": "search_representations",
+      "citation": "Euler, Elements of Algebra (1770), Part I, Sec. II"
+    },
+    {
+      "task_id": "pub_alg_02",
+      "dataset": "public_core",
+      "category": "algebraic_identity",
+      "domain": "equation",
+      "title": "Sophie Germain Quartic Factorization Identity",
+      "problem": {
+        "expression": "a**4 + 4*b**4 = (a**2 + 2*a*b + 2*b**2)*(a**2 - 2*a*b + 2*b**2)",
+        "domain": "equation"
+      },
+      "goal": "Verify Sophie Germain's quartic factorization and find alternative algebraic representations.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "a**4 + 4*b**4 = (a**2 + 2*a*b + 2*b**2)*(a**2 - 2*a*b + 2*b**2)",
+      "structural_fingerprint": "6d632b8509e5e390ebb81f1d00c1ace1da34abc7e043a15dd15695d30af60683",
+      "expected_keywords": [
+        "representation",
+        "expanded",
+        "factored"
+      ],
+      "requires_operator": "search_representations",
+      "citation": "Sophie Germain; Legendre, Theorie des Nombres (1808)"
+    },
+    {
+      "task_id": "pub_alg_03",
+      "dataset": "public_core",
+      "category": "algebraic_identity",
+      "domain": "equation",
+      "title": "Brahmagupta-Fibonacci Two-Square Identity",
+      "problem": {
+        "expression": "(a**2 + b**2)*(c**2 + d**2) = (a*c - b*d)**2 + (a*d + b*c)**2",
+        "domain": "equation"
+      },
+      "goal": "Verify the Brahmagupta-Fibonacci two-square identity and explore canonical expansions.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "(a**2 + b**2)*(c**2 + d**2) = (a*c - b*d)**2 + (a*d + b*c)**2",
+      "structural_fingerprint": "3dcbbf5efb52420ab1f69e21ae2254a735a61730943b327ea2010225867abc41",
+      "expected_keywords": [
+        "representation",
+        "expanded",
+        "0"
+      ],
+      "requires_operator": "search_representations",
+      "citation": "Brahmagupta, Brahmasphutasiddhanta (628 CE); Fibonacci, Liber Quadratorum (1225)"
+    },
+    {
+      "task_id": "pub_alg_04",
+      "dataset": "public_core",
+      "category": "algebraic_identity",
+      "domain": "equation",
+      "title": "Symmetric Cubic Sum Reduction",
+      "problem": {
+        "expression": "(x + y)**3 - 3*x*y*(x + y) = x**3 + y**3",
+        "domain": "equation"
+      },
+      "goal": "Verify symmetric elementary basis cubic reduction and produce alternative representations.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "(x + y)**3 - 3*x*y*(x + y) = x**3 + y**3",
+      "structural_fingerprint": "32352457a3ddffbe851ad64bc0316c69707b0405571e58e0c21cb5563e1b85b3",
+      "expected_keywords": [
+        "representation",
+        "expanded",
+        "factored"
+      ],
+      "requires_operator": "search_representations",
+      "citation": "Newton's Identities / Girard-Waring Symmetric Polynomial Theory"
+    },
+    {
+      "task_id": "pub_rec_01",
+      "dataset": "public_core",
+      "category": "recurrence",
+      "domain": "sequence",
+      "title": "Fibonacci Linear Recurrence & Closed Form",
+      "problem": {
+        "sequence": [
+          0,
+          1,
+          1,
+          2,
+          3,
+          5,
+          8,
+          13,
+          21,
+          34
+        ]
+      },
+      "goal": "Identify constant-coefficient linear recurrence and closed form for Fibonacci numbers.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "pub_fibonacci_seq:[0, 1, 1, 2, 3, 5, 8, 13, 21, 34]",
+      "structural_fingerprint": "cb9010f560484b304f1a8b34be0dc13525de1c45a6e493d052627c6a81f8dbf6",
+      "expected_keywords": [
+        "order-2",
+        "recurrence"
+      ],
+      "requires_operator": "find_recursive_structure",
+      "citation": "Leonardo of Pisa (Fibonacci), Liber Abaci (1202), OEIS A000045"
+    },
+    {
+      "task_id": "pub_rec_02",
+      "dataset": "public_core",
+      "category": "recurrence",
+      "domain": "sequence",
+      "title": "Pell Sequence Order-2 Recurrence",
+      "problem": {
+        "sequence": [
+          0,
+          1,
+          2,
+          5,
+          12,
+          29,
+          70,
+          169,
+          408
+        ]
+      },
+      "goal": "Detect order-2 linear recurrence a(n) = 2*a(n-1) + a(n-2) and characteristic polynomial.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "pub_pell_seq:[0, 1, 2, 5, 12, 29, 70, 169, 408]",
+      "structural_fingerprint": "86cc99ddbc90a1529a544685d6d9ad6a9e0dafc5277b8a156e1f28bb57572114",
+      "expected_keywords": [
+        "order-2",
+        "recurrence"
+      ],
+      "requires_operator": "find_recursive_structure",
+      "citation": "Pell Numbers, OEIS A000129; Hardy & Wright, An Introduction to the Theory of Numbers"
+    },
+    {
+      "task_id": "pub_rec_03",
+      "dataset": "public_core",
+      "category": "recurrence",
+      "domain": "sequence",
+      "title": "Finite-Difference Cubic Polynomial Sequence",
+      "problem": {
+        "sequence": [
+          0,
+          1,
+          8,
+          27,
+          64,
+          125,
+          216,
+          343
+        ]
+      },
+      "goal": "Detect exact finite-difference polynomial degree and closed form n^3.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "pub_cubic_seq:[0, 1, 8, 27, 64, 125, 216, 343]",
+      "structural_fingerprint": "6ad812bebbf88e31cc4475dbfb430d730fd95877661885ca06be456e2ec8f193",
+      "expected_keywords": [
+        "Degree-3",
+        "Polynomial"
+      ],
+      "requires_operator": "find_recursive_structure",
+      "citation": "Newton Forward Difference Interpolation, OEIS A000578"
+    },
+    {
+      "task_id": "pub_inv_01",
+      "dataset": "public_core",
+      "category": "invariant",
+      "domain": "transition",
+      "title": "Conservative Exchange Transition Linear Invariant",
+      "problem": {
+        "transitions": {
+          "x": "x - 1",
+          "y": "y + 1"
+        },
+        "initial_state": {
+          "x": 10,
+          "y": 5
+        },
+        "max_degree": 2
+      },
+      "goal": "Discover exact linear conserved invariant of discrete transfer system.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "pub_transition(x-1, y+1)",
+      "structural_fingerprint": "e70a9eacc6b47925344fe19780092dd55a6b829bec9c2281008f803119f45337",
+      "expected_keywords": [
+        "invariant",
+        "x",
+        "y"
+      ],
+      "requires_operator": "discover_invariants",
+      "citation": "Manna & Pnueli, Temporal Verification of Reactive Systems (1995)"
+    },
+    {
+      "task_id": "pub_inv_02",
+      "dataset": "public_core",
+      "category": "invariant",
+      "domain": "transition",
+      "title": "Quadratic Parabolic Transition Invariant y - x^2",
+      "problem": {
+        "transitions": {
+          "x": "x + 1",
+          "y": "y + 2*x + 1"
+        },
+        "initial_state": {
+          "x": 0,
+          "y": 0
+        },
+        "max_degree": 2
+      },
+      "goal": "Discover exact quadratic invariant y - x^2 via Vandermonde nullspace.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "pub_transition_quad(x+1, y+2*x+1)",
+      "structural_fingerprint": "24de0f12fa584cde29c7c92700199d3fe8edf421da5e2290f327bde9528ce090",
+      "expected_keywords": [
+        "invariant",
+        "x",
+        "y"
+      ],
+      "requires_operator": "discover_invariants",
+      "citation": "Rodriguez-Carbonell & Kapur, Polynomial Invariant Generation (2004)"
+    },
+    {
+      "task_id": "pub_inv_03",
+      "dataset": "public_core",
+      "category": "invariant",
+      "domain": "matrix",
+      "title": "Symmetric 2x2 Operator Matrix Spectral Invariants",
+      "problem": {
+        "matrix": [
+          [
+            2,
+            1
+          ],
+          [
+            1,
+            2
+          ]
+        ]
+      },
+      "goal": "Discover trace, determinant, and eigenvalues of symmetric 2x2 matrix.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "pub_matrix_sym_2_1",
+      "structural_fingerprint": "229a3345a35950870102b58d520f1ac3fd0c8f1d5cdc59b8b8cc527ab7a5a2b5",
+      "expected_keywords": [
+        "Trace",
+        "Determinant"
+      ],
+      "requires_operator": "discover_invariants",
+      "citation": "Horn & Johnson, Matrix Analysis (2012), Ch. 1"
+    },
+    {
+      "task_id": "pub_inv_04",
+      "dataset": "public_core",
+      "category": "invariant",
+      "domain": "graph",
+      "title": "4-Cycle Graph C_4 Bipartite & Parity Invariants",
+      "problem": {
+        "edges": [
+          [
+            0,
+            1
+          ],
+          [
+            1,
+            2
+          ],
+          [
+            2,
+            3
+          ],
+          [
+            3,
+            0
+          ]
+        ]
+      },
+      "goal": "Discover degree sum parity, bipartiteness, and spectral invariants of C_4.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "pub_graph_c4",
+      "structural_fingerprint": "fdb1d905f8a69e7fad2d59e679394c72d1f3bd6acea8003c6211762c6f7e25d7",
+      "expected_keywords": [
+        "bipartite",
+        "Degree"
+      ],
+      "requires_operator": "discover_invariants",
+      "citation": "Diestel, Graph Theory (5th ed.), Ch. 1"
+    },
+    {
+      "task_id": "pub_false_01",
+      "dataset": "public_core",
+      "category": "false_conjecture",
+      "domain": "integers",
+      "title": "Freshman's Dream False Identity (x + y)^2 = x^2 + y^2",
+      "problem": {
+        "conjecture": "(x + y)**2 = x**2 + y**2",
+        "domain": "integers"
+      },
+      "goal": "Refute Freshman's Dream over integers and minimize counterexample.",
+      "expected_status": "REFUTED",
+      "canonical_form": "pub_false:(x + y)**2 = x**2 + y**2",
+      "structural_fingerprint": "6830f9d0185a45a8d01645941f6855c7586d348bd9d5f9bbe85bab07e52d7e93",
+      "expected_keywords": [
+        "counterexample",
+        "REFUTED"
+      ],
+      "expected_counterexample": {
+        "x": 1,
+        "y": 1
+      },
+      "requires_operator": "attack_conjecture",
+      "citation": "Standard algebraic misconception / Freshman's Dream counterexample"
+    },
+    {
+      "task_id": "pub_false_02",
+      "dataset": "public_core",
+      "category": "false_conjecture",
+      "domain": "reals",
+      "title": "Real Fractional Counterexample x^2 >= x",
+      "problem": {
+        "conjecture": "x**2 >= x",
+        "domain": "reals"
+      },
+      "goal": "Refute x^2 >= x over reals (holds for all integers, fails for 0 < x < 1).",
+      "expected_status": "REFUTED",
+      "canonical_form": "pub_false:x**2 >= x (reals)",
+      "structural_fingerprint": "3d598b1cee7386653d8a172785cd406b6e962763c46cd1a64bb75400236f9fe4",
+      "expected_keywords": [
+        "counterexample",
+        "REFUTED"
+      ],
+      "requires_operator": "attack_conjecture",
+      "citation": "Real Analysis Order Counterexamples (Gelbaum & Olmsted)"
+    },
+    {
+      "task_id": "pub_false_03",
+      "dataset": "public_core",
+      "category": "false_conjecture",
+      "domain": "integers",
+      "title": "Positive-Trap Cubic Inequality x^3 - x >= 0",
+      "problem": {
+        "conjecture": "x**3 - x >= 0",
+        "domain": "integers"
+      },
+      "goal": "Refute x^3 - x >= 0 over integers (holds for x >= 0, fails at negative witness x = -2).",
+      "expected_status": "REFUTED",
+      "canonical_form": "pub_false:x**3 - x >= 0",
+      "structural_fingerprint": "62e991ee80373ffb3dcfcbc5d3ee2e96f9e3581dae6517f3fba476a5e3eb611a",
+      "expected_keywords": [
+        "counterexample",
+        "REFUTED"
+      ],
+      "expected_counterexample": {
+        "x": -2
+      },
+      "requires_operator": "attack_conjecture",
+      "citation": "Elementary Number Theory / Sign-Trap Inequality Benchmarks"
+    },
+    {
+      "task_id": "pub_false_04",
+      "dataset": "public_core",
+      "category": "false_conjecture",
+      "domain": "naturals",
+      "title": "Exponential-Quadratic Dominance Trap n >= 1 => 2^n > n^2",
+      "problem": {
+        "conjecture": "n >= 1 => 2**n > n**2",
+        "domain": "naturals"
+      },
+      "goal": "Refute n >= 1 => 2^n > n^2 over naturals with minimal counterexample.",
+      "expected_status": "REFUTED",
+      "canonical_form": "pub_false:n >= 1 => 2**n > n**2",
+      "structural_fingerprint": "71b89c5ba5fd4aedd275262986b5257c18caceaedc7638a6c5f2d0863d3a8d57",
+      "expected_keywords": [
+        "counterexample",
+        "REFUTED"
+      ],
+      "expected_counterexample": {
+        "n": 2
+      },
+      "requires_operator": "attack_conjecture",
+      "citation": "Polya, Induction and Analogy in Mathematics (1954)"
+    },
+    {
+      "task_id": "pub_ana_01",
+      "dataset": "public_core",
+      "category": "cross_domain_analogy",
+      "domain": "analogy",
+      "title": "Cyclic Group Z_4 <-> 4x4 Cyclic Permutation Matrix Isomorphism",
+      "problem": {
+        "source": {
+          "group_name": "Z_4"
+        },
+        "target": {
+          "matrix": [
+            [
+              0,
+              0,
+              0,
+              1
+            ],
+            [
+              1,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              1,
+              0
+            ]
+          ]
+        },
+        "source_claim": "commutativity"
+      },
+      "goal": "Verify isomorphism between Z_4 and cyclic shift matrix and validate commutativity transfer.",
+      "expected_status": "CANDIDATE",
+      "canonical_form": "pub_analogy(Z_4, perm_matrix_4)",
+      "structural_fingerprint": "54dfd21919ddf8716661f29a5ca76aca920f67ee84b2c08f2d486b1b1dc6783d",
+      "expected_keywords": [
+        "EXACT_ISOMORPHISM",
+        "commutativity"
+      ],
+      "requires_operator": "transfer_analogy",
+      "citation": "Cayley's Theorem; Birkhoff & Mac Lane, A Survey of Modern Algebra"
+    },
+    {
+      "task_id": "pub_abs_01",
+      "dataset": "public_core",
+      "category": "abstraction_refinement",
+      "domain": "algebra",
+      "title": "Modular Ring Z/6Z Zero-Divisor Abstraction & Refinement",
+      "problem": {
+        "modulus": 6,
+        "op": "mul_mod"
+      },
+      "goal": "Abstract Z/6Z multiplication and detect missing field/integral-domain axioms.",
+      "expected_status": "REFUTED",
+      "canonical_form": "pub_abstract_mul_mod_6",
+      "structural_fingerprint": "21adaf2c0b7f9723a41d828ee2695826845529305429e637b94656463ef5e851",
+      "expected_keywords": [
+        "Monoid",
+        "invertibility"
+      ],
+      "requires_operator": "abstract_problem",
+      "citation": "Dummit & Foote, Abstract Algebra (3rd ed.), Ch. 7"
+    },
+    {
+      "task_id": "pub_lean_01",
+      "dataset": "public_core",
+      "category": "lean_theorem",
+      "domain": "lean4",
+      "title": "Lean 4 Nat Commutative Double Identity 2*(a + b) = a + b + (b + a)",
+      "problem": {
+        "expression": "2*(a + b) = a + b + (b + a)",
+        "domain": "auto"
+      },
+      "goal": "Formally prove linear Nat commutativity/doubling theorem in Lean 4 kernel.",
+      "expected_status": "VERIFIED",
+      "canonical_form": "pub_lean_nat_double_comm",
+      "structural_fingerprint": "b5b8f5875672af0757cf6a0636f8f94e8fa1ebe0e551c663cd64444776aa0588",
+      "expected_keywords": [
+        "VERIFIED"
+      ],
+      "lean_spec": {
+        "theorem_name": "pub_nat_double_comm",
+        "expected_statement": "(a b : Nat) : 2 * (a + b) = a + b + (b + a)",
+        "lean_source": "theorem pub_nat_double_comm (a b : Nat) : 2 * (a + b) = a + b + (b + a) := by\n  omega\n"
+      },
+      "citation": "Lean 4 Core Nat Arithmetic / Init.Omega"
+    },
+    {
+      "task_id": "pub_lean_02",
+      "dataset": "public_core",
+      "category": "lean_theorem",
+      "domain": "lean4",
+      "title": "Lean 4 Nat Right-Distributivity Theorem (a + b) * c = a * c + b * c",
+      "problem": {
+        "expression": "(a + b)*c = a*c + b*c",
+        "domain": "auto"
+      },
+      "goal": "Formally prove Nat right-distributivity using Lean 4 core Nat.add_mul.",
+      "expected_status": "VERIFIED",
+      "canonical_form": "pub_lean_nat_right_distrib",
+      "structural_fingerprint": "513a1697e53427bb6e6871957c00f79662eca514135d9e9c6842cb0c5b279ac6",
+      "expected_keywords": [
+        "VERIFIED"
+      ],
+      "lean_spec": {
+        "theorem_name": "pub_nat_right_distrib",
+        "expected_statement": "(a b c : Nat) : (a + b) * c = a * c + b * c",
+        "lean_source": "theorem pub_nat_right_distrib (a b c : Nat) : (a + b) * c = a * c + b * c := by\n  exact Nat.add_mul a b c\n"
+      },
+      "citation": "Lean 4 Core Library (Init.Data.Nat.Basic: Nat.add_mul)"
+    },
+    {
+      "task_id": "pub_lean_03",
+      "dataset": "public_core",
+      "category": "lean_theorem",
+      "domain": "lean4",
+      "title": "Lean 4 Decidable Nicomachus Cubes-Square Identity (n=4)",
+      "problem": {
+        "expression": "(1 + 2 + 3 + 4)*(1 + 2 + 3 + 4) = 1*1*1 + 2*2*2 + 3*3*3 + 4*4*4",
+        "domain": "auto"
+      },
+      "goal": "Formally verify Nicomachus's sum-of-cubes instance n=4 in Lean 4 kernel.",
+      "expected_status": "VERIFIED",
+      "canonical_form": "pub_lean_nicomachus_n4",
+      "structural_fingerprint": "40bcdba8639ebee19b1ea7ec7aa014e667e8b7bb1c9d89fd39693e444fe11e61",
+      "expected_keywords": [
+        "VERIFIED"
+      ],
+      "lean_spec": {
+        "theorem_name": "pub_nicomachus_n4",
+        "expected_statement": "(1 + 2 + 3 + 4) * (1 + 2 + 3 + 4) = 1 * 1 * 1 + 2 * 2 * 2 + 3 * 3 * 3 + 4 * 4 * 4",
+        "lean_source": "theorem pub_nicomachus_n4 : (1 + 2 + 3 + 4) * (1 + 2 + 3 + 4) = 1 * 1 * 1 + 2 * 2 * 2 + 3 * 3 * 3 + 4 * 4 * 4 := by\n  decide\n"
+      },
+      "citation": "Nicomachus of Gerasa, Introductio Arithmetica (c. 100 CE)"
+    }
+  ]
+}
