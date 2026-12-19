@@ -87,7 +87,8 @@ def test_real_lean4_rejects_statement_mismatch_and_trivial_true_proof(
     assert mismatch_art.statement_matched is False
     assert mismatch_art.verified is False
 
-    # Trivial `True` proof rejected even when expected_statement="True" or a real claim
+    # C4T-02: a genuine `True` theorem is accepted only against the literal
+    # claim `True`; the same proof can never certify a substantive statement.
     true_art = verify_lean_code(
         LeanVerifyRequest(
             lean_source="theorem trivial_claim : True := trivial\n",
@@ -97,5 +98,17 @@ def test_real_lean4_rejects_statement_mismatch_and_trivial_true_proof(
         session=db_session,
     )
     assert true_art.exit_code == 0
-    assert true_art.statement_matched is False
-    assert true_art.verified is False
+    assert true_art.statement_matched is True
+    assert true_art.verified is True
+
+    spoofed_art = verify_lean_code(
+        LeanVerifyRequest(
+            lean_source="theorem trivial_claim : True := trivial\n",
+            theorem_name="trivial_claim",
+            expected_statement="1 = 1",
+        ),
+        session=db_session,
+    )
+    assert spoofed_art.exit_code == 0
+    assert spoofed_art.statement_matched is False
+    assert spoofed_art.verified is False

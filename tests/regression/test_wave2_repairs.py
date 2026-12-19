@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,7 @@ from fastapi.testclient import TestClient
 
 from mathmind.api.app import MAX_REQUEST_BODY_BYTES, create_app
 from mathmind.core.cancellation import CancellationToken
-from mathmind.core.config import Settings, get_settings
+from mathmind.core.config import Settings
 from mathmind.core.enums import KnowledgeTier, VerificationStatus
 from mathmind.core.errors import (
     CancelledError,
@@ -52,6 +53,7 @@ from mathmind.core.errors import (
 from mathmind.core.registries import ServiceRegistry
 from mathmind.core.reproducibility import (
     build_reproducibility_metadata,
+    probe_mathlib_available,
     resolve_lean_executable,
 )
 from mathmind.core.sandbox import run_sandboxed_predicate
@@ -840,9 +842,19 @@ def test_w1_09_bearer_token_grants_access_and_health_stays_exempt(
         assert authorized.status_code == 200
         assert len(authorized.json()["operators"]) == 11
 
-        # Liveness probes must not require credentials.
-        assert client.get("/health").status_code == 200
+        # C5T-08: only the versioned liveness probe is exempt. The root /health
+        # endpoint (Lean/Mathlib/DB details) requires the bearer token.
+        unauthorized_health = client.get("/health")
+        assert unauthorized_health.status_code == 401
+        assert unauthorized_health.json()["error_code"] == "UNAUTHORIZED"
+
         assert client.get("/api/v1/health").status_code == 200
+
+        authorized_health = client.get(
+            "/health", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert authorized_health.status_code == 200
+        assert authorized_health.json()["status"] in ("ok", "degraded")
 
 
 def test_w1_09_loopback_without_configured_token_stays_open(
@@ -1090,19 +1102,29 @@ def test_c2t04_cancellation_interrupts_slot_wait(
 
 @_requires_lean
 def test_c2t04_cancelled_lean_check_stops_and_cleans_tmp_checks(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    tmp_dir = (get_settings().lean_workspace / ".tmp_checks").resolve()
-    before = {p.name for p in tmp_dir.glob("*.lean")} if tmp_dir.exists() else set()
+    # An isolated workspace keeps this check independent of other Lean
+    # processes that may be using lean_workspace/.tmp_checks concurrently.
+    workspace = tmp_path / "lean_ws"
+    workspace.mkdir()
+    tmp_dir = (workspace / ".tmp_checks").resolve()
 
-    # Record the temp files that exist while Lean is actually running: the
-    # cleanup assertion below is only meaningful if files were created.
-    snapshots: list[set[str]] = []
+    # Record the temp files created by this run and cancel only once such a
+    # file exists and _run_lean_process has actually been entered: no
+    # wall-clock guess is involved.
+    created: set[str] = set()
+    run_started = threading.Event()
     real_run = lean_backend._run_lean_process
 
     def recording_run(*args: Any, **kwargs: Any) -> tuple[int, str, str]:
-        if tmp_dir.exists():
-            snapshots.append({p.name for p in tmp_dir.glob("*.lean")})
+        current = (
+            {p.name for p in tmp_dir.glob("*.lean")} if tmp_dir.exists() else set()
+        )
+        new_files = current - created
+        if new_files:
+            created.update(new_files)
+            run_started.set()
         return real_run(*args, **kwargs)
 
     monkeypatch.setattr(lean_backend, "_run_lean_process", recording_run)
@@ -1115,8 +1137,13 @@ def test_c2t04_cancelled_lean_check_stops_and_cleans_tmp_checks(
         "theorem slow_cancel : slowFib 36 = 14930352 := by decide\n"
     )
     token = CancellationToken()
-    timer = threading.Timer(0.3, token.cancel, args=("cancelled by regression test",))
-    timer.start()
+
+    def _cancel_once_running() -> None:
+        if run_started.wait(timeout=30.0):
+            token.cancel("cancelled by regression test")
+
+    canceller = threading.Thread(target=_cancel_once_running, daemon=True)
+    canceller.start()
     try:
         with pytest.raises(CancelledError):
             verify_lean_code(
@@ -1126,16 +1153,21 @@ def test_c2t04_cancelled_lean_check_stops_and_cleans_tmp_checks(
                     expected_statement="slowFib 36 = 14930352",
                     timeout_s=60.0,
                 ),
+                lean_workspace=workspace,
                 cancellation_token=token,
             )
     finally:
-        timer.cancel()
+        canceller.join(timeout=30.0)
 
-    assert snapshots and any(snapshot for snapshot in snapshots), (
+    assert created, (
         "expected a temporary Lean file to exist while the check was running"
     )
-    after = {p.name for p in tmp_dir.glob("*.lean")} if tmp_dir.exists() else set()
-    assert after == before, "cancelled Lean checks must remove their .tmp_checks files"
+    remaining = {p.name for p in tmp_dir.glob("*.lean")} if tmp_dir.exists() else set()
+    leaked = created & remaining
+    assert not leaked, (
+        "cancelled Lean checks must remove their .tmp_checks files; "
+        f"left behind {sorted(leaked)}"
+    )
 
 
 # -- C2T-05: remote binds fail closed without authentication -----------------
@@ -1288,3 +1320,244 @@ def test_c3t07_stage1_rejects_trust_escaping_constructs(
     assert artifact.verified is False
     assert tag in artifact.forbidden_constructs
     assert "Stage 1" in artifact.stderr
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 13 repairs: C5T-01 .. C5T-06, C5T-12, C4T-01, Mathlib imports, prompts
+# ---------------------------------------------------------------------------
+
+
+# -- C5T-01: a symbolic residual is inconclusive, not a refutation ------------
+
+
+def test_c5t01_analogy_symbolic_residual_is_inconclusive() -> None:
+    """``simplify`` returning a non-zero symbolic residual is not a refutation.
+
+    ``log(x*y) = log(x) + log(y)`` is true for positive x and y, but SymPy
+    leaves the residual ``-log(x) - log(y) + log(x*y)``: the transfer must be
+    INCONCLUSIVE instead of reporting the identity as REFUTED.
+    """
+    result = transfer_analogy(
+        {
+            "source": {"expression": "x*y"},
+            "target": {"expression": "x*y"},
+            "source_claim": "log(x*y) = log(x) + log(y)",
+        }
+    )
+
+    assert result.claim_transfer_status == VerificationStatus.INCONCLUSIVE
+    assert result.verification_status == VerificationStatus.INCONCLUSIVE
+
+    # A genuine non-zero constant residual is still a definitive refutation.
+    refuted = transfer_analogy(
+        {
+            "source": {"expression": "x*y"},
+            "target": {"expression": "x*y"},
+            "source_claim": "x + 1 = x",
+        }
+    )
+    assert refuted.claim_transfer_status == VerificationStatus.REFUTED
+
+
+# -- C5T-02: canonical_form is derived for verified items --------------------
+
+
+def test_c5t02_canonical_form_derived_on_verified_knowledge(
+    repo: KnowledgeRepository,
+    sample_reproducibility: ReproducibilityMetadata,
+) -> None:
+    artifact = _all_pass_artifact("va_c5t02_create", "1 = 1")
+    repo.save_verification_artifact(artifact)
+
+    stored = repo.create_item(
+        KnowledgeCreateRequest(
+            title="One equals one",
+            domain="algebra",
+            tier=KnowledgeTier.VERIFIED_KNOWLEDGE,
+            verification_status=VerificationStatus.VERIFIED,
+            statement_text="1 = 1",
+            canonical_form="RH",  # misleading client alias: must not be stored
+            reproducibility=sample_reproducibility,
+            verification_artifact_id=artifact.id,
+        )
+    )
+
+    assert stored.canonical_form == "1 = 1"
+
+
+def test_c5t02_canonical_form_derived_on_promotion(
+    repo: KnowledgeRepository,
+    sample_reproducibility: ReproducibilityMetadata,
+) -> None:
+    candidate = repo.create_item(
+        KnowledgeCreateRequest(
+            title="One equals one (candidate)",
+            domain="algebra",
+            tier=KnowledgeTier.CANDIDATE_KNOWLEDGE,
+            verification_status=VerificationStatus.CANDIDATE,
+            statement_text="1 = 1",
+            canonical_form="RH",
+            reproducibility=sample_reproducibility,
+        )
+    )
+    artifact = _all_pass_artifact("va_c5t02_promote", "1 = 1")
+    repo.save_verification_artifact(artifact)
+
+    promoted = repo.promote_to_verified(candidate.id, artifact.id)
+
+    assert promoted.canonical_form == "1 = 1"
+
+
+# -- C5T-03: pow() exponent is bounded like ** -------------------------------
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    ["pow(10, 10 ** 9) > 0", "pow(10, exp=10 ** 9) > 0"],
+)
+def test_c5t03_pow_exponent_bound_enforced(predicate: str) -> None:
+    with pytest.raises(SandboxViolationError, match="Exponent magnitude"):
+        run_sandboxed_predicate(predicate, {})
+
+
+def test_c5t03_small_pow_still_allowed() -> None:
+    assert run_sandboxed_predicate("pow(2, 10) == 1024", {}) is True
+
+
+# -- C5T-04: f-string conversion specifiers are not factorial rewrites ------
+
+
+def test_c5t04_fstring_conversion_specifier_not_mangled() -> None:
+    assert run_sandboxed_predicate('f"{x!r}" == "3"', {"x": 3}) is True
+    assert run_sandboxed_predicate('"hello!" == "hello!"', {}) is True
+    # Postfix factorial rewriting still works outside string literals.
+    assert run_sandboxed_predicate("5! == 120", {}) is True
+
+
+# -- C5T-05: cancel_job never overwrites a terminal status -------------------
+
+
+async def test_c5t05_cancel_job_does_not_overwrite_completed(
+    db_session_factory: tuple[Any, Any],
+) -> None:
+    _engine, session_factory = db_session_factory
+    manager = JobManager(session_factory=session_factory)
+
+    with session_factory() as session:
+        job = KnowledgeRepository(session).create_job(
+            kind="operator:experiment", request_data={}, status="COMPLETED"
+        )
+
+    result = await manager.cancel_job(job.job_id)
+
+    assert result.status == "COMPLETED"
+    with session_factory() as session:
+        assert KnowledgeRepository(session).get_job(job.job_id).status == "COMPLETED"
+
+
+# -- C5T-06: a missing experiment record is a 404, never a neighbour --------
+
+
+def test_c5t06_missing_experiment_record_returns_404(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mathmind.api.routes import experiments as experiments_route
+
+    monkeypatch.setattr(
+        experiments_route,
+        "invoke_operator",
+        lambda *args, **kwargs: types.SimpleNamespace(
+            reproducibility=types.SimpleNamespace(output={})
+        ),
+    )
+
+    response = api_client.post(
+        "/api/v1/experiments/run",
+        json={
+            "experiment_type": "symbolic_sweep",
+            "expression": "x^2",
+            "parameters": {"x": ["0", "1"]},
+        },
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOT_FOUND"
+
+
+# -- C5T-12: an unknown dataset_id is a 404 ---------------------------------
+
+
+def test_c5t12_unknown_dataset_id_returns_404(api_client: TestClient) -> None:
+    response = api_client.post(
+        "/api/v1/benchmarks/run",
+        json={"dataset_ids": ["not_a_dataset"], "configurations": ["A"], "max_tasks": 1},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "NOT_FOUND"
+
+
+# -- C4T-01: a source-defined True alias cannot certify the statement -------
+
+
+@_requires_lean
+def test_c4t01_source_defined_true_alias_rejected() -> None:
+    artifact = verify_lean_code(
+        LeanVerifyRequest(
+            lean_source="def RH := True\ntheorem t : RH := trivial\n",
+            theorem_name="t",
+            expected_statement="RH",
+            timeout_s=120.0,
+        )
+    )
+
+    assert artifact.verified is False
+    assert artifact.statement_matched is False
+
+
+# -- Mathlib import allowlist ----------------------------------------------
+
+
+def test_wave13_mathlib_data_import_allowed_but_tactic_blocked() -> None:
+    if not probe_mathlib_available():
+        pytest.skip("Mathlib is not available in the Lean workspace")
+
+    has_sorry, found = scan_forbidden_constructs(
+        "import Mathlib.Data.Nat.Basic\ntheorem t : True := trivial\n"
+    )
+    assert has_sorry is False
+    assert found == []
+
+    _, tactic_found = scan_forbidden_constructs(
+        "import Mathlib.Tactic\ntheorem t : True := trivial\n"
+    )
+    assert "unauthorized_import:Mathlib.Tactic" in tactic_found
+
+
+# -- MCP guided prompts ----------------------------------------------------
+
+
+async def test_wave13_mcp_guided_prompts_listed_and_fetched() -> None:
+    from mathmind.mcp.server import create_mcp_server
+
+    server = create_mcp_server()
+    prompts = {prompt.name for prompt in await server.list_prompts()}
+    assert prompts == {
+        "investigate_problem",
+        "discover_and_verify_invariant",
+        "refute_or_repair_conjecture",
+        "formalize_and_verify_lean4",
+    }
+
+    arguments = {
+        "investigate_problem": {"problem": "Prove that 1 + 1 = 2"},
+        "discover_and_verify_invariant": {"system_description": "x -> x + 1"},
+        "refute_or_repair_conjecture": {"conjecture": "n^2 >= n for all integers n"},
+        "formalize_and_verify_lean4": {"statement": "1 + 1 = 2"},
+    }
+    for name, args in arguments.items():
+        rendered = await server.get_prompt(name, args)
+        assert rendered.messages, f"prompt {name!r} rendered no messages"
+        text = rendered.messages[0].content.text
+        assert next(iter(args.values())) in text

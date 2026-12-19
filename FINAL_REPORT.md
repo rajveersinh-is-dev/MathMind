@@ -2,9 +2,9 @@
 
 **Project:** MathMind — a deterministic, algorithmic Mathematical Reasoning Augmentation Engine for LLMs and AI research agents.
 **Repository root:** `C:\Users\davea\OneDrive\Desktop\MathMind`
-**Report date:** 2026-12-19 (Wave 12 sync)
+**Report date:** 2026-12-20 (Wave 15 sync)
 **Primary benchmark evidence:** `benchmarks/results/latest_report.json` (`report_id` `rep_5c8d01e28044`, created `2026-12-19T14:08:52.685087+00:00`, seed `20261215`).
-**Release status: the two-cycle release gate is MET** — Cycle 4 and Cycle 5 both reported 0 Critical and 0 new High across the technical review, release audit and independent test run (`docs/reviews/cycle5_tech_review.md`, `cycle5_release_review.md`, `cycle5_test_run.md`; `152/152` pytest, Ruff clean, frontend typecheck/15 Vitest/build pass), completing two consecutive clean independent cycles. Git provenance (`H-05`) is established locally with atomic milestone commits M1–M9; remote GitHub push is an honest host limitation (no `gh` CLI, no `GITHUB_TOKEN`/`GH_TOKEN`, no remote URL configured on this machine). No release tag or external publication exists; this report is not a release approval.
+**Release status: the two-cycle release gate is MET** for the project's own gate definition (Cycle 4 + Cycle 5). Cycle 6 (2026-12-20) re-reviewed the Wave 13 tree: the technical review returned **PASS on the Critical/High gate (0 Critical, 0 Technical High)** (`docs/reviews/cycle6_tech_review.md`), while the release audit confirmed 0 Critical but raised 2 new High release items (`C6-R-H-01` uncommitted/unpublished artifacts, `C6-R-H-02` non-deterministic cancellation regression), 2 Medium (`C6-R-M-01`, `C6-R-M-02`) and 3 Low (`docs/reviews/cycle6_release_review.md`); Wave 15 resolved the two Mediums and the `C6T-01` documentation item. Current full-suite evidence is **165 tests**: `165 passed` in the Cycle-6 technical review (382.58 s) and release audit (387.44 s), and `1 failed, 164 passed` in the Cycle-6 independent test run (376.42 s, the timing-sensitive `test_c2t04_...` regression tracked as `C6-R-H-02`); Ruff clean, frontend typecheck/15 Vitest/build pass. Git provenance (`H-05`) is established by the atomic milestone commits M1–M9 published to GitHub at `https://github.com/rajveersinh-is-dev/MathMind`. No release tag exists; this report is not a release approval.
 
 ### Status vocabulary used throughout this report
 
@@ -24,13 +24,14 @@ MathMind is a local-first research service that augments an LLM or agent with de
 What is actually established by the artefacts in this repository:
 
 - **Implemented:** all eight engines, all eleven operators, the orchestrator/learning layer, the tiered knowledge repository, the Lean 4 verifier, both interfaces, the frontend, five demos, and the benchmark runner (see §3).
+- **Agent integration:** Claude Code plugin (`.claude-plugin/`, `.mcp.json`) and OpenCode skill (`.opencode/skills/mathmind/`) plus four guided MCP prompts (`investigate_problem`, `discover_and_verify_invariant`, `refute_or_repair_conjecture`, `formalize_and_verify_lean4`); no external API key is needed.
 - **Experimentally demonstrated:** on a 40-task, two-split benchmark (seed `20261215`), Configuration C solved 40/40 tasks (accuracy 1.0), versus 15/40 (0.375) for retrieval-augmented Configuration B and 3/40 (0.075) for baseline Configuration A. C recorded 6 Lean-verified tasks (verified rate 0.15) and a false-promotion rate of 0.0 (`benchmarks/results/latest_report.json`).
 - **Formally verified:** exactly the six Lean benchmark tasks listed in §6/§8 were kernel-checked by Lean 4.37.1, using only `propext`, `Classical.choice` and `Quot.sound`. No broader formal guarantee is claimed.
-- **Unsupported / limited:** Mathlib is unavailable; the sandboxes are defence-in-depth, not OS boundaries; authentication is optional (loopback is unauthenticated by design); and the benchmark is saturated, single-seed, and does not evaluate an LLM-backed agent.
-- **Test state:** the full backend suite is green at `152 passed` (Cycle 5 independent test run, 2026-12-19, `docs/reviews/cycle5_test_run.md`: 172.15 s; corroborated by the Cycle 5 technical review at 171.20 s and the Cycle 5 release audit at 169.76 s). Ruff is clean, and the frontend typecheck, 15 Vitest tests and production build pass. The earlier single failure (`ISS-019`) is fixed. Any further code change requires a fresh full-suite run before release.
-- **Review state:** Cycle 2 found 3 Critical and 2 High findings in the technical review (`C2T-01`–`C2T-05`); all five were repaired in Wave 6 (see §13 and §14). Cycle 3 found 2 Critical Lean-audit findings (`C3T-01`, `C3T-02`) plus `C3T-07`; all three were repaired in Wave 10. Cycle 4 and Cycle 5 both passed with 0 Critical and 0 new High, completing the two consecutive clean cycles required by the release gate. Carried Medium/Low findings from earlier cycles remain open and are registered in `docs/ISSUE_LEDGER.md`.
+- **Unsupported / limited:** Mathlib is installed but only `Mathlib.Data`/`Algebra`/`NumberTheory`/`Logic` modules are accepted as direct imports (`Mathlib.Tactic`/`Meta` remain blocked; the import list is a lexical filter, not a tactic closure); the sandboxes are defence-in-depth, not OS boundaries; authentication is optional (loopback is unauthenticated by design); and the benchmark is saturated, single-seed, and does not evaluate an LLM-backed agent.
+- **Test state:** the suite collects and passes **165 tests** on the Wave 13 tree: `165 passed` in the Cycle 6 technical review (`docs/reviews/cycle6_tech_review.md`, 382.58 s) and in the Cycle 6 release audit (`cycle6_release_review.md`, 387.44 s). The Cycle 6 independent test run recorded `1 failed, 164 passed` (376.42 s, `cycle6_test_run.md`) solely from the timing-sensitive cancellation regression `test_c2t04_cancelled_lean_check_stops_and_cleans_tmp_checks` (open as `C6-R-H-02`). Ruff is clean, and the frontend typecheck, 15 Vitest tests and production build pass. The `152 passed` Cycle 5 run is superseded history.
+- **Review state:** Cycle 2 found 3 Critical and 2 High findings in the technical review (`C2T-01`–`C2T-05`); all five were repaired in Wave 6 (see §13 and §14). Cycle 3 found 2 Critical Lean-audit findings (`C3T-01`, `C3T-02`) plus `C3T-07`; all three were repaired in Wave 10. Cycle 4 and Cycle 5 both passed with 0 Critical and 0 new High, completing the two consecutive clean cycles required by the release gate. Wave 13 repaired the Cycle-5 Medium/Low register and selected carried items; remaining Medium/Low findings are registered in `docs/ISSUE_LEDGER.md`. Cycle 6 (2026-12-20) re-reviewed the Wave 13 tree: the technical review returned **PASS on the Critical/High gate** (0 Critical, 0 High) after re-running the named probe groups, and raised 9 new Low (`C6T-01`–`C6T-09`); the release audit raised 2 new High (`C6-R-H-01`, `C6-R-H-02`), 2 Medium (`C6-R-M-01`, `C6-R-M-02`) and 3 Low. Wave 15 resolved `C6-R-M-01` (plugin skill discovery), `C6-R-M-02` (stale full-suite count) and `C6T-01` (Mathlib import-filter documentation).
 
-The honest summary: MathMind is a substantial, working engineering system with a credible anti-conflation architecture and a real Lean-backed verification path. Its benchmark numbers are strong but small-scale and saturated at the top; the project has now met its own two-cycle release gate (Cycle 4 + Cycle 5), with remote publication remaining a host limitation.
+The honest summary: MathMind is a substantial, working engineering system with a credible anti-conflation architecture and a real Lean-backed verification path. Its benchmark numbers are strong but small-scale and saturated at the top; the project has now met its own two-cycle release gate (Cycle 4 + Cycle 5), and the repository is published on GitHub.
 
 ---
 
@@ -89,7 +90,7 @@ All rows are **Implemented**; the last column records how far the capability has
 | Tiered knowledge repository with hybrid retrieval, DAG traversal, checksummed export/Lean-reverified import | `backend/mathmind/knowledge/` | Implemented; anti-conflation regression tests |
 | 4-stage Lean 4 verifier | `backend/mathmind/verification/lean_backend.py`, `lean_workspace/` | Implemented; bounded concurrency + cancellation; **formally verified** six benchmark theorems |
 | FastAPI REST API (8 routers) | `backend/mathmind/api/` | Implemented; API tests and clean-room script |
-| MCP 2.3.0 server: 18 tools, 2 resources, 3 transports | `backend/mathmind/mcp/server.py` | Implemented; MCP tests and examples |
+| MCP 2.3.0 server: 18 tools, 4 guided prompts, 2 resources, 3 transports | `backend/mathmind/mcp/server.py` | Implemented; MCP tests and examples; Claude Code plugin and OpenCode skill |
 | React 19 + TypeScript + Vite frontend, 10 views | `frontend/` | Implemented; typecheck, Vitest and build are part of the documented workflow |
 | Five live demos | `demos/demo_01`–`demo_05`, `demos/run_all_demos.py` | Implemented; executed by the clean-room script |
 | Benchmark runner (Configs A/B/C + 6 ablations) | `benchmarks/runner.py`, `benchmarks/agents.py`, `benchmarks/datasets/` | Implemented; 360 recorded task evaluations |
@@ -138,9 +139,9 @@ These are engineering contributions to trustworthy agent tooling. Whether they a
 
 ## 6. Formal Verification Capabilities
 
-**Implemented.** `backend/mathmind/verification/lean_backend.py` runs a 4-stage pipeline against `lean_workspace/` (a standalone Lean 4.37.0 Lake package, `MathMindLean`, using core/`Init`/`Std` only, no Mathlib):
+**Implemented.** `backend/mathmind/verification/lean_backend.py` runs a 4-stage pipeline against `lean_workspace/` (a standalone Lean 4 Lake package, `MathMindLean`, on toolchain `leanprover/lean4:v4.38.0-rc2`, using core/`Init`/`Std` plus the safe Mathlib modules):
 
-1. **Lexical pre-check** — comment/string/char/guillemet-aware masking, then rejection of `sorry`, `admit`, `axiom`, `constant`, `opaque`, `unsafe`, `partial`, `native_decide`, metaprogramming (`macro`, `elab`, `notation`, `infix`, `initialize`, `run_cmd`, `run_tac`, …), execution commands (`#eval`, `#reduce`, `#compile`, …), forbidden dotted identifiers, and imports outside `Init`/`Std`/`MathMindLean`.
+1. **Lexical pre-check** — comment/string/char/guillemet-aware masking, then rejection of `sorry`, `admit`, `axiom`, `constant`, `opaque`, `unsafe`, `partial`, `native_decide`, metaprogramming (`macro`, `elab`, `notation`, `infix`, `initialize`, `run_cmd`, `run_tac`, …), execution commands (`#eval`, `#reduce`, `#compile`, …), forbidden dotted identifiers, and imports outside `Init`/`Std`/`MathMindLean` plus the pure Mathlib roots `Mathlib.Data`/`Algebra`/`NumberTheory`/`Logic` (accepted only while Mathlib is available; `Mathlib.Tactic`/`Meta` and all other Mathlib roots are rejected).
 2. **Kernel compilation** of the submitted source.
 3. **Axiom audit** via `#print axioms`, enclosed between per-run begin/end sentinels and parsed only from that segment with exact fully-qualified name matching.
 4. **Elaborated signature check** via `#check @<theorem_name>` against `expected_statement`, both printed with `pp.explicit`, `pp.proofs` and `pp.universes` enabled.
@@ -150,10 +151,10 @@ These are engineering contributions to trustworthy agent tooling. Whether they a
 **Formally verified in this project's evidence:** the six Lean benchmark theorems `mm_pub_lean_01`–`03` and `mm_syn_lean_01`–`03` were accepted by the kernel in the benchmark report, with axioms exactly `['propext']` (one task) or `['propext', 'Classical.choice', 'Quot.sound']` (five tasks). No `sorry`, custom axiom, or forbidden construct was accepted.
 
 **Limits (documented, not hidden):**
-- No Mathlib: statements needing `ring`, `linarith`, real analysis, etc. cannot be elaborated (`LIMITATIONS.md` §1; `mathlib_available: false`).
+- Mathlib is installed, but `Mathlib.Tactic`/`Meta` are rejected as direct imports (a lexical filter, not a tactic closure): statements needing `ring`, `linarith`, real analysis tactics, etc. still cannot be elaborated (`LIMITATIONS.md` §1).
 - Statement matching is still normalised pretty-printed text, not elaborated `Expr` equality, but it is hardened: `notation`, `notation3`, `infix`, `infixl`, `infixr`, `prefix`, `postfix`, `scoped` and pretty-printer/elaborator attributes are rejected in Stage 1 (`C2T-02`, Wave 6); `expected_statement` is elaborated in a clean context with `pp.notation false` and its core-syntax print must equal the theorem's core-syntax print. Since Wave 10 (`C3T-01`) both prints also enable `pp.explicit`, `pp.proofs` and `pp.universes`, so hidden implicit arguments no longer print identically. A notation-enabled comparison remains only as a fallback for statements that reference source-declared names (`LEAN-5` residual).
 - The lexical filter is a deny-list, not a formal non-executability guarantee.
-- **No cancellation token is threaded into synchronous REST/MCP Lean verification** (`ARCH-07`/`W1-07`, residual): the semaphore and cancellation-aware backend are in place, but the REST/MCP verify calls do not yet derive a token from the request lifecycle.
+- Request-scoped cancellation is now threaded into the synchronous REST and MCP verify paths (`C3T-03`, Wave 13); the semaphore and cancellation-aware backend remain in place.
 - Automated synthesis is limited: Module C and Operator 10 export Lean-ready skeletons; non-trivial proofs need tactic completion.
 
 ---
@@ -211,7 +212,7 @@ Per-configuration failure totals: A = 37, B = 25, C = 0, `C_no_module_b` = 0, `C
 
 ### 8.5 Execution environment (report `environment`)
 
-Python 3.15.2; Windows-11-10.0.22631-SP0; SymPy 1.14.0; NumPy 2.5.5; SciPy 1.18.1; NetworkX 3.7; Lean 4.37.1 (x86_64-w64-windows-gnu); `mathlib_available: false`; `sandboxed: false`.
+Python 3.15.2; Windows-11-10.0.22631-SP0; SymPy 1.14.0; NumPy 2.5.5; SciPy 1.18.1; NetworkX 3.7; Lean 4.37.1 (x86_64-w64-windows-gnu); `mathlib_available: false`; `sandboxed: false`. (These are the values recorded in `rep_5c8d01e28044` before Wave 13 installed Mathlib; the current workspace probes `mathlib_available: true` and pins Lean `v4.38.0-rc2`.)
 
 ### 8.6 Report provenance (honesty note)
 
@@ -268,7 +269,7 @@ Reading: Module C is the only component whose removal produces a large measured 
 
 **Cycle 2 (2026-12-19):** two independent reviews re-attacked the repaired tree. The technical review returned **FAIL** with 3 Critical and 2 High findings, all with live reproductions: `sympify` RCE through nested containers (`C2T-01`), Lean notation spoofing of the statement audit (`C2T-02`), `canonical_form` artifact mis-binding (`C2T-03`), unbounded Lean concurrency/no cancellation (`C2T-04`), and missing MCP auth/optional REST auth (`C2T-05`). The release audit found 0 Critical and 5 High findings (red backend suite, missing `FINAL_REPORT.md`, `ARCH-03`, `ARCH-07`, `W1-09`) plus deferred Git provenance. All five technical findings were repaired in Wave 6 (§14); the two review documents record the pre-repair state.
 
-**Residual risks (open, documented):** authentication is optional and loopback remains unauthenticated by design; non-loopback binds require a token or an explicit override (`W1-09` residual); sandboxes are not OS security boundaries and children run as the host user; Win32 Job Objects are Windows-only; the Lean lexical filter is a deny-list; statement matching is textual (hardened, `LEAN-5`); synchronous REST/MCP verify calls do not yet receive a client-disconnect cancellation token (the semaphore does apply); `max_cpu_time_s` and `max_iterations` are largely unenforced (`ARCH-09`); bundle checksums are not authenticity.
+**Residual risks (open, documented):** authentication is optional and loopback remains unauthenticated by design; non-loopback binds require a token or an explicit override (`W1-09` residual); sandboxes are not OS security boundaries and children run as the host user; Win32 Job Objects are Windows-only; the Lean lexical filter is a deny-list; statement matching is textual (hardened, `LEAN-5`); request-scoped cancellation is now wired into the synchronous REST and MCP verify paths (`C3T-03` resolved in Wave 13); `max_cpu_time_s` and `max_iterations` are largely unenforced (`ARCH-09`); bundle checksums are not authenticity.
 
 ---
 
@@ -276,14 +277,14 @@ Reading: Module C is the only component whose removal produces a large measured 
 
 | Suite | Observed result | Source |
 | :--- | :--- | :--- |
-| Backend Python (unit, mathematical, integration, API, MCP, E2E, regression) | **152 passed**, 0 failed, 0 skipped (Cycle 5 independent test run, 2026-12-19: 172.15 s; corroborated at 171.20 s by the Cycle 5 technical review and 169.76 s by the Cycle 5 release audit) | `docs/reviews/cycle5_test_run.md`; `docs/reviews/cycle5_tech_review.md`; `docs/reviews/cycle5_release_review.md` |
-| Known failure | none recorded as of Wave 5; `ISS-019` (stale 512 MB assertion) is fixed | `docs/ISSUE_LEDGER.md`, `docs/DEVELOPMENT_LOG.md` |
+| Backend Python (unit, mathematical, integration, API, MCP, E2E, regression) | **165 passed**, 0 failed, 0 skipped in the Cycle 6 full runs (2026-12-20: 382.58 s technical review; 387.44 s release audit). The Cycle 6 independent test run recorded **1 failed, 164 passed** (376.42 s) from the timing-sensitive `test_c2t04_...` regression (`C6-R-H-02`, open). Cycle 5's `152 passed` run is superseded history. | `docs/reviews/cycle6_tech_review.md`; `docs/reviews/cycle6_release_review.md`; `docs/reviews/cycle6_test_run.md` |
+| Known failure | `test_c2t04_cancelled_lean_check_stops_and_cleans_tmp_checks` is timing-sensitive and failed in the Cycle-6 independent test run (open as `C6-R-H-02`); the earlier `ISS-019` (stale 512 MB assertion) is fixed | `docs/reviews/cycle6_test_run.md`; `docs/ISSUE_LEDGER.md`, `docs/DEVELOPMENT_LOG.md` |
 | Ruff | `ruff check backend tests benchmarks demos examples` — All checks passed | `docs/reviews/cycle5_test_run.md`; `docs/DEVELOPMENT_LOG.md` |
 | Frontend | Typecheck PASS; Vitest PASS (15 tests in 4 files); production build PASS (46 modules) | Cycle 5 independent test run (`docs/reviews/cycle5_test_run.md`) |
 | Lean workspace | `lake build` PASS (7 jobs) | Cycle-2 release audit |
 | Clean-room (10 steps) | **PASS** on all 10 steps in the Wave 6 verification record: dependency sync, Lean workspace build, frontend install/typecheck/tests/build, backend startup on an ephemeral loopback port, health + 11 operators + operator calls, anti-conflation 422, Lean valid/`sorry` checks, five demos, benchmark runner, MCP 2.3.0 stdio client | Wave 6 verification; `scripts/clean_room_verify.ps1`. No console transcript is checked into the repository, and the script's benchmark step rewrites `benchmarks/results/` (`M-08`) |
 
-The full backend suite is green at `152 passed`, measured three times during the Cycle 5 reviews (172.15 s, 171.20 s, 169.76 s; 2026-12-19). The earlier Cycle-3 figure of `140 passed` predates the Wave-10 Lean-audit repair and its regression tests. Any code change after this run requires a fresh full-suite run before release.
+The suite now collects **165 tests** (Wave 13 added 13 to the Cycle-5 count of 152). Cycle 6 measured `165 passed` twice (382.58 s technical review, 387.44 s release audit) and `1 failed, 164 passed` once (376.42 s independent test run, the timing-sensitive `test_c2t04_...` regression tracked as `C6-R-H-02`). The earlier Cycle-3 figure of `140 passed` and Cycle-5 figure of `152 passed` are marked history.
 
 ---
 
@@ -309,21 +310,21 @@ All 173 findings are registered with dispositions in `docs/ISSUE_LEDGER.md` §3.
 | Technical (Architecture · Mathematics · Adversarial Security) | 3 | 2 | 12 | 8 | **FAIL** |
 | Release & Benchmark | 0 | 5 (+1 deferred: Git) | 10 | 9 | **NOT RELEASE-READY** |
 
-The five Critical/High technical findings were repaired in Wave 6: `C2T-01` (nested-container `sympify` RCE), `C2T-02` (Lean notation spoofing), `C2T-03` (`canonical_form` artifact mis-binding), `C2T-04` (Lean admission control/cancellation), `C2T-05` (authentication/remote binds). The release audit's five Highs map to `ISS-019` (fixed in Wave 5), `FINAL_REPORT.md` missing (resolved by this document), `ARCH-03` (accepted trade-off), `ARCH-07` (`C2T-04`), and `W1-09` (`C2T-05`); `H-05` (Git) was deferred to the final commit step and is now closed locally by the M1–M9 commit series (§13).
+The five Critical/High technical findings were repaired in Wave 6: `C2T-01` (nested-container `sympify` RCE), `C2T-02` (Lean notation spoofing), `C2T-03` (`canonical_form` artifact mis-binding), `C2T-04` (Lean admission control/cancellation), `C2T-05` (authentication/remote binds). The release audit's five Highs map to `ISS-019` (fixed in Wave 5), `FINAL_REPORT.md` missing (resolved by this document), `ARCH-03` (accepted trade-off), `ARCH-07` (`C2T-04`), and `W1-09` (`C2T-05`); `H-05` (Git) was deferred to the final commit step and is now closed by the M1–M9 commit series published on GitHub (§13).
 
-**Cycle 3 (third independent review, 2026-12-19; see `docs/reviews/cycle3_tech_review.md`, `cycle3_release_review.md` and `cycle3_test_run.md`):** the technical review returned **FAIL** with 2 Critical Lean-audit findings (`C3T-01`, `C3T-02`), 5 Medium (`C3T-03`–`C3T-07`) and 1 Low (`C3T-08`); the release audit returned **PASS on artifact integrity** with 0 Critical, 0 new High, 7 Medium and 6 Low, and an overall **NOT RELEASE-READY** verdict; the independent test run **PASSED** (140 backend tests, Ruff, frontend typecheck, 15 Vitest tests, production build). `C3T-01`, `C3T-02` and `C3T-07` were repaired in Wave 10 (see §14); `C3T-08` and four release-audit Mediums were closed by documentation in Wave 9; the remaining Cycle-3 Medium/Low items are carried in the review documents and the ledger.
+**Cycle 3 (third independent review, 2026-12-19; see `docs/reviews/cycle3_tech_review.md`, `cycle3_release_review.md` and `cycle3_test_run.md`):** the technical review returned **FAIL** with 2 Critical Lean-audit findings (`C3T-01`, `C3T-02`), 5 Medium (`C3T-03`–`C3T-07`) and 1 Low (`C3T-08`); the release audit returned **PASS on artifact integrity** with 0 Critical, 0 new High, 7 Medium and 6 Low, and an overall **NOT RELEASE-READY** verdict; the independent test run **PASSED** (140 backend tests, Ruff, frontend typecheck, 15 Vitest tests, production build). `C3T-01`, `C3T-02` and `C3T-07` were repaired in Wave 10 (see §14); `C3T-08` and four release-audit Mediums were closed by documentation in Wave 9; Wave 13 repaired `C3T-03`–`C3T-06`; the remaining Cycle-3 release Medium/Low items are carried in the review documents and the ledger.
 
-**Cycle 4 (first clean cycle, 2026-12-19; see `docs/reviews/cycle4_tech_review.md`, `cycle4_release_review.md` and `cycle4_test_run.md`):** the technical review returned **PASS on the Critical/High gate** with 0 Critical and 0 High (1 new Medium `C4T-01`, 2 new Low `C4T-02`/`C4T-03`); the release audit returned **PASS on artifact integrity** with 0 Critical and 0 new High (1 Medium `C4-R-M-01`, 4 Low `C4-R-L-01`–`04`); the independent test run passed (152 backend tests, Ruff, frontend typecheck, 15 Vitest tests, production build). `C4-R-M-01` was fixed in Wave 11.
+**Cycle 4 (first clean cycle, 2026-12-19; see `docs/reviews/cycle4_tech_review.md`, `cycle4_release_review.md` and `cycle4_test_run.md`):** the technical review returned **PASS on the Critical/High gate** with 0 Critical and 0 High (1 new Medium `C4T-01`, 2 new Low `C4T-02`/`C4T-03`); the release audit returned **PASS on artifact integrity** with 0 Critical and 0 new High (1 Medium `C4-R-M-01`, 4 Low `C4-R-L-01`–`04`); the independent test run passed (152 backend tests, Ruff, frontend typecheck, 15 Vitest tests, production build). `C4-R-M-01` was fixed in Wave 11; `C4T-01` and `C4T-02` were repaired in Wave 13.
 
-**Cycle 5 (second clean cycle, 2026-12-19; see `docs/reviews/cycle5_tech_review.md`, `cycle5_release_review.md` and `cycle5_test_run.md`):** the technical review returned **PASS on the Critical/High gate** with 0 Critical and 0 High (4 new Medium `C5T-01`, `C5T-05`, `C5T-06`, `C5T-07`; 9 new Low `C5T-02`–`C5T-04`, `C5T-08`–`C5T-13`); the release audit returned **PASS on artifact integrity** with 0 Critical, 0 new High, 0 new Medium and 0 new Low, and verified `C4-R-M-01` resolved; the independent test run passed (152 backend tests, Ruff, frontend typecheck, 15 Vitest tests, production build). Together with Cycle 4 this completes the two consecutive clean cycles required by the release gate.
+**Cycle 5 (second clean cycle, 2026-12-19; see `docs/reviews/cycle5_tech_review.md`, `cycle5_release_review.md` and `cycle5_test_run.md`):** the technical review returned **PASS on the Critical/High gate** with 0 Critical and 0 High (4 new Medium `C5T-01`, `C5T-05`, `C5T-06`, `C5T-07`; 9 new Low `C5T-02`–`C5T-04`, `C5T-08`–`C5T-13`); the release audit returned **PASS on artifact integrity** with 0 Critical, 0 new High, 0 new Medium and 0 new Low, and verified `C4-R-M-01` resolved; the independent test run passed (152 backend tests, Ruff, frontend typecheck, 15 Vitest tests, production build). Together with Cycle 4 this completes the two consecutive clean cycles required by the release gate. Wave 13 then repaired the Cycle-5 Medium/Low register (`C5T-01`–`C5T-13`) and the carried `C3T-03`–`C3T-06`, `C2T-07`, `C2T-09`, `C2T-10` (see §14).
 
-**Git provenance:** `H-05` (no Git repository/commit history) is closed locally by the Git initialization with atomic milestone commits M1–M9; remote GitHub push is a host limitation (no `gh` CLI, no `GITHUB_TOKEN`/`GH_TOKEN`, no remote URL). `ARCH-03` is dispositioned as an accepted design trade-off (per-call subprocess isolation), and `ARCH-07`/`W1-09` retain documented residual scope (no client-disconnect cancellation on the synchronous REST/MCP verify path; loopback remains unauthenticated by design). `INV-01` and `ISS-019` are fixed in code; the Medium/Low findings from Cycles 1–5 remain open (see the review documents and the ledger).
+**Git provenance:** `H-05` (no Git repository/commit history) is closed by the atomic milestone commits M1–M9 published to GitHub (`https://github.com/rajveersinh-is-dev/MathMind`). `ARCH-03` is dispositioned as an accepted design trade-off (per-call subprocess isolation), and `ARCH-07`/`W1-09` retain documented residual scope (loopback remains unauthenticated by design; the synchronous REST and MCP verify paths now carry a request-scoped cancellation token). `INV-01` and `ISS-019` are fixed in code; Wave 13 repaired the Cycle-5 register and selected carried items, while the remaining Medium/Low findings from Cycles 1–5 stay open (see the review documents and the ledger).
 
 ---
 
 ## 14. Resolved Issues
 
-Earlier host/integration issues (`ISS-001`–`ISS-006`): MCP 2.3.0 API changes; Mathlib unavailability documented; snake_case MCP client attributes; natural-language conjecture normalisation; absent LLM keys documented; PowerShell 5.1 HTTP 422 parsing in the clean-room script.
+Earlier host/integration issues (`ISS-001`–`ISS-006`): MCP 2.3.0 API changes; Mathlib availability (now installed, with a restricted import policy); snake_case MCP client attributes; natural-language conjecture normalisation; absent LLM keys documented; PowerShell 5.1 HTTP 422 parsing in the clean-room script.
 
 Wave 2 repairs (`ISS-007`–`ISS-018`), each pinned by regression tests where noted:
 
@@ -355,25 +356,35 @@ Wave 10 (Cycle-3 Lean-audit repair, 2026-12-19) resolved the three Lean-audit fi
 
 The Lean precheck and Lean integration tests pass (18 passed in 7.09 s), and a replay of the two Cycle-3 payloads returns `verified=False`.
 
+Wave 13 (Mathlib enablement, agent packaging, Medium/Low repair, GitHub publication) resolved `C5T-01`–`C5T-13`, `C4T-01`, `C4T-02`, `C3T-03`–`C3T-06`, `C2T-07`, `C2T-09` and `C2T-10` (details in `docs/ISSUE_LEDGER.md` §4, Wave 13). Representative repairs: inconclusive analogy claims are no longer labelled `REFUTED`; `canonical_form` is derived on verified items; `pow()` exponents are bounded; terminal job statuses cannot be overwritten by `cancel_job`; the experiment route raises 404 instead of returning an unrelated record; telemetry failures no longer fail successful operator runs; the synchronous verify path receives a request-scoped cancellation token; request fields are bounded; loopback `Host`/`Origin` validation is installed; and live-owner jobs are no longer failed on heartbeat age alone. Mathlib is now installed, with `Mathlib.Data`/`Algebra`/`NumberTheory`/`Logic` imports accepted while `Mathlib.Tactic`/`Meta` remain blocked. The repository is published at `https://github.com/rajveersinh-is-dev/MathMind`.
+
+Wave 15 (Cycle-6 plugin & documentation sync, 2026-12-20) resolved the three in-scope Cycle-6 findings:
+
+- `C6-R-M-01` — the Claude Code plugin did not discover its bundled skill because the manifest declared no skill path. `.claude-plugin/plugin.json` now declares `"skills": ["./.claude-plugin/skills"]`; `claude plugin validate .` (Claude Code 2.1.348) lists `skills: mathmind:mathmind` under `Provides` alongside `mcpServers: mathmind` and still returns `✔ Validation passed` (the pre-existing missing-icon warning is unchanged).
+- `C6-R-M-02` — current-state full-suite figures updated to **165** across this report, `LIMITATIONS.md`, `docs/ISSUE_LEDGER.md` and `docs/DEVELOPMENT_LOG.md`, citing the Cycle-6 technical review (382.58 s), release audit (387.44 s) and independent test run (`1 failed, 164 passed`, 376.42 s). The `140` and `152` figures are kept only as marked history.
+- `C6T-01` — `SECURITY.md` and `LIMITATIONS.md` now state that rejecting `Mathlib.Tactic`/`Meta` is a lexical import filter, not a tactic-closure boundary: permitted Mathlib modules can transitively provide tactics, and the Stage-1 deny-list plus the axiom audit are the actual enforcement boundary.
+
+`C6-R-H-01` (release artifacts uncommitted/unpublished) and `C6-R-H-02` (non-deterministic cancellation regression) remain open and are tracked in `docs/ISSUE_LEDGER.md`.
+
 ---
 
 ## 15. Remaining Limitations
 
 From `LIMITATIONS.md` and the open ledger items:
 
-1. **Mathlib unavailable** (`mathlib_available: false`); only core/`Init`/`Std` proofs work. Toolchain drift exists between the host Lean, `lean_workspace/lean-toolchain`, and the benchmark's Lean 4.37.1.
+1. **Mathlib partly usable**: Mathlib is installed, but only `Mathlib.Data`/`Algebra`/`NumberTheory`/`Logic` imports are accepted directly and `Mathlib.Tactic`/`Meta` remain rejected (a lexical import filter; permitted modules can still transitively provide tactics, with the Stage-1 deny-list and axiom audit as the enforcement boundary). Toolchain drift exists between the host Lean, `lean_workspace/lean-toolchain` (`v4.38.0-rc2`), and the benchmark's recorded Lean 4.37.1.
 2. **No LLM API keys** on the host; the benchmark characterises deterministic local agents only.
 3. **Authentication is optional**: REST and MCP HTTP/SSE accept a shared bearer token and non-loopback binds fail closed without one, but loopback traffic is unauthenticated by design and MCP stdio is local-trust (`W1-09` residual).
 4. **Sandboxes are defence-in-depth**, not OS boundaries; Win32 containment is Windows-only; `in_process` mode is not a boundary.
-5. **Lean limits:** statement matching is normalized text (hardened with a notation deny-list and a clean-context core-syntax check), filtering is a deny-list, the synchronous REST/MCP verify route does not receive a client-disconnect cancellation token, and Mathlib is unavailable.
+5. **Lean limits:** statement matching is normalized text (hardened with a notation deny-list and a clean-context core-syntax check), filtering is a deny-list, and `Mathlib.Tactic`/`Meta` are rejected as direct imports (a lexical filter, not a tactic closure; the Stage-1 deny-list and axiom audit are the enforcement boundary), so many tactic-heavy proofs remain uncheckable. The synchronous REST and MCP verify paths now pass a request-scoped cancellation token (`C3T-03`).
 6. **API limits:** 2 MiB body cap; integrity-only bundle checksums.
 7. **Partial resource enforcement:** `max_cpu_time_s` unenforced; `max_iterations` honoured by only some operators; no retention policy for jobs/executions.
 8. **Parser scope:** bounded expression grammar; Unicode calculus/logic notation rejected; symbolic exponent bombs mitigated only by worker budget.
 9. **Finite search bounds:** Module C degree 1–4, modulus 2–10007; Module F `search_bound` 1–500, `trials` 1–50000; cannot prove universal statements without Lean.
 10. **Lean synthesis scope:** skeletons require tactic completion for non-trivial goals.
 11. **Import downgrades** to `CANDIDATE_KNOWLEDGE` when local Lean verification is unavailable.
-12. **Full-suite evidence**: `152 passed` recorded in the Cycle 5 independent test run (172.15 s; corroborated at 171.20 s and 169.76 s by the Cycle 5 technical and release reviews, 2026-12-19); a fresh run is required after any further code change.
-13. **Release gate and Git provenance**: the two-cycle requirement is met (Cycle 4 + Cycle 5, both 0 Critical/0 new High); Git provenance (`H-05`) is established locally with atomic milestone commits M1–M9, while remote GitHub push is a host limitation (no `gh` CLI, no `GITHUB_TOKEN`/`GH_TOKEN`, no remote URL). There is also no changelog/version tag (`L-03`), `SPEC.md` is absent (`L-02`), and other Medium/Low findings remain in `docs/ISSUE_LEDGER.md`.
+12. **Full-suite evidence**: the suite collects 165 tests; Cycle 6 (2026-12-20) recorded `165 passed` in the technical review (382.58 s) and release audit (387.44 s), and `1 failed, 164 passed` in the independent test run (376.42 s, the timing-sensitive `test_c2t04_...` regression, `C6-R-H-02`).
+13. **Release gate and Git provenance**: the two-cycle requirement is met (Cycle 4 + Cycle 5, both 0 Critical/0 new High); Cycle 6's technical review also returned PASS (0 Critical, 0 High), while its release audit's 2 new High (`C6-R-H-01`, `C6-R-H-02`) remain open. Git provenance (`H-05`) is established by the atomic milestone commits M1–M9 published to GitHub (`https://github.com/rajveersinh-is-dev/MathMind`). There is no changelog/version tag (`L-03`), `SPEC.md` is absent (`L-02`), and other Medium/Low findings remain in `docs/ISSUE_LEDGER.md`.
 
 ---
 
@@ -410,11 +421,13 @@ Configuration is via `.env.example` (`MATHMIND_DB_PATH`, `MATHMIND_HOST`, `MATHM
 From `MCP_INTEGRATION.md`:
 
 - **Transports:** `uv run mathmind-mcp --transport stdio` (default; logs to stderr), `--transport streamable-http --host 127.0.0.1 --port 8001` (endpoint `/mcp`), or `--transport sse`. Optional `--db-path` and `--execution-mode`.
-- **MCP surface:** 18 tools and 2 resources.
+- **MCP surface:** 18 tools, 4 guided prompts and 2 resources.
   - Resources: `mathmind://operators/catalog`, `mathmind://knowledge/tiers`.
+  - Guided prompts: `investigate_problem`, `discover_and_verify_invariant`, `refute_or_repair_conjecture`, `formalize_and_verify_lean4`.
   - Operator tools: `analyze_structure`, `search_representations`, `discover_invariants`, `transfer_analogy`, `find_recursive_structure`, `attack_conjecture`, `abstract_problem`, `refine_abstraction`, `experiment`, `generate_intermediate_lemmas`, `rank_reasoning_paths`.
   - Service tools: `orchestrate_reasoning`, `knowledge_search`, `knowledge_store`, `knowledge_dependencies`, `verify_lean`, `get_job_status`, `cancel_job`.
-- **Verified examples:** `examples/opencode/` (`opencode.json`, `verify_opencode.py`), `examples/antigravity/` (`mcp_config.json`, `verify_antigravity.py`), `examples/python_agent/agent_workflow.py`, `examples/generic_mcp_client/mcp_client_demo.py`.
+- **Packaged integrations (zero API keys):** Claude Code plugin (`.claude-plugin/plugin.json` + `.mcp.json`, companion skill `.claude-plugin/skills/mathmind/SKILL.md` declared through the manifest's `skills` path) and OpenCode skill (`.opencode/skills/mathmind/SKILL.md`).
+- **Verified examples:** `examples/opencode/` (`opencode.json`, `verify_opencode.py`), `examples/antigravity/` (`mcp_config.json`, `verify_antigravity.py`), `examples/claude_code/.mcp.json`, `examples/python_agent/agent_workflow.py`, `examples/generic_mcp_client/mcp_client_demo.py`.
 - **Minimal stdio client:** spawn `python -m mathmind.mcp.server --transport stdio` with `mcp.client.stdio.stdio_client`, initialise `ClientSession`, then call a tool, e.g. `attack_conjecture` with `{"conjecture": "n^2 - n + 41 is prime", "domain": "naturals", "search_bound": 45}` (the documented example returns `REFUTED`). With `mcp==2.3.0`, client responses use snake_case attributes (`res.is_error`, `init_res.server_info`).
 - REST clients can use the FastAPI server at `http://127.0.0.1:8000` (see `API_REFERENCE.md`).
 
@@ -426,6 +439,9 @@ Observed top level of `C:\Users\davea\OneDrive\Desktop\MathMind`:
 
 ```text
 .github/            CI workflow
+.claude-plugin/     Claude Code plugin manifest (declares the mathmind skill path)
+.opencode/          OpenCode skill (skills/mathmind/SKILL.md)
+.mcp.json           MCP server config used by the Claude Code plugin
 backend/            Python package (mathmind/{core,engines,operators,orchestrator,
                     knowledge,verification,api,mcp})
 benchmarks/         datasets, agents, runner, results/latest_report.json
@@ -435,7 +451,7 @@ docs/               ISSUE_LEDGER.md, DEVELOPMENT_LOG.md, REFERENCES.md,
                     reviews/ (wave1_*.md, cycle2_*.md)
 examples/           opencode/, antigravity/, python_agent/, generic_mcp_client/
 frontend/           React 19 + TypeScript + Vite + Vitest, 10 views
-lean_workspace/     Lean 4 Lake package MathMindLean
+lean_workspace/     Lean 4 Lake package MathMindLean (Mathlib in .lake/packages/)
 scripts/            dev/clean-room/commit PowerShell scripts
 tests/              unit/, mathematical/, integration/, api/, mcp/, e2e/, regression/
 .venv/              local virtual environment
@@ -446,13 +462,13 @@ INSTALLATION.md LICENSE LIMITATIONS.md MATHEMATICAL_METHODS.md MCP_INTEGRATION.m
 README.md SECURITY.md pyproject.toml uv.lock .env.example .python-version .gitignore
 ```
 
-Notably absent: `SPEC.md` (`L-02`) and a changelog/version tag (`L-03`). Git provenance is provided by the local repository initialized with atomic milestone commits M1–M9 (`H-05` closed locally); remote GitHub push is not available from this host (no `gh` CLI, no `GITHUB_TOKEN`/`GH_TOKEN`, no remote URL configured).
+Notably absent: `SPEC.md` (`L-02`) and a changelog/version tag (`L-03`). Git provenance is provided by the atomic milestone commits M1–M9, published at `https://github.com/rajveersinh-is-dev/MathMind` (`H-05` closed).
 
 ---
 
 ## 19. Release Instructions
 
-**Gate definition** (`docs/ISSUE_LEDGER.md`): at least two consecutive independent review-and-regression cycles covering Architect, Mathematical Researcher, Implementation Engineer, Adversarial Reviewer, Independent Tester and Release Auditor must complete with **0 unresolved Critical or High-severity issues**. The gate is **MET**: Cycles 1–3 produced blocking findings (all repaired or dispositioned), while Cycle 4 and Cycle 5 (2026-12-19) both reported 0 Critical and 0 new High across the technical review, release audit and independent test run, completing the two consecutive clean cycles. Git provenance (`H-05`) is established locally with atomic milestone commits M1–M9; remote GitHub push is a documented host limitation (no `gh` CLI, no `GITHUB_TOKEN`/`GH_TOKEN`, no remote URL).
+**Gate definition** (`docs/ISSUE_LEDGER.md`): at least two consecutive independent review-and-regression cycles covering Architect, Mathematical Researcher, Implementation Engineer, Adversarial Reviewer, Independent Tester and Release Auditor must complete with **0 unresolved Critical or High-severity issues**. The two-cycle gate is **MET** for Cycle 4 + Cycle 5: Cycles 1–3 produced blocking findings (all repaired or dispositioned), while Cycle 4 and Cycle 5 (2026-12-19) both reported 0 Critical and 0 new High across the technical review, release audit and independent test run. Cycle 6 (2026-12-20) re-reviewed the Wave 13 tree: the technical review returned **PASS on the Critical/High gate** (0 Critical, 0 Technical High), while the release audit raised 2 new High release items (`C6-R-H-01` publication provenance, `C6-R-H-02` test determinism) that remain open, plus 2 Medium (`C6-R-M-01`, `C6-R-M-02`) and the Low `C6T-01` that Wave 15 resolved. Git provenance (`H-05`) is established by the atomic milestone commits M1–M9 published to GitHub (`https://github.com/rajveersinh-is-dev/MathMind`).
 
 Steps to reach a release candidate:
 
@@ -466,9 +482,9 @@ Steps to reach a release candidate:
    uv run python -m benchmarks.runner --include-ablations --output benchmarks/results/latest_report.json
    powershell -ExecutionPolicy Bypass -File scripts/clean_room_verify.ps1
    ```
-2. **Cycle 3 findings**: `C3T-01`, `C3T-02` and `C3T-07` (Lean audit) are repaired (Wave 10); the carried Cycle-3 Mediums remain open with dispositions in `docs/ISSUE_LEDGER.md` §3.7.
-3. **Cycle 5 (complete):** the second complete independent review on the same tree returned 0 Critical and 0 new High, matching Cycle 4 (`docs/reviews/cycle5_tech_review.md`, `cycle5_release_review.md`, `cycle5_test_run.md`).
-4. **Git provenance:** the local repository is initialized with atomic milestone commits M1–M9 (`H-05` closed locally). Remote push/tag to GitHub cannot be performed from this host (no `gh` CLI, no `GITHUB_TOKEN`/`GH_TOKEN`, no remote URL configured); publish from a machine with credentials, or record the remote as a host limitation.
+2. **Cycle 3 findings**: `C3T-01`, `C3T-02` and `C3T-07` (Lean audit) were repaired in Wave 10, and `C3T-03`–`C3T-06` in Wave 13; the carried Cycle-3 release Mediums/Lows remain open with dispositions in `docs/ISSUE_LEDGER.md` §3.7.
+3. **Cycle 5 (complete):** the second complete independent review on the same tree returned 0 Critical and 0 new High, matching Cycle 4 (`docs/reviews/cycle5_tech_review.md`, `cycle5_release_review.md`, `cycle5_test_run.md`). Wave 13 repaired the Cycle-5 Medium/Low register; because those repairs post-date the last full-suite run, re-run step 1 before tagging.
+4. **Git provenance:** the repository is published at `https://github.com/rajveersinh-is-dev/MathMind` with atomic milestone commits M1–M9 pushed individually (`H-05` closed). A release tag remains to be created.
 5. **Release engineering:** add release notes/version tag and refresh `BENCHMARKS.md`/`README.md` against the final report snapshot.
 
 No release tag exists in this tree, and this report does not constitute a release approval.
@@ -490,4 +506,4 @@ No release tag exists in this tree, and this report does not constitute a releas
 - Novel mathematical algorithms: none is claimed, and no peer review exists.
 - Formal guarantees about the system: only six specific Lean declarations were kernel-checked; the sandboxes and Lean filter are defence-in-depth.
 
-**Bottom line:** MathMind is a significant piece of research infrastructure and engineering — plausibly useful as a callable, auditable reasoning tool for agents — but its scientific significance is not yet established. The honest next step is external evaluation against LLM agents on unsaturated benchmarks, with statistics across seeds; the two clean review cycles (Cycle 4 and Cycle 5) and local Git provenance required by its own release gate are complete, with remote publication remaining a host limitation.
+**Bottom line:** MathMind is a significant piece of research infrastructure and engineering — plausibly useful as a callable, auditable reasoning tool for agents — but its scientific significance is not yet established. The honest next step is external evaluation against LLM agents on unsaturated benchmarks, with statistics across seeds; the two clean review cycles (Cycle 4 and Cycle 5) and Git provenance required by its own release gate are complete, and the repository is published on GitHub.

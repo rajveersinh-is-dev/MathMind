@@ -6,20 +6,21 @@ This document records honest technical, mathematical, security, and host-environ
 
 ## 1. Host Environment & External Dependencies
 
-1. **Mathlib Is Not Pre-Cached Locally (`mathlib_available: false`)**:
-   - The host provides Lean and Lake through elan (observed Lean 4.37.x on the development host; `lean_workspace/lean-toolchain` pins the workspace toolchain).
-   - Mathlib is **not** cached in `lean_workspace/.lake/packages/mathlib`. To keep offline builds and clean-room validation reproducible without multi-gigabyte network fetches, `lean_workspace/` (`MathMindLean`) targets Lean 4 core/`Init`/`Std`.
-   - `ExecutionEnvironment.mathlib_available` and `/api/v1/health` probe this dynamically and report `false` unless Mathlib is explicitly added to `lean_workspace/`.
-   - Theorems requiring Mathlib tactics (`ring`, `linarith`, `nlinarith`, real analysis) cannot be elaborated until Mathlib is configured; standalone `Nat`/`Int`/core proofs (`simp`, `omega` where supported, `exact`, `decide`, `rfl`, `Nat.*`) verify cleanly.
+1. **Mathlib Is Installed but Only Partly Usable**:
+   - The host provides Lean and Lake through elan; `lean_workspace/lean-toolchain` pins `leanprover/lean4:v4.38.0-rc2`, and Mathlib is installed at `lean_workspace/.lake/packages/mathlib` (required from `lean_workspace/lakefile.toml`).
+   - `ExecutionEnvironment.mathlib_available` and `/api/v1/health` probe this dynamically and report the honest result (`true` on this host).
+   - The verifier accepts only the pure mathematical Mathlib roots `Mathlib.Data`, `Mathlib.Algebra`, `Mathlib.NumberTheory` and `Mathlib.Logic` as direct imports. `Mathlib.Tactic`, `Mathlib.Meta` and every other Mathlib root are rejected because they would let submitted source install tactics, macros and elaborators. This is a **lexical import filter, not a tactic-closure boundary**: permitted modules can transitively provide tactics (`omega`, `decide +native`, `native_decide`), so the actual enforcement boundary is the Stage-1 deny-list plus the axiom audit (see item 6).
+   - Theorems requiring tactics that are not transitively available (`ring`, `linarith`, `nlinarith`, …) still cannot be elaborated; core tactics (`simp`, `omega`, `exact`, `decide`, `rfl`) and the allowed Mathlib modules work.
 
-2. **No External LLM API Keys Configured on Host**:
-   - `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY` are absent from the host environment.
+2. **No External LLM API Keys Needed or Configured**:
+   - `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY` are absent from the host environment, and none is required.
    - MathMind's core reasoning engines (Modules A–H, Operators 1–11, Orchestrator) are strictly algorithmic and never depend on LLMs.
    - Benchmark Configurations (A)/(B)/(C) run deterministic local algorithmic/retrieval agents; optional OpenAI-compatible HTTP support exists only if an explicit key is supplied at runtime.
+   - Agent integration is zero-key as well: the Claude Code plugin (`.claude-plugin/`, `.mcp.json`) and OpenCode skill (`.opencode/skills/mathmind/`) launch the local MCP server, which exposes 18 tools, 4 guided prompts and 2 resources.
 
 3. **Toolchain Drift Between Host and Repository**:
    - `.python-version` pins Python 3.15 while `pyproject.toml` allows `>=3.12,<3.16`; CI installs 3.15 to match.
-   - The host default Lean may be newer than the toolchain pinned by `lean_workspace/lean-toolchain`; only the workspace pin is authoritative for `lake build`.
+   - The host default Lean and the benchmark report's Lean 4.37.1 may differ from the toolchain pinned by `lean_workspace/lean-toolchain` (`v4.38.0-rc2`); only the workspace pin is authoritative for `lake build`.
    - `pyproject.toml` declares `mcp>=2.0.0` while the code and documentation target the `mcp==2.3.0` API.
 
 ---
@@ -28,8 +29,8 @@ This document records honest technical, mathematical, security, and host-environ
 
 4. **Authentication Is Optional; Network Exposure Is Fail-Closed**:
    - REST and MCP HTTP/SSE refuse to bind to a non-loopback address unless `MATHMIND_API_TOKEN` is set. `MATHMIND_ALLOW_UNAUTHENTICATED_REMOTE=1` is an explicit, logged override that exposes every capability without authentication; loopback remains the default trust boundary.
-   - When the token is set, REST `/api/v1/*` (except health) and MCP HTTP/SSE require a bearer token; MCP `stdio` is local trust with no network listener.
-   - There is no per-user identity, authorization model, rate limiting, or `Host`/`Origin` validation (CSRF/DNS-rebinding hardening), so any local process or browser page that can reach the port is trusted once a request is sent.
+   - When the token is set, every REST HTTP route except `/api/v1/health` and CORS preflight (including root `/health` and the API docs) and MCP HTTP/SSE require a bearer token; MCP `stdio` is local trust with no network listener.
+   - A loopback `Host`/`Origin` validation middleware mitigates DNS-rebinding and browser CSRF, but there is no per-user identity, authorization model or rate limiting, so any local process that can reach the port is trusted once a request is sent.
 
 5. **Sandboxes Are Defence-in-Depth, Not OS Security Boundaries**:
    - The Level-1/Level-2 sandboxes and the worker runner are Python-level allowlists plus process isolation. Untrusted children run with the host user's privileges; no restricted token, AppContainer, or OS-level filesystem/network isolation is applied.
@@ -39,8 +40,8 @@ This document records honest technical, mathematical, security, and host-environ
 6. **Lean Verification Limits**:
    - Lean source is untrusted code. The verifier rejects execution-capable commands lexically, validates `theorem_name`, proves declaration provenance with a Lean probe, separates audit output behind a per-run sentinel, and runs Lean under a timeout/output cap/Job Object. The lexical filter is a deny-list, not a formal guarantee of non-executability.
    - Statement checking now elaborates `expected_statement` in a clean context (source imports only, `pp.notation false`) and compares core-syntax prints; a notation-enabled fallback remains for statements that only elaborate against source-declared names, and the comparison is still normalized pretty-printed text rather than elaborated `Expr` equality.
-   - Lean runs are admission-controlled by a process-wide semaphore (`MATHMIND_MAX_CONCURRENT_LEAN`, default 4) and accept a `CancellationToken` polled every 50 ms; the synchronous REST/MCP verify routes do not construct a request-scoped token, so client-disconnect cancellation remains absent there.
-   - No Mathlib means many real-world statements cannot be checked at all.
+   - Lean runs are admission-controlled by a process-wide semaphore (`MATHMIND_MAX_CONCURRENT_LEAN`, default 4) and accept a `CancellationToken` polled every 50 ms; the synchronous REST and MCP verify paths now construct a request-scoped token that is cancelled on client disconnect or server shutdown.
+   - `Mathlib.Tactic`/`Meta` remain rejected as direct imports, but this is a lexical import filter, not a tactic closure: permitted Mathlib modules can transitively expose tactics. The actual Lean enforcement boundary is the Stage-1 deny-list (for example `native_decide`, `set_option` and `Lean.ofReduceBool` are rejected) plus the axiom audit, which flags any non-standard axiom. Many tactic-heavy real-world statements still cannot be checked.
 
 7. **API Request Limits**:
    - HTTP request bodies are capped at **2 MiB** (`MAX_REQUEST_BODY_BYTES`); larger requests receive HTTP 413 (`PAYLOAD_TOO_LARGE`). This bounds, but does not eliminate, memory pressure from many concurrent requests.
@@ -74,5 +75,5 @@ This document records honest technical, mathematical, security, and host-environ
 
 ## 4. Test & Release Status
 
-13. **Test Suite State**: The previously known failure (`ISS-019`, a stale `max_memory_mb == 512` assertion) is fixed; `tests/unit/test_schemas_and_enums.py` passes (4 passed, 2026-12-19). Cycle 5 re-ran the full release surface on 2026-12-19: `152 passed` backend tests (`docs/reviews/cycle5_test_run.md`, 172.15 s; corroborated at 171.20 s and 169.76 s by the Cycle 5 technical and release reviews), Ruff clean, frontend typecheck PASS, 15 Vitest tests PASS and the production build PASS (46 modules). The full suite remains the release authority and must be green before tagging.
-14. **Release Gate & Git Provenance**: Cycle 4 and Cycle 5 both completed with 0 Critical and 0 new High findings, so the two consecutive clean independent review-and-regression cycles required by the release gate are complete (`docs/reviews/cycle4_*.md`, `docs/reviews/cycle5_*.md`). The local Git repository is initialized with atomic milestone commits M1–M9, closing `H-05` locally. Remote GitHub push cannot be performed from this host: the `gh` CLI is not installed, `GITHUB_TOKEN`/`GH_TOKEN` are absent, and no remote URL is configured. This is recorded as an honest host limitation, not a project defect. Carried Medium/Low findings remain in `docs/ISSUE_LEDGER.md`.
+13. **Test Suite State**: The suite now collects **165 tests**. Cycle 6 (2026-12-20) re-ran the full release surface on the Wave 13 tree: the technical review recorded `165 passed` in 382.58 s and the release audit `165 passed` in 387.44 s (`docs/reviews/cycle6_tech_review.md`, `cycle6_release_review.md`), Ruff clean; the independent test run recorded `1 failed, 164 passed` in 376.42 s (`docs/reviews/cycle6_test_run.md`). The single failure is the timing-sensitive regression `test_c2t04_cancelled_lean_check_stops_and_cleans_tmp_checks`, which races a 0.3 s cancellation timer against Lean startup and reads the shared `lean_workspace/.tmp_checks` directory (open as `C6-R-H-02`); it is a test-harness race, not evidence that cancellation itself is broken. Frontend typecheck, 15 Vitest tests and the production build still pass. The `152 passed` Cycle 5 run is superseded history. The full suite must be deterministically green before tagging.
+14. **Release Gate & Git Provenance**: Cycle 4 and Cycle 5 both completed with 0 Critical and 0 new High findings, so the two consecutive clean independent review-and-regression cycles required by the release gate are complete (`docs/reviews/cycle4_*.md`, `docs/reviews/cycle5_*.md`). Cycle 6 (2026-12-20) re-reviewed the Wave 13 tree: the technical review returned **PASS on the Critical/High gate** (0 Critical, 0 High), while the release audit raised 2 new High (`C6-R-H-01` uncommitted/unpublished release artifacts, `C6-R-H-02` non-deterministic cancellation regression), 2 Medium (`C6-R-M-01`, `C6-R-M-02`) and 3 Low; Wave 15 resolved `C6-R-M-01`, `C6-R-M-02` and `C6T-01`. The repository is published at `https://github.com/rajveersinh-is-dev/MathMind` (remote `origin`) with the commits pushed individually, closing `H-05`. Wave 13 resolved `C5T-01`–`C5T-13`, `C4T-01`, `C4T-02`, `C3T-03`–`C3T-06`, `C2T-07`, `C2T-09` and `C2T-10`; carried Medium/Low findings (including `C2T-17`, `C4T-03`, `ARCH-09` and `ARCH-10`) remain in `docs/ISSUE_LEDGER.md`.

@@ -182,7 +182,7 @@ Wave 6 repaired the Critical/High findings from the Cycle-2 independent reviews 
 Scope: `BENCHMARKS.md`, `SECURITY.md`, `LIMITATIONS.md`, `docs/ISSUE_LEDGER.md`, `docs/DEVELOPMENT_LOG.md`.
 
 - `BENCHMARKS.md` re-synchronized with `benchmarks/results/latest_report.json` (`rep_5c8d01e28044`, created `2026-12-19T14:08:52.685087+00:00`): report identity, every latency cell, Lean task durations, and the Config C `in_process` execution-mode disclosure (the report records `environment.sandboxed = false`; `in_process` is not a security boundary). No benchmark was run in this wave and `latest_report.json` was not modified.
-- `SECURITY.md` updated for the Cycle-2 repairs: fail-closed remote binds and bearer auth for REST and MCP HTTP/SSE, Lean notation/attribute deny-list, clean-context statement elaboration, Lean concurrency cap and cancellation token, plus the residuals that remain (textual statement comparison, no request-scoped cancellation on the synchronous verify routes, no `Host`/`Origin` validation).
+- `SECURITY.md` updated for the Cycle-2 repairs: fail-closed remote binds and bearer auth for REST and MCP HTTP/SSE, Lean notation/attribute deny-list, clean-context statement elaboration, Lean concurrency cap and cancellation token, plus the residuals at the time (textual statement comparison remains; request-scoped cancellation on the synchronous verify routes and `Host`/`Origin` validation were later repaired in Wave 13).
 - `LIMITATIONS.md` synchronized with the same controls and residuals; the `ISS-019` test failure and release-gate items were refreshed (only `H-05` Git commit/push remained at the time; superseded by Cycle 3, see Wave 9).
 - `docs/ISSUE_LEDGER.md`: added the Cycle-2 register (§3.6), marked `INV-01`, `C2T-01`–`C2T-05` and `C2-H-01`–`C2-H-05` Resolved, updated the carried Wave-1 rows, and recorded the Wave 6/7 cycle status.
 - `docs/DEVELOPMENT_LOG.md`: this entry.
@@ -272,11 +272,56 @@ Scope: `docs/ISSUE_LEDGER.md`, `docs/DEVELOPMENT_LOG.md`, `FINAL_REPORT.md`, `LI
 
 **Git provenance and host limitation.**
 - The local Git repository is initialized with atomic milestone commits M1–M9, closing `H-05` locally.
-- Remote GitHub push is not possible from this host: the `gh` CLI is not installed, `GITHUB_TOKEN`/`GH_TOKEN` are absent, and no remote URL is configured. It is documented as an honest host limitation rather than a project defect.
+- Remote GitHub push was not possible from this host at the time: the `gh` CLI was not installed, `GITHUB_TOKEN`/`GH_TOKEN` were absent, and no remote URL was configured. It was documented as an honest host limitation rather than a project defect. **(Superseded by Wave 13: the repository is now published at `https://github.com/rajveersinh-is-dev/MathMind`.)**
 
 **Verification evidence (2026-12-19):**
 - Cycle 5 full-suite runs: `152 passed` in 172.15 s (`cycle5_test_run.md`), 171.20 s (`cycle5_tech_review.md`) and 169.76 s (`cycle5_release_review.md`).
 - Frontend (`cycle5_test_run.md`): typecheck PASS; 15 Vitest tests in 4 files PASS; production build PASS (46 modules).
 - Documentation-only change: only the four files in scope were modified; no source, test or benchmark artifact was changed.
 
-**Release gate at the end of Wave 12: MET** for the two-cycle requirement, with remote publication remaining a documented host limitation.
+**Release gate at the end of Wave 12: MET** for the two-cycle requirement; remote publication was still a documented host limitation at that point.
+
+---
+
+## Wave 13 — Mathlib Enablement, Agent-Integration Packaging, Medium/Low Repair & GitHub Publication (2026-12-19)
+
+Scope of this documentation sync: `docs/ISSUE_LEDGER.md`, `docs/DEVELOPMENT_LOG.md`, `SECURITY.md`, `LIMITATIONS.md`, `FINAL_REPORT.md`.
+
+**Mathlib enablement.**
+- Mathlib is installed in `lean_workspace/.lake/packages/mathlib` and required from `lean_workspace/lakefile.toml` (`[[require]] name = "mathlib", scope = "leanprover-community"`). The workspace toolchain is `leanprover/lean4:v4.38.0-rc2`.
+- `core/reproducibility.py::probe_mathmind_versions` now reports `mathlib_available=True` on this host, and `/health` exposes the same honest probe.
+- `verification/lean_backend.py` accepts `Mathlib.Data`, `Mathlib.Algebra`, `Mathlib.NumberTheory` and `Mathlib.Logic` imports only while `probe_mathlib_available()` is true. `Mathlib.Tactic`, `Mathlib.Meta` and all other Mathlib roots remain blocked: they would let submitted source install tactics, macros and elaborators, defeating the Stage-1 audit.
+- The checked-in benchmark report (`rep_5c8d01e28044`) was produced before this change and still records `mathlib_available: false` and Lean 4.37.1; it was not regenerated in this documentation wave.
+
+**Agent integration (zero external API keys).**
+- Claude Code plugin: `.claude-plugin/plugin.json` (name `mathmind`, version `0.1.0`, MIT, repository URL) with the companion skill `.claude-plugin/skills/mathmind/SKILL.md`, configured through `.mcp.json` to launch `uv run mathmind-mcp --transport stdio`.
+- OpenCode skill: `.opencode/skills/mathmind/SKILL.md`, driving the same local stdio MCP server.
+- Four guided MCP prompts are registered in `backend/mathmind/mcp/server.py`: `investigate_problem`, `discover_and_verify_invariant`, `refute_or_repair_conjecture`, `formalize_and_verify_lean4` (18 tools and 2 resources remain).
+- No external API keys are needed: the engines, operators, orchestrator, Lean verifier and knowledge memory are deterministic and local.
+
+**Cycle-5 Medium/Low repairs.**
+Resolved in Wave 13: `C5T-01`–`C5T-13`, `C4T-01`, `C4T-02`, `C3T-03`–`C3T-06`, `C2T-07`, `C2T-09`, `C2T-10` (details and per-item evidence in `docs/ISSUE_LEDGER.md` §4, Wave 13). Representative repairs: inconclusive analogy claims are no longer labelled `REFUTED`; `canonical_form` is derived on verified items; `pow()` exponents are bounded; terminal job statuses cannot be overwritten by `cancel_job`; the experiment route raises 404 instead of returning an unrelated record; telemetry failures no longer fail successful operator runs; the synchronous verify paths receive a request-scoped cancellation token; request schemas have per-field bounds; loopback `Host`/`Origin` validation is installed; and live-owner jobs are no longer failed on heartbeat age alone.
+Still open after Wave 13: `C2T-17`, `C4T-03`, `ARCH-09`, `ARCH-10`, `C3-R-M-03`, `C3-R-M-05`–`C3-R-M-07`, the Cycle-3 release Lows and other carried Medium/Low items.
+
+**GitHub publication.**
+- Repository created at `https://github.com/rajveersinh-is-dev/MathMind`; `origin` points there and the commits were pushed individually. `H-05` is closed.
+
+**Verification note.**
+- The `152 passed` Cycle 5 run is superseded: the suite now collects **165 tests**. Cycle 6 (2026-12-20) recorded `165 passed` in the technical review (382.58 s) and release audit (387.44 s), and `1 failed, 164 passed` in the independent test run (376.42 s) because of the timing-sensitive `test_c2t04_cancelled_lean_check_stops_and_cleans_tmp_checks` regression (`C6-R-H-02`, see Wave 15). Ruff is clean; frontend typecheck/15 Vitest tests/build pass.
+
+---
+
+## Wave 15 — Cycle-6 Plugin & Documentation Sync (2026-12-20)
+
+Scope: `.claude-plugin/plugin.json`, `SECURITY.md`, `LIMITATIONS.md`, `FINAL_REPORT.md`, `docs/ISSUE_LEDGER.md`, `docs/DEVELOPMENT_LOG.md`.
+
+**Cycle 6 independent reviews (2026-12-20, on the Wave 13 tree).**
+- Technical review (`docs/reviews/cycle6_tech_review.md`): **PASS on the Critical/High gate** — 0 Critical, 0 High. All 20 named probe groups were re-run (18 resolved, `C3T-06` and `C5T-13` partially resolved); new Low findings `C6T-01`–`C6T-09`. Full suite: `165 passed in 382.58s`; Ruff clean.
+- Release & Benchmark audit (`cycle6_release_review.md`): 0 Critical, 2 new High (`C6-R-H-01` uncommitted/unpublished release artifacts, `C6-R-H-02` non-deterministic cancellation regression), 2 Medium (`C6-R-M-01` plugin skill not loaded, `C6-R-M-02` stale full-suite count) and 3 Low (`C6-R-L-01`–`03`). Zero-API-key requirement PASS; MCP surface 18 tools/4 prompts/2 resources PASS. Full suite: `165 passed in 387.44s`. Overall **NOT RELEASE-READY**.
+- Independent test run (`cycle6_test_run.md`): backend suite **FAIL** — `1 failed, 164 passed` in 376.42 s (the timing-sensitive `test_c2t04_...`); Ruff, frontend typecheck, 15 Vitest tests, frontend build and both example verifiers PASS.
+
+**Wave 15 dispositions.**
+- `C6-R-M-01` (plugin did not load its bundled skill): `.claude-plugin/plugin.json` now declares `"skills": ["./.claude-plugin/skills"]`. `claude plugin validate .` (Claude Code 2.1.348) now lists `skills: mathmind:mathmind` under `Provides` and still returns `✔ Validation passed`; the pre-existing missing-icon warning is unchanged. The skill stays at `.claude-plugin/skills/mathmind/SKILL.md` so `examples/claude_code/verify_claude_code.py` (out of scope this wave) keeps working.
+- `C6-R-M-02` (stale full-suite count): current-state figures updated to **165** across `FINAL_REPORT.md`, `LIMITATIONS.md`, `docs/ISSUE_LEDGER.md` and this log, citing the Cycle-6 technical review (382.58 s), release audit (387.44 s) and test run (`1 failed, 164 passed`, 376.42 s). The 140 and 152 figures are kept only as marked history.
+- `C6T-01` (Mathlib import-policy documentation): `SECURITY.md` and `LIMITATIONS.md` now state that rejecting `Mathlib.Tactic`/`Meta` is a lexical import filter, not a tactic-closure boundary; permitted Mathlib modules can transitively provide tactics, and the Stage-1 deny-list plus the axiom audit are the actual enforcement boundary.
+- `C6-R-H-01` and `C6-R-H-02` remain open; they are outside this wave's scope.
