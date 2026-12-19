@@ -11,6 +11,7 @@ from collections import deque
 from typing import Any, Callable
 
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from mathmind.core.enums import (
@@ -323,6 +324,24 @@ class KnowledgeRepository:
     # Knowledge CRUD, Deduplication & Versioning
     # ------------------------------------------------------------------
 
+    def _find_latest_duplicate(
+        self, fingerprint: str, canonical_form: str, tier: str
+    ) -> KnowledgeItemModel | None:
+        """Return the newest item matching the repository dedup key."""
+        return (
+            self.session.execute(
+                select(KnowledgeItemModel)
+                .where(
+                    KnowledgeItemModel.structural_fingerprint == fingerprint,
+                    KnowledgeItemModel.canonical_form == canonical_form,
+                    KnowledgeItemModel.tier == tier,
+                )
+                .order_by(KnowledgeItemModel.version.desc())
+            )
+            .scalars()
+            .first()
+        )
+
     def create_item_with_status(
         self, req: KnowledgeCreateRequest
     ) -> tuple[KnowledgeItemDTO, bool]:
@@ -331,7 +350,14 @@ class KnowledgeRepository:
         Returns ``(item_dto, created)`` where ``created`` is False if ``on_duplicate='return_existing'``
         returned an existing record.
         """
-        canonical_form = (req.canonical_form or req.statement_text).strip()
+        if req.tier == KnowledgeTier.VERIFIED_KNOWLEDGE:
+            # canonical_form is only a display/search alias, never a
+            # certification input; for verified items derive it from the
+            # authoritative statement so a client cannot index a proven claim
+            # under a misleading alias (C5T-02).
+            canonical_form = req.statement_text.strip()
+        else:
+            canonical_form = (req.canonical_form or req.statement_text).strip()
         item_id = f"ki_{uuid.uuid4().hex[:16]}"
         self._enforce_epistemic_invariants(
             req.tier,
@@ -347,15 +373,9 @@ class KnowledgeRepository:
             or compute_structural_fingerprint(canonical_form, req.domain)
         )
 
-        existing = self.session.execute(
-            select(KnowledgeItemModel)
-            .where(
-                KnowledgeItemModel.structural_fingerprint == fingerprint,
-                KnowledgeItemModel.canonical_form == canonical_form,
-                KnowledgeItemModel.tier == req.tier.value,
-            )
-            .order_by(KnowledgeItemModel.version.desc())
-        ).scalars().first()
+        existing = self._find_latest_duplicate(
+            fingerprint, canonical_form, req.tier.value
+        )
 
         parent_version_id: str | None = None
         next_version = 1
@@ -380,25 +400,61 @@ class KnowledgeRepository:
                 )
 
         now = utc_now_iso()
-        row = KnowledgeItemModel(
-            id=item_id,
-            title=req.title,
-            domain=req.domain,
-            tier=req.tier.value,
-            verification_status=req.verification_status.value,
-            statement_text=req.statement_text,
-            canonical_form=canonical_form,
-            structural_fingerprint=fingerprint,
-            payload_json=json.dumps(req.payload),
-            reproducibility_json=req.reproducibility.model_dump_json(),
-            verification_artifact_id=req.verification_artifact_id,
-            version=next_version,
-            parent_version_id=parent_version_id,
-            created_at=now,
-            updated_at=now,
-        )
-        self.session.add(row)
-        self.session.flush()
+
+        def _build_row(version: int, parent_id: str | None) -> KnowledgeItemModel:
+            return KnowledgeItemModel(
+                id=item_id,
+                title=req.title,
+                domain=req.domain,
+                tier=req.tier.value,
+                verification_status=req.verification_status.value,
+                statement_text=req.statement_text,
+                canonical_form=canonical_form,
+                structural_fingerprint=fingerprint,
+                payload_json=json.dumps(req.payload),
+                reproducibility_json=req.reproducibility.model_dump_json(),
+                verification_artifact_id=req.verification_artifact_id,
+                version=version,
+                parent_version_id=parent_id,
+                created_at=now,
+                updated_at=now,
+            )
+
+        row = _build_row(next_version, parent_version_id)
+        try:
+            self.session.add(row)
+            self.session.flush()
+        except IntegrityError:
+            # A concurrent create won the check-then-insert race and the
+            # unique dedup index rejected this row. Resolve it exactly like a
+            # duplicate found by the SELECT above. Rolling back is safe here:
+            # nothing this method added has been committed yet.
+            self.session.rollback()
+            existing = self._find_latest_duplicate(
+                fingerprint, canonical_form, req.tier.value
+            )
+            if existing is None:
+                raise
+            if req.on_duplicate == "return_existing":
+                return _item_to_dto(existing), False
+            if req.on_duplicate == "error":
+                raise DuplicateKnowledgeError(
+                    f"Duplicate knowledge item exists in tier {req.tier.value!r}",
+                    existing_id=existing.id,
+                ) from None
+            # create_version: retry once against the now-current version.
+            parent_version_id = existing.id
+            next_version = int(existing.version) + 1
+            row = _build_row(next_version, parent_version_id)
+            self.session.add(row)
+            try:
+                self.session.flush()
+            except IntegrityError as exc:
+                self.session.rollback()
+                raise DuplicateKnowledgeError(
+                    "Concurrent version creation conflict for the same knowledge item",
+                    existing_id=existing.id,
+                ) from exc
 
         for dep in req.dependencies:
             dep_row = KnowledgeDependencyModel(
@@ -436,12 +492,16 @@ class KnowledgeRepository:
         if source is None:
             raise KnowledgeNotFoundError(f"Knowledge item {item_id!r} not found.")
 
+        # canonical_form is a display/search alias; on promotion derive it
+        # from the authoritative statement instead of carrying a potentially
+        # misleading client-supplied alias into a verified item (C5T-02).
+        canonical_form = source.statement_text.strip()
         self._enforce_epistemic_invariants(
             KnowledgeTier.VERIFIED_KNOWLEDGE,
             VerificationStatus.VERIFIED,
             verification_artifact_id,
             statement_text=source.statement_text,
-            canonical_form=source.canonical_form,
+            canonical_form=canonical_form,
             knowledge_item_id=source.id,
         )
 
@@ -454,7 +514,7 @@ class KnowledgeRepository:
             tier=KnowledgeTier.VERIFIED_KNOWLEDGE.value,
             verification_status=VerificationStatus.VERIFIED.value,
             statement_text=source.statement_text,
-            canonical_form=source.canonical_form,
+            canonical_form=canonical_form,
             structural_fingerprint=source.structural_fingerprint,
             payload_json=source.payload_json,
             reproducibility_json=source.reproducibility_json,
@@ -465,7 +525,15 @@ class KnowledgeRepository:
             updated_at=now,
         )
         self.session.add(promoted)
-        self.session.flush()
+        try:
+            self.session.flush()
+        except IntegrityError as exc:
+            # Another process promoted the same source concurrently.
+            self.session.rollback()
+            raise DuplicateKnowledgeError(
+                f"Knowledge item {source.id!r} was already promoted concurrently",
+                existing_id=source.id,
+            ) from exc
 
         dep_row = KnowledgeDependencyModel(
             id=f"kd_{uuid.uuid4().hex[:16]}",
@@ -786,6 +854,8 @@ class KnowledgeRepository:
 
         # Map original bundle item IDs to stored item IDs for dependency restoration
         id_remap: dict[str, str] = {}
+        # Dedup keys already claimed by this import; mirrors the DB unique index.
+        imported_dedup_keys: set[tuple[str, str, str, int]] = set()
 
         for item in bundle.items:
             existing = self.session.execute(
@@ -884,15 +954,54 @@ class KnowledgeRepository:
                     "a trusted artifact."
                 )
 
+            # canonical_form is just a display/search alias; for a verified
+            # item derive it from the authoritative statement instead of
+            # trusting the bundle-supplied alias (C5T-02).
+            stored_canonical_form = (
+                item.statement_text.strip()
+                if target_tier == KnowledgeTier.VERIFIED_KNOWLEDGE
+                else item.canonical_form
+            )
+
             # Enforce anti-conflation before DB insert
             self._enforce_epistemic_invariants(
                 target_tier,
                 target_status,
                 target_artifact_id,
                 statement_text=item.statement_text,
-                canonical_form=item.canonical_form,
+                canonical_form=stored_canonical_form,
                 knowledge_item_id=item.id,
             )
+
+            # Respect the unique dedup index: never insert a second row with
+            # the same (fingerprint, canonical_form, tier, version).
+            dedup_key = (
+                item.structural_fingerprint,
+                stored_canonical_form,
+                target_tier.value,
+                int(item.version),
+            )
+            duplicate = None
+            if dedup_key not in imported_dedup_keys:
+                duplicate = self.session.execute(
+                    select(KnowledgeItemModel).where(
+                        KnowledgeItemModel.structural_fingerprint
+                        == item.structural_fingerprint,
+                        KnowledgeItemModel.canonical_form == stored_canonical_form,
+                        KnowledgeItemModel.tier == target_tier.value,
+                        KnowledgeItemModel.version == item.version,
+                    )
+                ).scalars().first()
+            if dedup_key in imported_dedup_keys or duplicate is not None:
+                skipped_count += 1
+                if duplicate is not None:
+                    id_remap[item.id] = duplicate.id
+                warnings.append(
+                    f"Item {item.id!r} ({item.title}) skipped: an item with the same "
+                    "structural fingerprint, canonical form, tier and version already exists."
+                )
+                continue
+            imported_dedup_keys.add(dedup_key)
 
             now = utc_now_iso()
             row = KnowledgeItemModel(
@@ -902,7 +1011,7 @@ class KnowledgeRepository:
                 tier=target_tier.value,
                 verification_status=target_status.value,
                 statement_text=item.statement_text,
-                canonical_form=item.canonical_form,
+                canonical_form=stored_canonical_form,
                 structural_fingerprint=item.structural_fingerprint,
                 payload_json=json.dumps(item_payload),
                 reproducibility_json=item.reproducibility.model_dump_json(),
@@ -917,7 +1026,15 @@ class KnowledgeRepository:
             imported_ids.append(item.id)
             imported_count += 1
 
-        self.session.flush()
+        try:
+            self.session.flush()
+        except IntegrityError as exc:
+            # A concurrent import claimed the same dedup key after our check.
+            self.session.rollback()
+            raise DuplicateKnowledgeError(
+                "Knowledge bundle import conflicts with an existing item's "
+                "dedup key (fingerprint/canonical_form/tier/version)."
+            ) from exc
 
         for dep in bundle.dependencies:
             src = id_remap.get(dep.source_id)

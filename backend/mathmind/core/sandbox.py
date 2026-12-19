@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import os
 import re
 import subprocess
@@ -40,6 +41,8 @@ MAX_EXPONENT_MAGNITUDE = 1000
 MAX_SYMPY_OPS = 512
 MAX_SYMPY_DEPTH = 32
 DEFAULT_MAX_OUTPUT_BYTES = 262144
+
+_LOGGER = logging.getLogger(__name__)
 
 _ALLOWED_SYMPY_FUNCTIONS: dict[str, Any] = {
     "sin": sp.sin,
@@ -194,16 +197,36 @@ def _check_notation_tokens(text: str) -> None:
         )
 
 
+def _find_postfix_factorial_bang(s: str) -> int:
+    """Return the index of the next ``!`` outside string literals and not part of ``!=``.
+
+    String literals (including f-strings) are skipped so that conversion
+    specifiers such as ``f"{x!r}"`` are not mistaken for postfix factorials.
+    """
+    quote: str | None = None
+    escaped = False
+    for i, ch in enumerate(s):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "!" and (i + 1 >= len(s) or s[i + 1] != "="):
+            return i
+    return -1
+
+
 def rewrite_postfix_factorial(expr_str: str) -> str:
     """Rewrite postfix factorial notation such as ``n!`` or ``(n + 1)!`` to ``factorial(...)``."""
     s = expr_str
     while True:
-        # Find next '!' that is NOT '!='
-        idx = -1
-        for i, ch in enumerate(s):
-            if ch == "!" and (i + 1 >= len(s) or s[i + 1] != "="):
-                idx = i
-                break
+        # Find next '!' outside string literals that is NOT '!='
+        idx = _find_postfix_factorial_bang(s)
         if idx == -1:
             return s
         if idx == 0:
@@ -321,7 +344,7 @@ def _extract_constant_number(node: ast.AST) -> int | float | None:
         if inner is not None:
             return -inner if isinstance(node.op, ast.USub) else inner
     if isinstance(node, ast.BinOp) and isinstance(
-        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
+        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)
     ):
         left = _extract_constant_number(node.left)
         right = _extract_constant_number(node.right)
@@ -334,6 +357,20 @@ def _extract_constant_number(node: ast.AST) -> int | float | None:
                 return left * right
             if isinstance(node.op, ast.Div) and right != 0:
                 return left / right
+            if isinstance(node.op, ast.Pow):
+                # Never materialise the power just to bound-check it: callers
+                # only compare its magnitude with a small limit, so a cheap
+                # float estimate is sufficient and cannot become a memory
+                # bomb itself (unlike computing left**right exactly).
+                if right == 0:
+                    return 1
+                try:
+                    magnitude = float(abs(left)) ** right
+                except (OverflowError, ValueError, ZeroDivisionError):
+                    return float("inf")
+                if isinstance(magnitude, complex) or magnitude != magnitude:
+                    return None
+                return magnitude
     return None
 
 
@@ -738,6 +775,24 @@ def _validate_level2_predicate(predicate: str) -> str:
                 raise SandboxViolationError(
                     f"Function {node.func.id!r} is not permitted in predicates"
                 )
+            if node.func.id == "pow":
+                # ``pow`` is whitelisted, so the ``**`` exponent guard above
+                # must also cover its exponent argument or it becomes an
+                # unbounded-computation bypass: pow(10, 10 ** 9).
+                exponent_node = node.args[1] if len(node.args) >= 2 else None
+                for keyword in node.keywords:
+                    if keyword.arg == "exp":
+                        exponent_node = keyword.value
+                exp_val = (
+                    _extract_constant_number(exponent_node)
+                    if exponent_node is not None
+                    else None
+                )
+                if exp_val is not None and abs(exp_val) > MAX_EXPONENT_MAGNITUDE:
+                    raise SandboxViolationError(
+                        f"Exponent magnitude {abs(exp_val)} exceeds limit "
+                        f"({MAX_EXPONENT_MAGNITUDE})"
+                    )
             for keyword in node.keywords:
                 if keyword.arg is not None and "_" in keyword.arg:
                     raise SandboxViolationError(
@@ -824,7 +879,14 @@ def run_sandboxed_predicate(
                 cwd=tmp_dir,
                 env=scrubbed_env,
             )
-            job.assign_pid(proc.pid)
+            if not job.assign_pid(proc.pid) and sys.platform == "win32":
+                # Without job assignment the memory cap and process limit are
+                # silently unenforced for this child; surface that loudly.
+                _LOGGER.warning(
+                    "Failed to assign sandbox PID %d to the Win32 Job Object; "
+                    "memory and process limits are not enforced for this run",
+                    proc.pid,
+                )
 
             drainer = _PipeDrainer(
                 proc.stdout,

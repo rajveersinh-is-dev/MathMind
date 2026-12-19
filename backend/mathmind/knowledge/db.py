@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -9,11 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Engine, bindparam, create_engine, event, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from mathmind.core.config import get_settings
 from mathmind.core.reproducibility import utc_now_iso
+
+_LOGGER = logging.getLogger(__name__)
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
@@ -105,7 +108,55 @@ def init_db(db_path: Path | str | None = None) -> tuple[Engine, sessionmaker[Ses
     engine = create_sqlite_engine(db_path)
     apply_migrations(engine)
     ensure_job_owner_columns(engine)
+    ensure_knowledge_dedup_index(engine)
     return engine, create_session_factory(engine)
+
+
+def ensure_knowledge_dedup_index(engine: Engine) -> bool:
+    """Create the unique knowledge dedup index (idempotent, race-safe).
+
+    The repository deduplicates on ``(structural_fingerprint, canonical_form,
+    tier)`` and then inserts; without a database constraint two concurrent
+    creates can both pass the check and store duplicates. ``version`` is part
+    of the key because ``on_duplicate='create_version'`` legitimately inserts
+    rows sharing the first three columns.
+
+    Returns True when the index exists after the call. Pre-existing duplicate
+    rows (left by older check-then-insert races) are reported, never deleted
+    automatically.
+    """
+    try:
+        with engine.begin() as conn:
+            duplicate_groups = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM ("
+                    "  SELECT 1 FROM knowledge_items"
+                    "  GROUP BY structural_fingerprint, canonical_form, tier, version"
+                    "  HAVING COUNT(*) > 1"
+                    ") AS duplicate_groups"
+                )
+            ).scalar_one()
+            if duplicate_groups:
+                _LOGGER.warning(
+                    "knowledge_items contains %d duplicate "
+                    "fingerprint/canonical/tier/version group(s); unique dedup "
+                    "index not created until they are resolved.",
+                    int(duplicate_groups),
+                )
+                return False
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_knowledge_dedup_version "
+                    "ON knowledge_items "
+                    "(structural_fingerprint, canonical_form, tier, version)"
+                )
+            )
+    except (OperationalError, IntegrityError) as exc:
+        # A concurrent process may be writing, or a duplicate may have been
+        # inserted between the check above and the CREATE INDEX.
+        _LOGGER.warning("Could not create knowledge dedup unique index: %s", exc)
+        return False
+    return True
 
 
 def ensure_job_owner_columns(engine: Engine) -> list[str]:
@@ -177,14 +228,30 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
+def _parse_heartbeat(value: Any) -> datetime | None:
+    """Parse a stored heartbeat timestamp into an aware UTC datetime."""
+    if not value:
+        return None
+    try:
+        heartbeat = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if heartbeat.tzinfo is None:
+        heartbeat = heartbeat.replace(tzinfo=timezone.utc)
+    return heartbeat
+
+
 def reconcile_orphaned_jobs(session: Session) -> int:
     """Mark stale PENDING/RUNNING jobs as FAILED without clobbering live owners.
 
     A job is treated as orphaned when it has no recorded owner (legacy row),
     when its owner is this same process (a previous incarnation after PID
-    reuse), when the owning process no longer exists, or when its heartbeat is
-    older than ``_STALE_JOB_HEARTBEAT_S``. Jobs owned by another live API/MCP
-    process are left untouched.
+    reuse), or when the owning process no longer exists. A job whose owner
+    PID is alive is never failed on heartbeat age alone: a legitimate
+    long-running job (Lean import, multi-step orchestration) may not refresh
+    its heartbeat for more than ``_STALE_JOB_HEARTBEAT_S``, and a second
+    API/MCP process starting must not clobber it. A stale heartbeat on a live
+    owner is only logged.
     """
     rows = session.execute(
         text(
@@ -213,16 +280,15 @@ def reconcile_orphaned_jobs(session: Session) -> int:
         if not _pid_is_alive(owner):
             orphan_ids.append(str(job_id))
             continue
-        if heartbeat:
-            try:
-                hb = datetime.fromisoformat(str(heartbeat))
-            except ValueError:
-                hb = None
-            if hb is not None:
-                if hb.tzinfo is None:
-                    hb = hb.replace(tzinfo=timezone.utc)
-                if hb < stale_cutoff:
-                    orphan_ids.append(str(job_id))
+        parsed_heartbeat = _parse_heartbeat(heartbeat)
+        if parsed_heartbeat is not None and parsed_heartbeat < stale_cutoff:
+            _LOGGER.warning(
+                "Job %s is owned by live PID %d but its heartbeat is older "
+                "than %ss; leaving it untouched.",
+                job_id,
+                owner,
+                int(_STALE_JOB_HEARTBEAT_S),
+            )
 
     if not orphan_ids:
         return 0

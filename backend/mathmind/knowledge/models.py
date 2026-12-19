@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -40,6 +40,20 @@ class VerificationArtifactModel(Base):
 
 class KnowledgeItemModel(Base):
     __tablename__ = "knowledge_items"
+    # Mirrored at startup by ``knowledge.db.ensure_knowledge_dedup_index`` for
+    # databases created from the SQL migrations: check-then-insert dedup in the
+    # repository is only race-safe with this constraint in the database.
+    # ``version`` is part of the key so explicit version creation still works.
+    __table_args__ = (
+        Index(
+            "uq_knowledge_dedup_version",
+            "structural_fingerprint",
+            "canonical_form",
+            "tier",
+            "version",
+            unique=True,
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     title: Mapped[str] = mapped_column(String(256), nullable=False)

@@ -125,7 +125,7 @@ class OperatorOutput(FrozenModel):
 
 
 class AnalyzeStructureInput(FrozenModel):
-    expression: str | None = None
+    expression: str | None = Field(default=None, max_length=65536)
     domain: Literal[
         "auto",
         "expression",
@@ -137,15 +137,15 @@ class AnalyzeStructureInput(FrozenModel):
         "set_relation",
         "combinatorics",
     ] = "auto"
-    payload: dict[str, Any] = Field(default_factory=dict)
-    compare_with: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict, max_length=256)
+    compare_with: str | None = Field(default=None, max_length=65536)
 
 
 class SearchRepresentationsInput(FrozenModel):
-    expression: str | None = None
-    domain: str = "auto"
-    payload: dict[str, Any] = Field(default_factory=dict)
-    target_forms: list[str] = Field(default_factory=list)
+    expression: str | None = Field(default=None, max_length=65536)
+    domain: str = Field(default="auto", max_length=64)
+    payload: dict[str, Any] = Field(default_factory=dict, max_length=256)
+    target_forms: list[str] = Field(default_factory=list, max_length=64)
     max_depth: int = Field(default=2, ge=1, le=6)
 
 
@@ -153,49 +153,49 @@ class DiscoverInvariantsInput(FrozenModel):
     system_type: Literal["recurrence", "transition", "matrix", "graph", "algebraic"] = (
         "transition"
     )
-    transitions: dict[str, str] = Field(default_factory=dict)
-    initial_state: dict[str, Any] = Field(default_factory=dict)
-    matrix: list[list[float | int | str]] | None = None
-    edges: list[tuple[int, int]] | None = None
-    expression: str | None = None
+    transitions: dict[str, str] = Field(default_factory=dict, max_length=1024)
+    initial_state: dict[str, Any] = Field(default_factory=dict, max_length=256)
+    matrix: list[list[float | int | str]] | None = Field(default=None, max_length=256)
+    edges: list[tuple[int, int]] | None = Field(default=None, max_length=4096)
+    expression: str | None = Field(default=None, max_length=65536)
     max_degree: int = Field(default=2, ge=1, le=4)
     modulus: int | None = Field(default=None, ge=2, le=10007)
 
 
 class TransferAnalogyInput(FrozenModel):
-    source: dict[str, Any]
-    target: dict[str, Any]
-    source_claim: str | None = None
+    source: dict[str, Any] = Field(max_length=256)
+    target: dict[str, Any] = Field(max_length=256)
+    source_claim: str | None = Field(default=None, max_length=65536)
 
 
 class FindRecursiveStructureInput(FrozenModel):
-    sequence: list[int | float | str] = Field(default_factory=list)
-    expression: str | None = None
-    matrix: list[list[float | int | str]] | None = None
+    sequence: list[int | float | str] = Field(default_factory=list, max_length=10000)
+    expression: str | None = Field(default=None, max_length=65536)
+    matrix: list[list[float | int | str]] | None = Field(default=None, max_length=256)
     max_order: int = Field(default=6, ge=1, le=20)
 
 
 class AttackConjectureInput(FrozenModel):
-    conjecture: str
+    conjecture: str = Field(max_length=65536)
     domain: Literal["integers", "naturals", "reals", "algebra", "graph", "matrix"] = (
         "integers"
     )
-    variables: list[str] = Field(default_factory=list)
-    assumptions: list[str] = Field(default_factory=list)
+    variables: list[str] = Field(default_factory=list, max_length=256)
+    assumptions: list[str] = Field(default_factory=list, max_length=256)
     search_bound: int = Field(default=20, ge=1, le=500)
     trials: int = Field(default=200, ge=1, le=50000)
 
 
 class AbstractProblemInput(FrozenModel):
-    problem: dict[str, Any]
-    target_structures: list[str] = Field(default_factory=list)
+    problem: dict[str, Any] = Field(max_length=256)
+    target_structures: list[str] = Field(default_factory=list, max_length=64)
 
 
 class RefineAbstractionInput(FrozenModel):
-    problem: dict[str, Any]
-    current_abstraction: str
-    counterexample: dict[str, Any] | None = None
-    required_properties: list[str] = Field(default_factory=list)
+    problem: dict[str, Any] = Field(max_length=256)
+    current_abstraction: str = Field(max_length=65536)
+    counterexample: dict[str, Any] | None = Field(default=None, max_length=256)
+    required_properties: list[str] = Field(default_factory=list, max_length=256)
 
 
 class ExperimentInput(FrozenModel):
@@ -206,22 +206,24 @@ class ExperimentInput(FrozenModel):
         "bounded_exhaustive",
         "asymptotic_scaling",
     ] = "symbolic_sweep"
-    expression: str
-    parameters: dict[str, list[Any] | dict[str, Any]] = Field(default_factory=dict)
-    predicate: str | None = None
+    expression: str = Field(max_length=65536)
+    parameters: dict[str, list[Any] | dict[str, Any]] = Field(
+        default_factory=dict, max_length=256
+    )
+    predicate: str | None = Field(default=None, max_length=65536)
     trials: int = Field(default=100, ge=1, le=50000)
 
 
 class GenerateIntermediateLemmasInput(FrozenModel):
-    target_statement: str
-    domain: str = "algebra"
-    assumptions: list[str] = Field(default_factory=list)
+    target_statement: str = Field(max_length=65536)
+    domain: str = Field(default="algebra", max_length=64)
+    assumptions: list[str] = Field(default_factory=list, max_length=256)
     max_lemmas: int = Field(default=6, ge=1, le=20)
 
 
 class RankReasoningPathsInput(FrozenModel):
-    problem: dict[str, Any]
-    candidate_paths: list[list[str]] | None = None
+    problem: dict[str, Any] = Field(max_length=256)
+    candidate_paths: list[list[str]] | None = Field(default=None, max_length=64)
     objective: Literal["accuracy", "verification_yield", "low_cost", "balanced"] = (
         "balanced"
     )
@@ -246,7 +248,7 @@ OPERATOR_INPUT_SCHEMAS: dict[str, type[BaseModel]] = {
 class OperatorInvokeRequest(FrozenModel):
     """REST/service request envelope for invoking any reasoning operator."""
 
-    input: dict[str, Any]
+    input: dict[str, Any] = Field(max_length=256)
     budget: ResourceBudget = Field(default_factory=ResourceBudget)
     async_mode: bool = False
     seed: int | None = 20261215
@@ -284,8 +286,8 @@ class ScoreFactor(FrozenModel):
 
 
 class OrchestrateRequest(FrozenModel):
-    problem: dict[str, Any]
-    goal: str | None = None
+    problem: dict[str, Any] = Field(max_length=256)
+    goal: str | None = Field(default=None, max_length=65536)
     max_steps: int = Field(default=5, ge=1, le=15)
     budget: ResourceBudget = Field(default_factory=ResourceBudget)
     seed: int | None = 20261215
@@ -341,7 +343,7 @@ class MetricsResponse(FrozenModel):
 
 
 class DependencyEdgeInput(FrozenModel):
-    target_id: str
+    target_id: str = Field(max_length=64)
     relation_type: Literal[
         "DEPENDS_ON", "DERIVED_FROM", "ANALOGOUS_TO", "REFUTES", "REFINES"
     ]
@@ -349,17 +351,17 @@ class DependencyEdgeInput(FrozenModel):
 
 
 class KnowledgeCreateRequest(FrozenModel):
-    title: str
-    domain: str
+    title: str = Field(max_length=256)
+    domain: str = Field(max_length=64)
     tier: KnowledgeTier
     verification_status: VerificationStatus
-    statement_text: str
-    canonical_form: str | None = None
-    structural_fingerprint: str | None = None
-    payload: dict[str, Any] = Field(default_factory=dict)
+    statement_text: str = Field(max_length=65536)
+    canonical_form: str | None = Field(default=None, max_length=65536)
+    structural_fingerprint: str | None = Field(default=None, max_length=128)
+    payload: dict[str, Any] = Field(default_factory=dict, max_length=256)
     reproducibility: ReproducibilityMetadata
-    verification_artifact_id: str | None = None
-    dependencies: list[DependencyEdgeInput] = Field(default_factory=list)
+    verification_artifact_id: str | None = Field(default=None, max_length=64)
+    dependencies: list[DependencyEdgeInput] = Field(default_factory=list, max_length=256)
     on_duplicate: Literal["return_existing", "create_version", "error"] = (
         "return_existing"
     )
@@ -401,13 +403,13 @@ class KnowledgeGraphResponse(FrozenModel):
 
 
 class KnowledgeSearchRequest(FrozenModel):
-    query: str | None = None
-    domain: str | None = None
+    query: str | None = Field(default=None, max_length=65536)
+    domain: str | None = Field(default=None, max_length=64)
     tier: KnowledgeTier | None = None
     verification_status: VerificationStatus | None = None
-    structural_fingerprint: str | None = None
-    features: dict[str, float] = Field(default_factory=dict)
-    ast_tokens: list[str] = Field(default_factory=list)
+    structural_fingerprint: str | None = Field(default=None, max_length=128)
+    features: dict[str, float] = Field(default_factory=dict, max_length=1024)
+    ast_tokens: list[str] = Field(default_factory=list, max_length=1024)
     limit: int = Field(default=20, ge=1, le=200)
 
 
@@ -426,10 +428,10 @@ class KnowledgeSearchResponse(FrozenModel):
 
 
 class LeanVerifyRequest(FrozenModel):
-    lean_source: str
-    theorem_name: str
-    expected_statement: str
-    knowledge_item_id: str | None = None
+    lean_source: str = Field(max_length=262144)
+    theorem_name: str = Field(max_length=256)
+    expected_statement: str = Field(max_length=16384)
+    knowledge_item_id: str | None = Field(default=None, max_length=64)
     timeout_s: float = Field(default=30.0, gt=0.5, le=120.0)
 
 
@@ -496,9 +498,11 @@ class BenchmarkDatasetSummary(FrozenModel):
 
 
 class BenchmarkRunRequest(FrozenModel):
-    dataset_ids: list[str] = Field(default_factory=lambda: ["public_core"])
+    dataset_ids: list[str] = Field(
+        default_factory=lambda: ["public_core"], max_length=64
+    )
     configurations: list[Literal["A", "B", "C"]] = Field(
-        default_factory=lambda: ["A", "B", "C"]
+        default_factory=lambda: ["A", "B", "C"], max_length=8
     )
     include_ablations: bool = False
     seed: int = 20261215

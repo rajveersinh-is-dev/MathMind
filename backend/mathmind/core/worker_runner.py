@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import importlib
+import logging
 import os
 import pickle
 import subprocess
@@ -27,6 +28,8 @@ from mathmind.core.errors import (
 from mathmind.core.schemas import ResourceBudget
 
 T = TypeVar("T")
+
+_LOGGER = logging.getLogger(__name__)
 
 _POLL_INTERVAL_S = 0.05  # 50ms polling requirement
 
@@ -462,7 +465,14 @@ def run_with_budget(
                 env=env,
                 cwd=tmp_dir,
             )
-            job.assign_pid(proc.pid)
+            if not job.assign_pid(proc.pid) and sys.platform == "win32":
+                # A failed assignment silently disables the memory cap and
+                # process-tree limits for this worker; make it observable.
+                _LOGGER.warning(
+                    "Failed to assign worker PID %d to the Win32 Job Object; "
+                    "memory limits are not enforced for this run",
+                    proc.pid,
+                )
 
             drainer = _PipeDrainer(
                 proc.stdout,
