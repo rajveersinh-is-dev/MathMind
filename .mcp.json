@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "mathmind": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "mathmind-mcp", "--transport", "stdio"],
+      "env": {
+        "MATHMIND_LOG_LEVEL": "WARNING"
+      }
+    }
+  }
+}
