@@ -1,0 +1,138 @@
+name: MathMind CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+# Interpreter policy
+# ------------------
+# `.python-version` pins 3.15 and `pyproject.toml` declares
+# `requires-python = ">=3.12,<3.16"`.  Every Python job installs the same 3.15
+# interpreter so that `uv sync` resolves exactly what local runs resolve.
+#
+# Lean 4 policy (honest description)
+# ----------------------------------
+# * `backend-tests` does NOT install Lean.  Tests guarded by
+#   `resolve_lean_executable()` are *skipped* there; a skip is not a pass, and
+#   the Lean audit code is not exercised by that job.
+# * `lean-verification` installs elan through lean-action, builds the
+#   `lean_workspace` package (toolchain pinned by lean_workspace/lean-toolchain)
+#   and then runs the Lean-backed pytest modules, so the verifier itself is
+#   exercised with a real toolchain.
+# * Mathlib is not vendored in this repository; the workspace builds against
+#   Lean 4 core/Init/Std only (see LIMITATIONS.md).
+
+jobs:
+  backend-tests:
+    name: Backend Lint & Pytest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.15 (matches .python-version)
+        run: uv python install 3.15
+
+      - name: Sync dependencies (locked)
+        run: uv sync --frozen --dev
+
+      - name: Run Ruff lint
+        run: uv run ruff check backend tests benchmarks demos examples
+
+      - name: Run pytest test suite
+        env:
+          MATHMIND_EXECUTION_MODE: subprocess
+        run: uv run pytest tests/ -v --tb=short
+
+  lean-verification:
+    name: Lean 4 Workspace & Verifier Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install elan & Lean 4 toolchain
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lean_workspace
+          test: false
+          lint: false
+
+      - name: Build MathMindLean standalone workspace
+        working-directory: lean_workspace
+        run: lake build
+
+      # Python side of the verifier: the Lean-backed audit tests only run when
+      # a Lean executable is on PATH, which the step above guarantees.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.15 (matches .python-version)
+        run: uv python install 3.15
+
+      - name: Sync dependencies (locked)
+        run: uv sync --frozen --dev
+
+      - name: Run Lean-backed verification tests
+        env:
+          MATHMIND_EXECUTION_MODE: subprocess
+        run: >
+          uv run pytest
+          tests/integration/test_lean_verification.py
+          tests/regression/test_wave2_repairs.py
+          -q --tb=short
+
+  frontend-checks:
+    name: Frontend Typecheck, Vitest & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: TypeScript typecheck
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: Run Vitest suite
+        working-directory: frontend
+        run: npm test -- --run
+
+      - name: Build production bundle
+        working-directory: frontend
+        run: npm run build
