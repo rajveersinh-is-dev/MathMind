@@ -1,0 +1,26 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "mathmind": {
+      "type": "local",
+      "command": [
+        "uv",
+        "run",
+        "python",
+        "-m",
+        "mathmind.mcp.server",
+        "--transport",
+        "stdio"
+      ],
+      "enabled": true,
+      "environment": {
+        "MATHMIND_LOG_LEVEL": "WARNING"
+      }
+    },
+    "mathmind_http": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8001/mcp",
+      "enabled": false
+    }
+  }
+}

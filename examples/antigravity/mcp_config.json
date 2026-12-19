@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "mathmind": {
+      "command": "uv",
+      "args": [
+        "run",
+        "python",
+        "-m",
+        "mathmind.mcp.server",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "MATHMIND_LOG_LEVEL": "WARNING"
+      }
+    },
+    "mathmind-http": {
+      "serverUrl": "http://127.0.0.1:8001/mcp",
+      "disabled": true
+    }
+  }
+}
