@@ -76,6 +76,15 @@ jobs:
           test: false
           lint: false
 
+      - name: Ensure elan bin is on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $elanBin = Join-Path $env:USERPROFILE ".elan\bin"
+          if (Test-Path $elanBin) {
+            Add-Content -Path $env:GITHUB_PATH -Value $elanBin
+          }
+
       - name: Build MathMindLean standalone workspace
         working-directory: lean_workspace
         run: lake build

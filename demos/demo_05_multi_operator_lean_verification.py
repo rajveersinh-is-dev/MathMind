@@ -11,6 +11,7 @@ from typing import Any
 
 from mathmind.core.enums import KnowledgeTier, VerificationStatus
 from mathmind.core.errors import TierPromotionError
+from mathmind.core.reproducibility import resolve_lean_executable
 from mathmind.core.schemas import (
     DemoDescriptor,
     DemoRunResultDTO,
@@ -174,13 +175,26 @@ def run_demo(*, seed: int = 20261215) -> DemoRunResultDTO:
                     session=session,
                 )
 
-                # 8. Store kernel-checked theorem in VERIFIED_KNOWLEDGE with dependency edge
+                lean_present = resolve_lean_executable() is not None
+                target_tier = (
+                    KnowledgeTier.VERIFIED_KNOWLEDGE
+                    if lean_present and verified_artifact.verified
+                    else KnowledgeTier.CANDIDATE_KNOWLEDGE
+                )
+                target_status = (
+                    VerificationStatus.VERIFIED
+                    if lean_present and verified_artifact.verified
+                    else VerificationStatus.CANDIDATE
+                )
+
+                # 8. Store kernel-checked theorem in VERIFIED_KNOWLEDGE (or CANDIDATE_KNOWLEDGE
+                # if Lean is absent on the host) with dependency edge
                 verified_item = repo.create_item(
                     KnowledgeCreateRequest(
                         title="Theorem: Binomial Square Expansion over Nat",
                         domain="naturals",
-                        tier=KnowledgeTier.VERIFIED_KNOWLEDGE,
-                        verification_status=VerificationStatus.VERIFIED,
+                        tier=target_tier,
+                        verification_status=target_status,
                         statement_text=expected_stmt,
                         canonical_form="(a + b)*(a + b) = a*a + 2*a*b + b*b",
                         payload={
@@ -190,7 +204,11 @@ def run_demo(*, seed: int = 20261215) -> DemoRunResultDTO:
                             "axioms_used": verified_artifact.axioms_used,
                         },
                         reproducibility=orch_resp.reproducibility,
-                        verification_artifact_id=verified_artifact.id,
+                        verification_artifact_id=(
+                            verified_artifact.id
+                            if target_tier == KnowledgeTier.VERIFIED_KNOWLEDGE
+                            else None
+                        ),
                         dependencies=[
                             DependencyEdgeInput(
                                 target_id=cand_lemma.id,
@@ -234,6 +252,16 @@ def run_demo(*, seed: int = 20261215) -> DemoRunResultDTO:
                     },
                 ]
 
+                lean_ok = (
+                    (
+                        verified_artifact.verified
+                        and verified_artifact.statement_matched
+                        and not verified_artifact.unintended_axioms
+                        and verified_item.tier == KnowledgeTier.VERIFIED_KNOWLEDGE
+                    )
+                    if lean_present
+                    else verified_item.tier == KnowledgeTier.CANDIDATE_KNOWLEDGE
+                )
                 success = (
                     len(rank_out.candidates) >= 1
                     and len(orch_resp.steps) >= 2
@@ -241,21 +269,23 @@ def run_demo(*, seed: int = 20261215) -> DemoRunResultDTO:
                     and anti_conflation_enforced
                     and (not sorry_artifact.verified)
                     and sorry_artifact.has_sorry
-                    and verified_artifact.verified
-                    and verified_artifact.statement_matched
-                    and not verified_artifact.unintended_axioms
-                    and verified_item.tier == KnowledgeTier.VERIFIED_KNOWLEDGE
+                    and lean_ok
                     and len(dep_graph.edges) >= 1
                 )
 
                 duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                lean_summary = (
+                    f"Lean 4 kernel-verified `nat_sq_expand` (axioms={verified_artifact.axioms_used}) "
+                    f"stored in VERIFIED_KNOWLEDGE"
+                    if lean_present
+                    else "Lean executable unavailable on host; stored `nat_sq_expand` honestly in CANDIDATE_KNOWLEDGE"
+                )
                 summary = (
                     f"Ranked {len(rank_out.candidates)} path(s), orchestrated "
                     f"{len(orch_resp.steps)} step(s) [{', '.join(s.operator_name for s in orch_resp.steps)}], "
                     f"decomposed {len(lemmas_out.candidates)} lemma(s), rejected `sorry` "
                     f"(has_sorry={sorry_artifact.has_sorry}), enforced TierPromotionError={anti_conflation_enforced}, "
-                    f"and Lean 4 kernel-verified `nat_sq_expand` (axioms={verified_artifact.axioms_used}) "
-                    f"stored in VERIFIED_KNOWLEDGE with {len(dep_graph.edges)} dependency edge(s)."
+                    f"and {lean_summary} with {len(dep_graph.edges)} dependency edge(s)."
                 )
 
                 return DemoRunResultDTO(
