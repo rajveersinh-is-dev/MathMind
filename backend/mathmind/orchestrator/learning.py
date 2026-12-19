@@ -1,0 +1,259 @@
+"""Interpretable empirical Learning Layer backed by real SQLite operator_executions telemetry."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from mathmind.core.enums import VerificationStatus
+from mathmind.core.reproducibility import utc_now_iso
+from mathmind.core.schemas import (
+    LearningTelemetryResponse,
+    OperatorLearningStat,
+    ReproducibilityMetadata,
+    ScoreFactor,
+)
+from mathmind.knowledge.models import OperatorExecutionModel
+from mathmind.knowledge.repository import KnowledgeRepository
+
+DEFAULT_EXPLORATION_C = 0.35
+DEFAULT_COST_WEIGHT = 0.15
+DEFAULT_DURATION_SCALE_MS = 5000.0
+
+
+@dataclass(frozen=True)
+class OperatorScoreResult:
+    """Interpretable score and itemized factor breakdown for operator selection."""
+
+    operator_name: str
+    problem_class: str
+    total_score: float
+    factors: list[ScoreFactor]
+
+
+class LearningLayer:
+    """Queries real operator execution history from SQLite and computes interpretable UCB1 scores."""
+
+    def __init__(
+        self,
+        session: Session | None = None,
+        *,
+        exploration_c: float = DEFAULT_EXPLORATION_C,
+        cost_weight: float = DEFAULT_COST_WEIGHT,
+        duration_scale_ms: float = DEFAULT_DURATION_SCALE_MS,
+    ) -> None:
+        self.session = session
+        self.exploration_c = float(exploration_c)
+        self.cost_weight = float(cost_weight)
+        self.duration_scale_ms = max(1.0, float(duration_scale_ms))
+
+    def record_execution(
+        self,
+        *,
+        operator_name: str,
+        problem_class: str,
+        verification_status: VerificationStatus,
+        success: bool,
+        verified_yield: bool,
+        refuted: bool,
+        duration_ms: float,
+        cost_score: float,
+        input_summary: str,
+        reproducibility: ReproducibilityMetadata,
+        session: Session | None = None,
+    ) -> str | None:
+        """Persist a real operator execution telemetry row into ``operator_executions``."""
+        active_session = session or self.session
+        if active_session is None:
+            return None
+        repo = KnowledgeRepository(active_session)
+        return repo.record_operator_execution(
+            operator_name=operator_name,
+            problem_class=problem_class,
+            verification_status=verification_status,
+            success=success,
+            verified_yield=verified_yield,
+            refuted=refuted,
+            duration_ms=duration_ms,
+            cost_score=cost_score,
+            input_summary=input_summary,
+            reproducibility=reproducibility,
+        )
+
+    def get_telemetry(
+        self,
+        *,
+        problem_class: str | None = None,
+        session: Session | None = None,
+    ) -> LearningTelemetryResponse:
+        """Compute aggregated ``OperatorLearningStat`` rows from real SQLite executions only."""
+        active_session = session or self.session
+        if active_session is None:
+            return LearningTelemetryResponse(total_executions=0, stats=[])
+
+        stmt = select(OperatorExecutionModel)
+        if problem_class is not None:
+            stmt = stmt.where(OperatorExecutionModel.problem_class == problem_class)
+        rows = active_session.execute(stmt).scalars().all()
+
+        if not rows:
+            return LearningTelemetryResponse(total_executions=0, stats=[])
+
+        # Group by (operator_name, problem_class) and track total trials per problem_class
+        groups: dict[tuple[str, str], list[OperatorExecutionModel]] = {}
+        class_totals: dict[str, int] = {}
+        for row in rows:
+            key = (row.operator_name, row.problem_class)
+            groups.setdefault(key, []).append(row)
+            class_totals[row.problem_class] = class_totals.get(row.problem_class, 0) + 1
+
+        stats: list[OperatorLearningStat] = []
+        for (op_name, p_cls), items in sorted(groups.items()):
+            trials = len(items)
+            successes = sum(int(r.success) for r in items)
+            verified_yields = sum(int(r.verified_yield) for r in items)
+            refutations = sum(int(r.refuted) for r in items)
+            avg_dur = sum(float(r.duration_ms) for r in items) / trials
+            avg_cost = sum(float(r.cost_score) for r in items) / trials
+            success_rate = successes / trials
+            total_cls_runs = class_totals.get(p_cls, trials)
+
+            ucb_bonus = self.exploration_c * math.sqrt(
+                math.log(total_cls_runs + 1.0) / (trials + 1.0)
+            )
+            norm_dur = min(1.0, max(0.0, avg_dur / self.duration_scale_ms))
+            ucb_preview = success_rate + ucb_bonus - self.cost_weight * norm_dur
+            last_updated = max(r.created_at for r in items) or utc_now_iso()
+
+            stats.append(
+                OperatorLearningStat(
+                    operator_name=op_name,
+                    problem_class=p_cls,
+                    trials=trials,
+                    successes=successes,
+                    verified_yields=verified_yields,
+                    refutations=refutations,
+                    avg_duration_ms=round(avg_dur, 4),
+                    avg_cost_score=round(avg_cost, 6),
+                    success_rate=round(success_rate, 6),
+                    ucb_preview_score=round(ucb_preview, 6),
+                    last_updated=last_updated,
+                )
+            )
+
+        stats.sort(key=lambda s: (-s.ucb_preview_score, -s.trials, s.operator_name))
+        return LearningTelemetryResponse(total_executions=len(rows), stats=stats)
+
+    def score_operator(
+        self,
+        problem_class: str,
+        operator_name: str,
+        domain_fit: float,
+        *,
+        telemetry: LearningTelemetryResponse | None = None,
+        session: Session | None = None,
+    ) -> tuple[float, list[ScoreFactor]]:
+        """Score an operator using the interpretable UCB1 + domain-fit + cost formula.
+
+        ``total_score = domain_fit + empirical_success_rate
+                        + exploration_c * sqrt(ln(total_runs + 1) / (op_runs + 1))
+                        - cost_weight * normalized_avg_ms``
+        """
+        tel = telemetry or self.get_telemetry(problem_class=problem_class, session=session)
+        matching_stats = [
+            s
+            for s in tel.stats
+            if s.problem_class == problem_class and s.operator_name == operator_name
+        ]
+        cls_stats = [s for s in tel.stats if s.problem_class == problem_class]
+        total_runs = sum(s.trials for s in cls_stats)
+
+        if matching_stats:
+            st = matching_stats[0]
+            op_runs = st.trials
+            emp_success = st.success_rate
+            avg_dur = st.avg_duration_ms
+        else:
+            op_runs = 0
+            emp_success = 0.0
+            avg_dur = 0.0
+
+        ucb_term = (
+            self.exploration_c * math.sqrt(math.log(total_runs + 1.0) / (op_runs + 1.0))
+            if total_runs > 0
+            else 0.0
+        )
+        norm_ms = min(1.0, max(0.0, avg_dur / self.duration_scale_ms))
+        cost_penalty = self.cost_weight * norm_ms
+
+        total_score = round(
+            float(domain_fit) + emp_success + ucb_term - cost_penalty,
+            6,
+        )
+
+        factors = [
+            ScoreFactor(
+                factor="domain_fit",
+                value=round(float(domain_fit), 6),
+                weight=1.0,
+                explanation=f"Structural compatibility of '{operator_name}' with problem class '{problem_class}'.",
+            ),
+            ScoreFactor(
+                factor="empirical_success_rate",
+                value=round(emp_success, 6),
+                weight=1.0,
+                explanation=(
+                    f"Measured success rate over {op_runs} real execution(s) in '{problem_class}'."
+                    if op_runs > 0
+                    else f"No prior executions of '{operator_name}' in '{problem_class}' (neutral 0.0)."
+                ),
+            ),
+            ScoreFactor(
+                factor="ucb_exploration",
+                value=round(ucb_term, 6),
+                weight=self.exploration_c,
+                explanation=(
+                    f"UCB1 exploration term c*sqrt(ln({total_runs}+1)/({op_runs}+1)) with c={self.exploration_c}."
+                ),
+            ),
+            ScoreFactor(
+                factor="cost_penalty",
+                value=round(-cost_penalty, 6),
+                weight=self.cost_weight,
+                explanation=(
+                    f"Normalized latency penalty (-{self.cost_weight}*min(1, {avg_dur:.1f}/{self.duration_scale_ms:.0f}ms))."
+                ),
+            ),
+        ]
+        return total_score, factors
+
+    def get_operator_stats_map(
+        self,
+        problem_class: str,
+        *,
+        session: Session | None = None,
+    ) -> dict[str, Any]:
+        """Return a JSON-serializable summary dict of per-operator stats for worker processes."""
+        tel = self.get_telemetry(problem_class=problem_class, session=session)
+        total_runs = sum(s.trials for s in tel.stats)
+        return {
+            "problem_class": problem_class,
+            "total_runs": total_runs,
+            "by_operator": {
+                s.operator_name: {
+                    "trials": s.trials,
+                    "successes": s.successes,
+                    "verified_yields": s.verified_yields,
+                    "refutations": s.refutations,
+                    "success_rate": s.success_rate,
+                    "avg_duration_ms": s.avg_duration_ms,
+                    "avg_cost_score": s.avg_cost_score,
+                    "ucb_preview_score": s.ucb_preview_score,
+                }
+                for s in tel.stats
+            },
+        }
