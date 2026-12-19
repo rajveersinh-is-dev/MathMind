@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -28,7 +29,12 @@ from mathmind.api.routes import (
     system_router,
     verification_router,
 )
-from mathmind.core.config import Settings, enforce_bind_security, get_settings
+from mathmind.core.config import (
+    Settings,
+    enforce_bind_security,
+    get_settings,
+    is_loopback_host,
+)
 from mathmind.core.errors import MathMindError
 from mathmind.core.registries import (
     BenchmarkServiceProtocol,
@@ -50,7 +56,16 @@ MAX_REQUEST_BODY_BYTES: int = 2 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
 # Health probes (and CORS preflight) must stay reachable without credentials.
+# Only the versioned liveness endpoint is exempt: the root /health probe (which
+# reports Lean/Mathlib/DB details), /docs, /openapi.json and /redoc all require
+# the bearer token when MATHMIND_API_TOKEN is configured.
 _UNAUTHENTICATED_API_PATHS: frozenset[str] = frozenset({"/api/v1/health"})
+
+# Hostnames accepted by the loopback Host/Origin guard. "testserver" is the
+# default host of Starlette's TestClient and cannot be resolved on the network.
+_LOOPBACK_HOSTNAMES: frozenset[str] = frozenset(
+    {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+)
 
 
 def _enforce_remote_bind_security(host: str, settings: Settings) -> None:
@@ -170,6 +185,30 @@ async def _send_unauthorized(send: Any) -> None:
     await send({"type": "http.response.body", "body": payload})
 
 
+async def _send_json_error(
+    send: Any,
+    *,
+    status_code: int,
+    detail: str,
+    error_type: str,
+    error_code: str,
+) -> None:
+    payload = json.dumps(
+        _error_envelope(detail=detail, error_type=error_type, error_code=error_code)
+    ).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": payload})
+
+
 def _extract_bearer_token(header_value: bytes | None) -> bytes | None:
     """Return the credentials of an ``Authorization: Bearer`` header, if well formed."""
     if not header_value:
@@ -182,11 +221,12 @@ def _extract_bearer_token(header_value: bytes | None) -> bytes | None:
 
 
 class BearerTokenAuthMiddleware:
-    """Require ``Authorization: Bearer <token>`` on /api/v1/* when a token is configured.
+    """Require ``Authorization: Bearer <token>`` on every path when a token is configured.
 
-    ``/api/v1/health`` and CORS preflight (``OPTIONS``) stay unauthenticated so
-    liveness probes and browsers keep working. Token comparison uses
-    :func:`hmac.compare_digest` to avoid timing leaks.
+    Only ``/api/v1/health`` (minimal liveness) and CORS preflight (``OPTIONS``)
+    stay unauthenticated; the root ``/health`` probe and the generated
+    ``/docs``, ``/openapi.json`` and ``/redoc`` pages are protected as well.
+    Token comparison uses :func:`hmac.compare_digest` to avoid timing leaks.
     """
 
     def __init__(self, app: Any, token: str) -> None:
@@ -214,7 +254,89 @@ class BearerTokenAuthMiddleware:
             path.startswith(f"{allowed}/") for allowed in _UNAUTHENTICATED_API_PATHS
         ):
             return False
-        return path == "/api/v1" or path.startswith("/api/v1/")
+        # Everything else - /api/v1/*, root /health, /docs, /openapi.json, /redoc -
+        # needs the bearer token once MATHMIND_API_TOKEN is configured.
+        return True
+
+
+def _split_host_header(value: str) -> str:
+    """Return the hostname of a ``Host`` header, dropping any port (IPv6 keeps brackets)."""
+    host = value.strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[: end + 1] if end != -1 else host
+    if host.count(":") == 1:
+        return host.rsplit(":", 1)[0]
+    return host
+
+
+class HostOriginValidationMiddleware:
+    """Reject cross-site requests while the API is bound to a loopback interface.
+
+    Loopback binds are protected against DNS-rebinding and cross-site request
+    forgery: the ``Host`` header must name a loopback host (or the in-process
+    test client), and an ``Origin`` header, when present, must be a loopback
+    origin or one of the explicitly allowed CORS origins. Non-loopback binds
+    are governed by the bearer-token policy and skip this check.
+    """
+
+    def __init__(self, app: Any, *, allowed_origins: list[str] | None = None) -> None:
+        self.app = app
+        self._allowed_origins = frozenset(
+            origin.strip().rstrip("/").lower() for origin in (allowed_origins or [])
+        )
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {key.lower(): value for key, value in scope.get("headers") or []}
+        raw_host = headers.get(b"host")
+        if raw_host is not None:
+            host = _split_host_header(raw_host.decode("latin-1"))
+            if host not in _LOOPBACK_HOSTNAMES:
+                await _send_json_error(
+                    send,
+                    status_code=400,
+                    detail=(
+                        f"Invalid Host header {host!r}: the loopback-bound server only "
+                        "accepts loopback hosts."
+                    ),
+                    error_type="HostValidationError",
+                    error_code="INVALID_HOST",
+                )
+                return
+
+        raw_origin = headers.get(b"origin")
+        if raw_origin is not None:
+            origin = raw_origin.decode("latin-1")
+            if not self._origin_allowed(origin):
+                await _send_json_error(
+                    send,
+                    status_code=403,
+                    detail=(
+                        f"Origin {origin!r} is not allowed by the loopback-bound server "
+                        "(cross-origin request rejected)."
+                    ),
+                    error_type="OriginValidationError",
+                    error_code="INVALID_ORIGIN",
+                )
+                return
+
+        await self.app(scope, receive, send)
+
+    def _origin_allowed(self, origin: str) -> bool:
+        candidate = origin.strip().rstrip("/").lower()
+        if not candidate or candidate == "null":
+            # Opaque ("null") origins come from file:// or sandboxed documents.
+            return False
+        if candidate in self._allowed_origins:
+            return True
+        parsed = urlsplit(candidate)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        return (parsed.hostname or "") in _LOOPBACK_HOSTNAMES
 
 
 class RequestBodySizeLimitMiddleware:
@@ -349,6 +471,13 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    if is_loopback_host(bootstrap_settings.host):
+        # Added last so it runs first: reject rebinding/cross-site requests before
+        # any body is read or any route executes.
+        fastapi_app.add_middleware(
+            HostOriginValidationMiddleware,
+            allowed_origins=ALLOWED_CORS_ORIGINS,
+        )
 
     @fastapi_app.exception_handler(MathMindError)
     async def mathmind_error_handler(_request: Request, exc: MathMindError) -> JSONResponse:

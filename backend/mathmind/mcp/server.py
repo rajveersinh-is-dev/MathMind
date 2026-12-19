@@ -35,6 +35,7 @@ from pydantic import AnyHttpUrl, ValidationError
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from mathmind.core.cancellation import CancellationToken
 from mathmind.core.config import Settings, enforce_bind_security, get_settings
 from mathmind.core.enums import (
     TIER_ALLOWED_STATUSES,
@@ -61,6 +62,48 @@ from mathmind.orchestrator.engine import orchestrate_reasoning
 from mathmind.verification.lean_backend import verify_lean_code
 
 logger = logging.getLogger(__name__)
+
+# Hard upper bound for the JSON arguments of a single MCP tool call, matching
+# the REST API's request-body cap. Applied at the tool boundary (all transports)
+# and to the HTTP/SSE transport body itself.
+MAX_MCP_ARGUMENT_BYTES: int = 2 * 1024 * 1024
+
+
+def _safe_validation_errors(errors: list[Any], *, limit: int = 10) -> list[dict[str, str]]:
+    """Strip echoed input/context values from Pydantic errors and cap the list."""
+    safe: list[dict[str, str]] = []
+    for err in errors[:limit]:
+        entry = err if isinstance(err, dict) else {}
+        safe.append(
+            {
+                "loc": ".".join(str(part) for part in entry.get("loc", [])),
+                "msg": str(entry.get("msg", "invalid"))[:200],
+                "type": str(entry.get("type", "value_error")),
+            }
+        )
+    return safe
+
+
+def _enforce_argument_size(arguments: dict[str, Any]) -> None:
+    """Reject a tool call whose JSON arguments exceed :data:`MAX_MCP_ARGUMENT_BYTES`."""
+    try:
+        encoded = json.dumps(arguments, default=str, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError):
+        encoded = repr(arguments).encode("utf-8", errors="replace")
+    if len(encoded) > MAX_MCP_ARGUMENT_BYTES:
+        payload = {
+            "error_type": "PayloadTooLarge",
+            "error_code": "PAYLOAD_TOO_LARGE",
+            "http_status": 413,
+            "detail": (
+                f"MCP tool arguments exceed the {MAX_MCP_ARGUMENT_BYTES}-byte limit."
+            ),
+            "details": {
+                "limit_bytes": MAX_MCP_ARGUMENT_BYTES,
+                "observed_bytes": len(encoded),
+            },
+        }
+        raise ToolError(json.dumps(payload))
 
 
 class _StaticBearerTokenVerifier:
@@ -196,7 +239,8 @@ def _raise_structured_tool_error(exc: Exception) -> None:
             "error_code": "VALIDATION_ERROR",
             "http_status": 422,
             "detail": "Input validation failed",
-            "details": {"errors": exc.errors()},
+            # Never echo the rejected input back: only location/type/message.
+            "details": {"errors": _safe_validation_errors(exc.errors())},
         }
         raise ToolError(json.dumps(payload)) from exc
     payload = {
@@ -219,6 +263,15 @@ async def _run_operator_tool(
     seed: int | None = 20261215,
 ) -> dict[str, Any]:
     try:
+        _enforce_argument_size(
+            {
+                "operator": operator_name,
+                "input": input_payload,
+                "budget": budget.model_dump(mode="json") if budget is not None else None,
+                "async_mode": async_mode,
+                "seed": seed,
+            }
+        )
         runtime.ensure_initialized()
         eff_budget = budget or ResourceBudget()
         if async_mode:
@@ -696,6 +749,16 @@ def create_mcp_server(
         async_mode: bool = False,
     ) -> dict[str, Any]:
         try:
+            _enforce_argument_size(
+                {
+                    "problem": problem,
+                    "goal": goal,
+                    "max_steps": max_steps,
+                    "budget": budget.model_dump(mode="json") if budget is not None else None,
+                    "seed": seed,
+                    "async_mode": async_mode,
+                }
+            )
             runtime.ensure_initialized()
             req = OrchestrateRequest(
                 problem=problem,
@@ -740,6 +803,18 @@ def create_mcp_server(
         limit: int = 20,
     ) -> dict[str, Any]:
         try:
+            _enforce_argument_size(
+                {
+                    "query": query,
+                    "domain": domain,
+                    "tier": tier,
+                    "verification_status": verification_status,
+                    "structural_fingerprint": structural_fingerprint,
+                    "features": features,
+                    "ast_tokens": ast_tokens,
+                    "limit": limit,
+                }
+            )
             req = KnowledgeSearchRequest(
                 query=query,
                 domain=domain,
@@ -777,6 +852,22 @@ def create_mcp_server(
         reproducibility: ReproducibilityMetadata | None = None,
     ) -> dict[str, Any]:
         try:
+            _enforce_argument_size(
+                {
+                    "title": title,
+                    "domain": domain,
+                    "tier": tier,
+                    "verification_status": verification_status,
+                    "statement_text": statement_text,
+                    "canonical_form": canonical_form,
+                    "structural_fingerprint": structural_fingerprint,
+                    "payload": payload,
+                    "verification_artifact_id": verification_artifact_id,
+                    "dependencies": dependencies,
+                    "on_duplicate": on_duplicate,
+                    "reproducibility": reproducibility,
+                }
+            )
             repro = reproducibility or build_reproducibility_metadata(
                 input_data={"title": title, "domain": domain, "statement_text": statement_text},
                 algorithm="mcp_knowledge_store",
@@ -813,6 +904,7 @@ def create_mcp_server(
     )
     def knowledge_dependencies(item_id: str) -> dict[str, Any]:
         try:
+            _enforce_argument_size({"item_id": item_id})
             with runtime.get_session() as session:
                 return (
                     KnowledgeRepository(session)
@@ -835,6 +927,15 @@ def create_mcp_server(
         timeout_s: float = 30.0,
     ) -> dict[str, Any]:
         try:
+            _enforce_argument_size(
+                {
+                    "lean_source": lean_source,
+                    "theorem_name": theorem_name,
+                    "expected_statement": expected_statement,
+                    "knowledge_item_id": knowledge_item_id,
+                    "timeout_s": timeout_s,
+                }
+            )
             req = LeanVerifyRequest(
                 lean_source=lean_source,
                 theorem_name=theorem_name,
@@ -842,12 +943,21 @@ def create_mcp_server(
                 knowledge_item_id=knowledge_item_id,
                 timeout_s=timeout_s,
             )
+            cancellation_token = CancellationToken()
 
             def _exec() -> dict[str, Any]:
                 with runtime.get_session() as session:
-                    return verify_lean_code(req, session=session).model_dump(mode="json")
+                    return verify_lean_code(
+                        req,
+                        session=session,
+                        cancellation_token=cancellation_token,
+                    ).model_dump(mode="json")
 
-            return await asyncio.to_thread(_exec)
+            try:
+                return await asyncio.to_thread(_exec)
+            except asyncio.CancelledError:
+                cancellation_token.cancel("MCP request cancelled")
+                raise
         except Exception as exc:
             _raise_structured_tool_error(exc)
             raise
@@ -858,6 +968,7 @@ def create_mcp_server(
     )
     def get_job_status(job_id: str) -> dict[str, Any]:
         try:
+            _enforce_argument_size({"job_id": job_id})
             return runtime.job_manager.get_job(job_id).model_dump(mode="json")
         except Exception as exc:
             _raise_structured_tool_error(exc)
@@ -869,16 +980,205 @@ def create_mcp_server(
     )
     async def cancel_job(job_id: str) -> dict[str, Any]:
         try:
+            _enforce_argument_size({"job_id": job_id})
             status = await runtime.job_manager.cancel_job(job_id)
             return status.model_dump(mode="json")
         except Exception as exc:
             _raise_structured_tool_error(exc)
             raise
 
+    # ------------------------------------------------------------------
+    # Guided MCP Prompts (agent workflows)
+    # ------------------------------------------------------------------
+
+    @server.prompt(
+        name="investigate_problem",
+        title="Investigate a mathematical problem",
+        description=(
+            "Guided investigation of a problem statement with structural analysis, "
+            "representation search, invariant discovery, seeded experiments and prior "
+            "knowledge retrieval, ending in an evidence-graded summary."
+        ),
+    )
+    def investigate_problem(
+        problem: str,
+        domain: str = "auto",
+        depth: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Investigate *problem* using the full MathMind operator suite."""
+        return [
+            {
+                "role": "user",
+                "content": (
+                    "You are investigating a mathematical problem with the MathMind MCP server.\n"
+                    f"Problem: {problem}\n"
+                    f"Domain hint: {domain}\n"
+                    f"Search depth: {depth}\n\n"
+                    "Work through these steps and keep every conclusion attributable:\n"
+                    "1. Call analyze_structure on the problem (pass the domain hint) to obtain the "
+                    "canonical form, structural fingerprint and symmetries.\n"
+                    "2. Call search_representations with max_depth set to the search depth to look "
+                    "for tractable algebraic, variable-change, recurrence, matrix or graph forms.\n"
+                    "3. Call knowledge_search for related stored results before doing new work; "
+                    "cite hits by id and tier and never treat CANDIDATE items as verified.\n"
+                    "4. If a transition system, matrix, graph or algebraic relation is involved, "
+                    "call discover_invariants with the matching system_type.\n"
+                    "5. Call experiment (symbolic_sweep or bounded_exhaustive) to gather seeded "
+                    "evidence for every conjecture you form; record the seed you used.\n"
+                    "6. If a claim looks provable, call generate_intermediate_lemmas and then "
+                    "verify_lean before calling it proved.\n\n"
+                    "Final answer format: (a) exact structural facts, (b) computational evidence "
+                    "with seeds and bounds, (c) open questions. Never label a claim VERIFIED "
+                    "without a passing verify_lean artifact."
+                ),
+            }
+        ]
+
+    @server.prompt(
+        name="discover_and_verify_invariant",
+        title="Discover and verify an invariant",
+        description=(
+            "Discover an invariant for a dynamical, matrix, graph or algebraic system, "
+            "stress-test it with experiments and conjecture attacks, then verify it in Lean 4."
+        ),
+    )
+    def discover_and_verify_invariant(
+        system_description: str,
+        system_type: str = "transition",
+        max_degree: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Find, stress-test and verify an invariant for *system_description*."""
+        return [
+            {
+                "role": "user",
+                "content": (
+                    "You are hunting for an invariant with the MathMind MCP server.\n"
+                    f"System: {system_description}\n"
+                    f"System type: {system_type} (one of transition, recurrence, matrix, graph, algebraic)\n"
+                    f"Polynomial degree bound: {max_degree}\n\n"
+                    "Workflow:\n"
+                    "1. Call discover_invariants with system_type and the parsed transitions / "
+                    "initial_state / matrix / edges / expression for the system above.\n"
+                    "2. For each exact invariant returned, call experiment with "
+                    "experiment_type='bounded_exhaustive' over a small state range to check it holds "
+                    "on every reachable state (keep the seed and bounds).\n"
+                    "3. Call attack_conjecture on the invariant as a claim to try to break it; if a "
+                    "counterexample appears, refine with refine_abstraction or raise max_degree.\n"
+                    "4. Only when the invariant survives, call generate_intermediate_lemmas and "
+                    "then verify_lean with expected_statement exactly matching the invariant.\n"
+                    "5. Store confirmed results with knowledge_store: CANDIDATE_KNOWLEDGE for "
+                    "computational evidence, VERIFIED_KNOWLEDGE only with the Lean artifact id, "
+                    "verification_status=VERIFIED and tier=VERIFIED_KNOWLEDGE.\n\n"
+                    "Report the invariant, the evidence for it, and the verification tier it "
+                    "actually reached."
+                ),
+            }
+        ]
+
+    @server.prompt(
+        name="refute_or_repair_conjecture",
+        title="Refute or repair a conjecture",
+        description=(
+            "Attack a conjecture with boundary cases, seeded trials and bounded search, then "
+            "either record a minimal counterexample or repair the statement and re-test it."
+        ),
+    )
+    def refute_or_repair_conjecture(
+        conjecture: str,
+        domain: str = "integers",
+        variables: str = "",
+    ) -> list[dict[str, Any]]:
+        """Attempt to refute *conjecture*, repairing it when a counterexample is found."""
+        variables_hint = variables or "infer free variables from the conjecture"
+        return [
+            {
+                "role": "user",
+                "content": (
+                    "You are testing a conjecture with the MathMind MCP server.\n"
+                    f"Conjecture: {conjecture}\n"
+                    f"Domain: {domain}\n"
+                    f"Variables: {variables_hint}\n\n"
+                    "Workflow:\n"
+                    "1. Call attack_conjecture with the domain, variables, a modest search_bound "
+                    "and trials; it checks boundary cases, seeded random trials, bounded "
+                    "exhaustive search and symbolic differences.\n"
+                    "2. If a counterexample is returned, restate it precisely (values, why the "
+                    "claim fails) and try to minimize it by shrinking the witness.\n"
+                    "3. Repair the conjecture: add the missing hypothesis or restrict the domain, "
+                    "then call attack_conjecture again on the repaired statement.\n"
+                    "4. If no counterexample survives, call experiment to gather additional "
+                    "seeded evidence and generate_intermediate_lemmas if you want to attempt a proof.\n"
+                    "5. Persist the outcome with knowledge_store: verification_status=REFUTED "
+                    "for a disproved statement (with the counterexample in payload), "
+                    "CANDIDATE for a repaired-but-unproved statement.\n\n"
+                    "Final answer: the verdict (REFUTED / REPAIRED / INCONCLUSIVE), the witness or "
+                    "repair, and exactly which evidence supports it."
+                ),
+            }
+        ]
+
+    @server.prompt(
+        name="formalize_and_verify_lean4",
+        title="Formalize and verify in Lean 4",
+        description=(
+            "Turn an informal statement into a Lean 4 theorem, decompose it, run the 4-stage "
+            "kernel audit and only promote to VERIFIED_KNOWLEDGE when the artifact passes."
+        ),
+    )
+    def formalize_and_verify_lean4(
+        statement: str,
+        theorem_name: str = "main_theorem",
+    ) -> list[dict[str, Any]]:
+        """Formalize *statement* as *theorem_name* and drive it through Lean 4 verification."""
+        return [
+            {
+                "role": "user",
+                "content": (
+                    "You are formalizing and verifying a statement with the MathMind MCP server.\n"
+                    f"Informal statement: {statement}\n"
+                    f"Theorem name: {theorem_name}\n\n"
+                    "Workflow:\n"
+                    "1. Call generate_intermediate_lemmas for the target statement to get a "
+                    "topologically ordered proof plan with Lean skeletons.\n"
+                    "2. Write a complete Lean 4 source declaring theorem "
+                    f"{theorem_name!r}: imports first, no sorry/admit, no custom axioms, no "
+                    "unsafeCast / set_option debug.skipKernelTC / lcProof / #eval / #check / #print.\n"
+                    "3. Call verify_lean with lean_source, theorem_name and expected_statement "
+                    "written exactly as the Lean type you intend (implicit arguments and coercions "
+                    "included, e.g. 'forall (n : Nat), n + 0 = n').\n"
+                    "4. Inspect the artifact: verified, statement_matched, axioms, "
+                    "forbidden_constructs. Only verified=true with statement_matched=true, "
+                    "intended axioms only (propext, Classical.choice, Quot.sound) and no "
+                    "forbidden constructs counts as success. If it fails, fix the proof or the "
+                    "statement formulation and re-run.\n"
+                    "5. On success, call knowledge_store with tier=VERIFIED_KNOWLEDGE, "
+                    "verification_status=VERIFIED and verification_artifact_id set to the "
+                    "artifact id; include lean_source in payload so the claim can be re-verified.\n\n"
+                    "Never present an unverified draft as proved."
+                ),
+            }
+        ]
+
     return server
 
 
-mcp_server: MCPServer = create_mcp_server()
+def _default_mcp_server() -> MCPServer:
+    """Build the module-level server including configured transport authentication.
+
+    When ``MATHMIND_API_TOKEN`` is set, the HTTP/SSE apps derived from
+    ``mcp_server`` (``streamable_http_app()`` / ``sse_app()``) carry the
+    bearer-auth middleware themselves instead of relying on ``main()``.
+    """
+    settings = get_settings()
+    if settings.api_token:
+        return create_mcp_server(
+            api_token=settings.api_token,
+            auth_resource_url=_http_resource_url(settings.mcp_host, settings.mcp_port),
+        )
+    return create_mcp_server()
+
+
+mcp_server: MCPServer = _default_mcp_server()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -945,7 +1245,13 @@ def main(argv: list[str] | None = None) -> None:
         api_token=settings.api_token,
         auth_resource_url=_http_resource_url(args.host, args.port),
     )
-    server.run(transport=args.transport, host=args.host, port=args.port)
+    server.run(
+        transport=args.transport,
+        host=args.host,
+        port=args.port,
+        # Match the tool-argument cap at the HTTP transport boundary.
+        max_request_body_size=MAX_MCP_ARGUMENT_BYTES,
+    )
 
 
 if __name__ == "__main__":

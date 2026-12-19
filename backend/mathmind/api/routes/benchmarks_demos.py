@@ -47,6 +47,12 @@ def _require_demo_registry(registry: ServiceRegistry) -> DemoRegistryProtocol | 
     return registry.get_demo_registry()
 
 
+def _not_found_from_key_error(exc: KeyError) -> KnowledgeNotFoundError:
+    """Translate a dataset/demo lookup ``KeyError`` into an HTTP 404 domain error."""
+    detail = exc.args[0] if exc.args else str(exc)
+    return KnowledgeNotFoundError(str(detail))
+
+
 @router.get("/api/v1/benchmarks/datasets", response_model=list[BenchmarkDatasetSummary])
 def list_benchmark_datasets(
     registry: ServiceRegistry = Depends(get_service_registry),
@@ -67,7 +73,11 @@ async def run_benchmarks(
     svc = _require_benchmark_service(registry)
     if svc is None:
         return _service_unavailable("Benchmarks")
-    return await asyncio.to_thread(svc.run_benchmark, request)
+    try:
+        return await asyncio.to_thread(svc.run_benchmark, request)
+    except KeyError as exc:
+        # Unknown dataset_id: surface a 404 instead of an opaque HTTP 500.
+        raise _not_found_from_key_error(exc) from exc
 
 
 @router.get("/api/v1/benchmarks/results", response_model=list[BenchmarkReportDTO])

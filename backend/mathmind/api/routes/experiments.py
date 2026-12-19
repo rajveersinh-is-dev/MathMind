@@ -65,9 +65,10 @@ async def run_experiment(
                 row = session.get(ExperimentModel, record_id)
                 if row is not None:
                     return _experiment_to_dto(row)
-            records = KnowledgeRepository(session).list_experiments(limit=1)
-            if not records:
-                raise KnowledgeNotFoundError("Experiment completed but record was not persisted.")
-            return records[0]
+            # Never fall back to an arbitrary recent record: it may belong to a
+            # different request and would be returned as if it were this result.
+            raise KnowledgeNotFoundError(
+                "Experiment completed but its record was not persisted."
+            )
 
     return await asyncio.to_thread(_run_sync)
