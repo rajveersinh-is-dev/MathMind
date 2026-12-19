@@ -300,19 +300,24 @@ def invoke_operator(
             update={"reproducibility": out.reproducibility.model_copy(update={"output": repro_out})}
         )
 
-    # Record telemetry in operator_executions (LearningLayer)
+    # Record telemetry in operator_executions (LearningLayer). A telemetry
+    # failure must never turn a successful operator run into an error: the
+    # same defensive handler is used on the error path above.
     if active_session is not None:
-        LearningLayer(active_session).record_execution(
-            operator_name=operator_name,
-            problem_class=eff_problem_class,
-            verification_status=out.verification_status,
-            success=_is_successful_outcome(out),
-            verified_yield=(out.verification_status == VerificationStatus.VERIFIED),
-            refuted=(out.verification_status == VerificationStatus.REFUTED),
-            duration_ms=out.computational_cost.wall_ms,
-            cost_score=_compute_cost_score(out),
-            input_summary=out.input_summary,
-            reproducibility=out.reproducibility,
-        )
+        try:
+            LearningLayer(active_session).record_execution(
+                operator_name=operator_name,
+                problem_class=eff_problem_class,
+                verification_status=out.verification_status,
+                success=_is_successful_outcome(out),
+                verified_yield=(out.verification_status == VerificationStatus.VERIFIED),
+                refuted=(out.verification_status == VerificationStatus.REFUTED),
+                duration_ms=out.computational_cost.wall_ms,
+                cost_score=_compute_cost_score(out),
+                input_summary=out.input_summary,
+                reproducibility=out.reproducibility,
+            )
+        except Exception:  # noqa: BLE001 - telemetry must never fail the run
+            pass
 
     return out

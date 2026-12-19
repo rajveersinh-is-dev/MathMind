@@ -86,6 +86,10 @@ class JobManager:
         self._lock = threading.Lock()
         self._tokens: dict[str, CancellationToken] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        # Submissions reserve a queue slot before their task exists, so the
+        # capacity check and registration cannot interleave with another
+        # submission and exceed ``max_queued_jobs``.
+        self._reserved_slots = 0
         # The semaphore is created per running event loop: a JobManager may
         # outlive a loop (tests) and asyncio primitives bind to their loop.
         self._semaphore: asyncio.Semaphore | None = None
@@ -103,13 +107,30 @@ class JobManager:
                 self._semaphore_loop = loop
             return self._semaphore
 
-    def _check_queue_capacity(self) -> None:
+    def _reserve_queue_slot(self) -> None:
+        """Atomically check the queue cap and reserve a slot for this submission."""
         with self._lock:
-            active = len(self._tasks)
-        if active >= self.max_queued_jobs:
-            raise JobQueueFullError(
-                f"Async job queue is full ({active}/{self.max_queued_jobs}); retry later."
-            )
+            active = len(self._tasks) + self._reserved_slots
+            if active >= self.max_queued_jobs:
+                raise JobQueueFullError(
+                    f"Async job queue is full ({active}/{self.max_queued_jobs}); retry later."
+                )
+            self._reserved_slots += 1
+
+    def _release_queue_slot(self) -> None:
+        with self._lock:
+            if self._reserved_slots > 0:
+                self._reserved_slots -= 1
+
+    def _register_task(
+        self, job_id: str, task: asyncio.Task[None], token: CancellationToken
+    ) -> None:
+        """Convert a reserved slot into the registered task/token pair."""
+        with self._lock:
+            if self._reserved_slots > 0:
+                self._reserved_slots -= 1
+            self._tokens[job_id] = token
+            self._tasks[job_id] = task
 
     def _new_cancellation_token(self, job_id: str) -> CancellationToken:
         """Token bound to the persisted job row so another process can cancel it.
@@ -129,6 +150,16 @@ class JobManager:
             self._tasks.pop(job_id, None)
             self._tokens.pop(job_id, None)
         if task.cancelled():
+            # A task cancelled before its coroutine ever ran never reaches the
+            # runner's own handler: persist the terminal state here instead of
+            # leaving the row PENDING until startup reconciliation.
+            self._safe_update_job(
+                job_id,
+                status="CANCELLED",
+                error="Job cancelled before start",
+                preserve_cancelled=False,
+                only_if_active=True,
+            )
             return
         try:
             exc = task.exception()
@@ -221,19 +252,22 @@ class JobManager:
         )
         # Validate input schema eagerly before creating DB job
         desc.input_schema.model_validate(req.input)
-        self._check_queue_capacity()
+        self._reserve_queue_slot()
 
         kind = f"operator:{operator_name}"
-        with self._session_factory() as session:
-            repo = KnowledgeRepository(session)
-            job_row = repo.create_job(
-                kind=kind,
-                request_data={"operator_name": operator_name, **req.model_dump(mode="json")},
-                status="PENDING",
-            )
-
-        job_id = job_row.job_id
-        token = self._new_cancellation_token(job_id)
+        try:
+            with self._session_factory() as session:
+                repo = KnowledgeRepository(session)
+                job_row = repo.create_job(
+                    kind=kind,
+                    request_data={"operator_name": operator_name, **req.model_dump(mode="json")},
+                    status="PENDING",
+                )
+            job_id = job_row.job_id
+            token = self._new_cancellation_token(job_id)
+        except BaseException:
+            self._release_queue_slot()
+            raise
 
         async def _runner() -> None:
             try:
@@ -286,9 +320,7 @@ class JobManager:
 
         loop = asyncio.get_running_loop()
         task = loop.create_task(_runner(), name=f"mathmind-job-{job_id}")
-        with self._lock:
-            self._tokens[job_id] = token
-            self._tasks[job_id] = task
+        self._register_task(job_id, task, token)
         task.add_done_callback(lambda t, jid=job_id: self._on_task_done(jid, t))
 
         return JobSubmittedResponse(
@@ -311,18 +343,21 @@ class JobManager:
             if isinstance(request, OrchestrateRequest)
             else OrchestrateRequest.model_validate(request)
         )
-        self._check_queue_capacity()
+        self._reserve_queue_slot()
         kind = "orchestrate"
-        with self._session_factory() as session:
-            repo = KnowledgeRepository(session)
-            job_row = repo.create_job(
-                kind=kind,
-                request_data=req.model_dump(mode="json"),
-                status="PENDING",
-            )
-
-        job_id = job_row.job_id
-        token = self._new_cancellation_token(job_id)
+        try:
+            with self._session_factory() as session:
+                repo = KnowledgeRepository(session)
+                job_row = repo.create_job(
+                    kind=kind,
+                    request_data=req.model_dump(mode="json"),
+                    status="PENDING",
+                )
+            job_id = job_row.job_id
+            token = self._new_cancellation_token(job_id)
+        except BaseException:
+            self._release_queue_slot()
+            raise
 
         async def _runner() -> None:
             try:
@@ -372,9 +407,7 @@ class JobManager:
 
         loop = asyncio.get_running_loop()
         task = loop.create_task(_runner(), name=f"mathmind-job-{job_id}")
-        with self._lock:
-            self._tokens[job_id] = token
-            self._tasks[job_id] = task
+        self._register_task(job_id, task, token)
         task.add_done_callback(lambda t, jid=job_id: self._on_task_done(jid, t))
 
         return JobSubmittedResponse(
@@ -401,32 +434,28 @@ class JobManager:
         The in-memory token is cancelled immediately when this process owns the
         job. Otherwise the ``CANCELLED`` row is written to SQLite and the owning
         process's token observes it on its next 50 ms status poll.
-        """
-        with self._session_factory() as session:
-            repo = KnowledgeRepository(session)
-            current = repo.get_job(job_id)
-            if current.status in ("COMPLETED", "FAILED", "CANCELLED"):
-                return current
 
+        The terminal-status re-check and the write happen inside one session,
+        so a job that completed concurrently is never relabelled ``CANCELLED``.
+        """
         with self._lock:
             token = self._tokens.get(job_id)
             task = self._tasks.get(job_id)
 
-        if token is not None:
+        wrote = self._safe_update_job(
+            job_id,
+            status="CANCELLED",
+            error="Job cancelled by user",
+            preserve_cancelled=False,
+            only_if_active=True,
+        )
+        if wrote and token is not None:
             token.cancel("Job cancelled by user")
-
-        with self._session_factory() as session:
-            repo = KnowledgeRepository(session)
-            updated = repo.update_job(
-                job_id,
-                status="CANCELLED",
-                error="Job cancelled by user",
-            )
 
         # Yield briefly so worker_runner 50ms poll observes cancellation cleanly if awaited
         if task is not None and not task.done():
             await asyncio.sleep(0)
-        return updated
+        return self.get_job(job_id)
 
     async def shutdown(self, timeout_s: float = 5.0) -> None:
         """Cancel all active jobs and cleanly await background asyncio tasks."""

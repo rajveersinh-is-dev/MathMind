@@ -23,7 +23,6 @@ from mathmind.core.schemas import (
     SuggestedOperation,
 )
 from mathmind.core.worker_runner import run_with_budget
-from mathmind.engines.structure import parse_and_analyze
 from mathmind.orchestrator.classifier import DOMAIN_COMPATIBILITY, classify_problem
 from mathmind.orchestrator.learning import LearningLayer
 
@@ -128,6 +127,9 @@ _DEFAULT_PATHS_BY_CLASS: dict[str, list[list[str]]] = {
 
 def _extract_module_a_features(problem: dict[str, Any]) -> dict[str, Any]:
     """Attempt Module A parse on problem to extract structural features safely."""
+    # Lazy import keeps the heavy engines package out of module import time (ARCH-03).
+    from mathmind.engines.structure import parse_and_analyze
+
     expr = problem.get("expression") or problem.get("conjecture") or problem.get("target_statement")
     domain = str(problem.get("domain", "auto"))
     if domain not in (

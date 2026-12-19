@@ -26,11 +26,6 @@ from mathmind.core.schemas import (
     SuggestedOperation,
 )
 from mathmind.core.worker_runner import run_with_budget
-from mathmind.engines.counterexample import attack_conjecture
-from mathmind.engines.invariant import discover_invariants
-from mathmind.engines.recursion import find_recursive_structure
-from mathmind.engines.representation import discover_representations
-from mathmind.engines.structure import parse_and_analyze, rewrite_combinatorics_notation
 from mathmind.knowledge.repository import KnowledgeRepository
 
 _REC_HINT_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_]*\s*\(\s*[A-Za-z]\w*\s*(?:[+-]\s*\d+)?\s*\)")
@@ -116,6 +111,14 @@ def _run_generate_intermediate_lemmas_worker(
     knowledge_hits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Top-level picklable worker executing deterministic structural lemma decomposition."""
+    # Lazy engine imports: importing the engines at module load would be paid by
+    # every worker subprocess even for operators that never use them (ARCH-03).
+    from mathmind.engines.counterexample import attack_conjecture
+    from mathmind.engines.invariant import discover_invariants
+    from mathmind.engines.recursion import find_recursive_structure
+    from mathmind.engines.representation import discover_representations
+    from mathmind.engines.structure import parse_and_analyze, rewrite_combinatorics_notation
+
     t_wall0 = time.perf_counter()
     t_cpu0 = time.process_time()
 

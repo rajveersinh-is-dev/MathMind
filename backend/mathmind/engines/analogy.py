@@ -1273,7 +1273,21 @@ def _evaluate_claim_in_domain(
                 diff = sp.simplify(lhs - rhs)
                 if diff == 0:
                     return True, f"Algebraic identity '{claim}' holds symbolically.", None
-                return False, f"Algebraic claim '{claim}' refuted (residual={diff}).", {"residual": str(diff)}
+                if diff.is_number and diff != 0:
+                    # Only an exact non-zero constant difference is a refutation.
+                    return (
+                        False,
+                        f"Algebraic claim '{claim}' refuted (non-zero constant residual={diff}).",
+                        {"residual": str(diff)},
+                    )
+                # A non-zero normal form is not a proof of non-equivalence:
+                # simplify is a heuristic, not a decision procedure.
+                return (
+                    None,
+                    f"Algebraic claim '{claim}' undecided: simplify residual {diff} is "
+                    "non-zero, but no counterexample was established.",
+                    None,
+                )
         except Exception:
             pass
 

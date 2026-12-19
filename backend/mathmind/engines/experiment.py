@@ -96,8 +96,14 @@ def _expand_parameter_spec(
     spec: list[Any] | dict[str, Any],
     *,
     default_points: int = 11,
+    max_points: int = 5000,
 ) -> tuple[list[Any], dict[str, Any]]:
-    """Expand a parameter specification into discrete values + sampling metadata."""
+    """Expand a parameter specification into discrete values + sampling metadata.
+
+    ``range``/``arange``/``linspace`` values are capped at ``max_points``
+    *before* any list is materialised, so an oversized specification cannot
+    exhaust memory (the iteration budget only applies later during execution).
+    """
     if isinstance(spec, list):
         return list(spec), {"mode": "list", "values": list(spec)}
 
@@ -125,18 +131,30 @@ def _expand_parameter_spec(
         s = int(step) if step is not None else 1
         if s <= 0:
             raise UnsupportedNotationError(f"Parameter step must be > 0 for {name!r}")
-        vals = list(range(int(low), int(high) + 1, s))
-        return vals, {"mode": "int_range", "min": int(low), "max": int(high), "step": s}
+        lo, hi = int(low), int(high)
+        span = (hi - lo) // s + 1 if hi >= lo else 0
+        count = min(span, max_points)
+        vals = [lo + i * s for i in range(count)]
+        return vals, {
+            "mode": "int_range",
+            "min": lo,
+            "max": hi,
+            "step": s,
+            "truncated": count < span,
+        }
 
     count = int(num) if num is not None else default_points
     if step is not None:
         f_step = float(step)
         if f_step <= 0:
             raise UnsupportedNotationError(f"Parameter step must be > 0 for {name!r}")
-        vals = list(np.arange(float(low), float(high) + 1e-12, f_step, dtype=float))
-        vals = [round(float(v), 10) for v in vals]
+        lo_f, hi_f = float(low), float(high)
+        span = int(math.floor((hi_f - lo_f) / f_step + 1e-9)) + 1 if hi_f >= lo_f else 0
+        count = min(max(0, span), max_points)
+        vals = [round(lo_f + i * f_step, 10) for i in range(count)]
     else:
-        vals = [round(float(v), 10) for v in np.linspace(float(low), float(high), max(2, count))]
+        count = min(max(2, count), max_points)
+        vals = [round(float(v), 10) for v in np.linspace(float(low), float(high), count)]
     return vals, {"mode": "float_range", "min": float(low), "max": float(high)}
 
 
@@ -311,7 +329,9 @@ def run_experiment(
     expanded_grids: dict[str, list[Any]] = {}
     sampling_meta: dict[str, dict[str, Any]] = {}
     for p_name, p_spec in raw_params.items():
-        vals, meta = _expand_parameter_spec(p_name, p_spec)
+        vals, meta = _expand_parameter_spec(
+            p_name, p_spec, max_points=max(1, max_iterations)
+        )
         expanded_grids[p_name] = vals
         sampling_meta[p_name] = meta
 
