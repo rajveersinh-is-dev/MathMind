@@ -1,0 +1,6 @@
+name = "MathMindLean"
+version = "0.1.0"
+defaultTargets = ["MathMindLean"]
+
+[[lean_lib]]
+name = "MathMindLean"

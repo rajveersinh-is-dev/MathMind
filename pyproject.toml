@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mathmind"
+version = "0.1.0"
+description = "MathMind: Algorithmic Mathematical Reasoning Augmentation Engine with Persistent Knowledge Memory and Lean 4 Verification"
+requires-python = ">=3.12,<3.16"
+dependencies = [
+    "sympy>=1.14.0",
+    "numpy>=2.0.0",
+    "scipy>=1.14.0",
+    "networkx>=3.3",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "pydantic>=2.10.0",
+    "sqlalchemy>=2.0.35",
+    "mcp>=2.0.0",
+    "httpx>=0.28.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+mathmind-api = "mathmind.api.app:main"
+mathmind-mcp = "mathmind.mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend/mathmind"]
+
+[tool.pytest.ini_options]
+pythonpath = ["backend", "."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["backend", "tests", "benchmarks", "demos"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
