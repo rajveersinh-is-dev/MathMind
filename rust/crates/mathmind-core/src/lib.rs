@@ -25,7 +25,10 @@ pub use enums::{
     is_tier_compatible_with_status,
 };
 pub use errors::{ErrorKind, MathMindError};
-pub use expr::{EvalContext, Expr, SandboxLevel, SandboxLimits, parse_expression, parse_sandboxed};
+pub use expr::{
+    EvalContext, Expr, SandboxLevel, SandboxLimits, parse_bounded, parse_expression,
+    parse_sandboxed,
+};
 pub use schemas::{
     CandidateResult, EvidenceItem, KnowledgeCreateRequest, KnowledgeItemDTO, LeanVerifyRequest,
     OperatorOutput, OrchestrateResponse, ReproducibilityMetadata, ResourceBudget,

@@ -49,6 +49,18 @@ pub const MAX_FACTORIAL_ARG: u64 = 10_000;
 pub const MAX_COMBINATORIAL_ARG: u64 = 10_000;
 /// Maximum exponent unfolded by [`expand`].
 pub const MAX_EXPAND_EXPONENT: u32 = 12;
+/// Maximum bit length of an exact power result (numerator or denominator).
+///
+/// Exact powers are materialized as big integers, so the result size is
+/// estimated before evaluation and rejected above this cap. `((2^1000)^1000)^1000`
+/// would otherwise allocate hundreds of gigabytes.
+pub const MAX_POWER_RESULT_BITS: u64 = 1_000_000;
+/// Default node budget for [`differentiate_with_budget`].
+///
+/// Generous enough for repeated differentiation of ordinary expressions,
+/// small enough that the exponential blow-up of nested quotient rules fails
+/// after a few levels instead of exhausting memory.
+pub const MAX_DIFFERENTIATE_NODES: usize = 65536;
 
 const PREC_ADD: u8 = 1;
 const PREC_MUL: u8 = 2;
@@ -475,6 +487,20 @@ fn tokenize(input: &str) -> Result<Vec<Token>, MathMindError> {
         };
         tokens.push(Token { kind, position });
     }
+    // `2 3` or `1.2.3`: two numeric literals in a row are not implicit
+    // multiplication, they are malformed "mixed number" input that would
+    // otherwise be silently reinterpreted (e.g. `1 1/2` as `1 * 1/2`).
+    for pair in tokens.windows(2) {
+        if matches!(&pair[0].kind, TokenKind::Number(_))
+            && matches!(&pair[1].kind, TokenKind::Number(_))
+        {
+            return Err(MathMindError::unsupported_notation_at(
+                "Adjacent numeric literals are ambiguous; insert an explicit operator",
+                Some("number".to_owned()),
+                Some(pair[1].position),
+            ));
+        }
+    }
     tokens.push(Token {
         kind: TokenKind::End,
         position: chars.len(),
@@ -556,7 +582,9 @@ fn scan_number(chars: &[char], index: &mut usize) -> Result<BigRational, MathMin
             *index = lookahead;
         }
     }
-    let scale = fraction_digits - exponent;
+    let scale = fraction_digits.checked_sub(exponent).ok_or_else(|| {
+        MathMindError::sandbox_violation("Number literal scale overflows the supported range")
+    })?;
     if scale.unsigned_abs() > u64::from(MAX_LITERAL_SCALE) {
         return Err(MathMindError::sandbox_violation(format!(
             "Number literal scale {scale} exceeds the maximum ({MAX_LITERAL_SCALE})"
@@ -797,6 +825,18 @@ pub fn parse_expression(input: &str) -> Result<Expr, MathMindError> {
     Ok(expr)
 }
 
+/// Parse an expression and enforce the Level-1 sandbox limits.
+///
+/// [`parse_expression`] only bounds the parser's own nesting depth; this entry
+/// point additionally applies [`SandboxLimits::LEVEL1`] (AST depth, node
+/// count, exponent magnitude, identifier policy). Use it wherever free-text
+/// expressions enter an engine.
+pub fn parse_bounded(input: &str) -> Result<Expr, MathMindError> {
+    let expr = parse_expression(input)?;
+    validate_level1(&expr)?;
+    Ok(expr)
+}
+
 /// Split `text` into `(lhs, rhs)` on a single top-level `=`.
 ///
 /// Returns `(text, None)` when there is no top-level equals sign. Rejects
@@ -830,7 +870,10 @@ pub fn split_equation(text: &str) -> Result<(String, Option<String>), MathMindEr
             '=' => {
                 let previous = position.checked_sub(1).map(|i| chars[i]).unwrap_or(' ');
                 let next = chars.get(position + 1).copied().unwrap_or(' ');
-                if matches!(previous, '<' | '>' | '!') || next == '=' {
+                // Skip the '=' of comparison/arrow operators such as `<=`,
+                // `>=`, `!=`, `==` and `=>`; only a bare '=' separates an
+                // equation.
+                if matches!(previous, '<' | '>' | '!') || matches!(next, '=' | '>') {
                     continue;
                 }
                 if depth != 0 {
@@ -993,6 +1036,7 @@ fn evaluate_power(
     if exponent_value < 0 && base.is_zero() {
         return Err(division_by_zero());
     }
+    ensure_power_within_bits(base, exponent_value)?;
     Ok(pow_rational(base, exponent_value))
 }
 
@@ -1010,6 +1054,35 @@ fn pow_rational(base: &BigRational, exponent: i64) -> BigRational {
         }
     }
     if exponent < 0 { result.recip() } else { result }
+}
+
+/// Estimate the bit length of `base^exponent` without materializing it.
+///
+/// `|bit_length(n/d)^e|` is bounded by `max(bits(n), bits(d)) * |e|` (the
+/// estimate is deliberately conservative: a power can only shrink a
+/// numerator it divides). Saturating arithmetic keeps the estimate finite for
+/// absurd inputs.
+fn estimate_power_bits(base: &BigRational, exponent: i64) -> u64 {
+    let magnitude = exponent.unsigned_abs();
+    let (numer, denom) = if exponent < 0 {
+        (base.denom(), base.numer())
+    } else {
+        (base.numer(), base.denom())
+    };
+    numer.bits().max(denom.bits()).saturating_mul(magnitude)
+}
+
+/// Reject exact powers whose result would exceed [`MAX_POWER_RESULT_BITS`].
+fn ensure_power_within_bits(base: &BigRational, exponent: i64) -> Result<(), MathMindError> {
+    let estimated = estimate_power_bits(base, exponent);
+    if estimated > MAX_POWER_RESULT_BITS {
+        return Err(MathMindError::sandbox_violation(format!(
+            "Exact power result would need about {estimated} bits, exceeding the limit ({MAX_POWER_RESULT_BITS})"
+        ))
+        .with_detail("estimated_bits", estimated)
+        .with_detail("max_bits", MAX_POWER_RESULT_BITS));
+    }
+    Ok(())
 }
 
 fn evaluate_call(
@@ -1305,7 +1378,10 @@ fn simplify_binary(op: BinaryOp, lhs: Expr, rhs: Expr) -> Expr {
             if is_zero(&lhs) && !is_zero(&rhs) {
                 return Expr::int(0);
             }
-            if lhs == rhs && !is_zero(&lhs) {
+            // `u / u = 1` only holds when `u` is known non-zero. A symbolic
+            // `u` may vanish (`x / x` is undefined at `x = 0`), so it must
+            // not be cancelled unconditionally (W20-17/W22-C-02).
+            if lhs == rhs && matches!(&lhs, Expr::Number(value) if !value.is_zero()) {
                 return Expr::int(1);
             }
         }
@@ -1325,6 +1401,7 @@ fn simplify_binary(op: BinaryOp, lhs: Expr, rhs: Expr) -> Expr {
                         let magnitude = value.unsigned_abs();
                         if magnitude <= u64::from(MAX_EXPONENT_MAGNITUDE)
                             && !(value < 0 && base.is_zero())
+                            && ensure_power_within_bits(base, value).is_ok()
                         {
                             return Expr::Number(pow_rational(base, value));
                         }
@@ -1434,12 +1511,65 @@ impl Expr {
 ///
 /// Polynomials, rational functions, powers, and the elementary functions
 /// `sin cos tan exp log ln sqrt sinh cosh tanh asin acos atan` are supported.
+///
+/// The derivative is bounded by [`MAX_DIFFERENTIATE_NODES`]; see
+/// [`differentiate_with_budget`].
 pub fn differentiate(expr: &Expr, variable: &str) -> Result<Expr, MathMindError> {
-    let derivative = differentiate_node(expr, variable)?;
+    differentiate_with_budget(expr, variable, MAX_DIFFERENTIATE_NODES)
+}
+
+/// Differentiate with an explicit cap on the size of intermediate results.
+///
+/// The quotient rule (and the general power rule) duplicate their operands, so
+/// the derivative of a deeply nested expression can grow exponentially (for
+/// example `((x+1)/(x+2))` nested a few dozen times). Every intermediate
+/// derivative is checked against `max_nodes` and a `SANDBOX_VIOLATION` is
+/// returned instead of attempting the allocation.
+pub fn differentiate_with_budget(
+    expr: &Expr,
+    variable: &str,
+    max_nodes: usize,
+) -> Result<Expr, MathMindError> {
+    let budget = DifferentiateBudget { max_nodes };
+    let derivative = differentiate_node(expr, variable, &budget)?;
     Ok(simplify(&derivative))
 }
 
-fn differentiate_node(expr: &Expr, variable: &str) -> Result<Expr, MathMindError> {
+/// Upper bound on the node count of any intermediate derivative.
+struct DifferentiateBudget {
+    max_nodes: usize,
+}
+
+impl DifferentiateBudget {
+    fn check(&self, expr: &Expr) -> Result<(), MathMindError> {
+        let nodes = expr.node_count();
+        if nodes > self.max_nodes {
+            return Err(MathMindError::sandbox_violation(format!(
+                "Differentiation produced {nodes} nodes, exceeding the node budget ({})",
+                self.max_nodes
+            ))
+            .with_detail("nodes", nodes as u64)
+            .with_detail("max_nodes", self.max_nodes as u64));
+        }
+        Ok(())
+    }
+}
+
+fn differentiate_node(
+    expr: &Expr,
+    variable: &str,
+    budget: &DifferentiateBudget,
+) -> Result<Expr, MathMindError> {
+    let result = differentiate_unchecked(expr, variable, budget)?;
+    budget.check(&result)?;
+    Ok(result)
+}
+
+fn differentiate_unchecked(
+    expr: &Expr,
+    variable: &str,
+    budget: &DifferentiateBudget,
+) -> Result<Expr, MathMindError> {
     match expr {
         Expr::Number(_) => Ok(Expr::int(0)),
         Expr::Symbol(name) => Ok(if name == variable {
@@ -1450,17 +1580,17 @@ fn differentiate_node(expr: &Expr, variable: &str) -> Result<Expr, MathMindError
         Expr::Unary {
             op: UnaryOp::Pos,
             operand,
-        } => differentiate_node(operand, variable),
+        } => differentiate_node(operand, variable, budget),
         Expr::Unary {
             op: UnaryOp::Neg,
             operand,
         } => Ok(Expr::unary(
             UnaryOp::Neg,
-            differentiate_node(operand, variable)?,
+            differentiate_node(operand, variable, budget)?,
         )),
         Expr::Binary { op, lhs, rhs } => {
-            let left = differentiate_node(lhs, variable)?;
-            let right = differentiate_node(rhs, variable)?;
+            let left = differentiate_node(lhs, variable, budget)?;
+            let right = differentiate_node(rhs, variable, budget)?;
             match op {
                 BinaryOp::Add => Ok(Expr::binary(BinaryOp::Add, left, right)),
                 BinaryOp::Sub => Ok(Expr::binary(BinaryOp::Sub, left, right)),
@@ -1481,7 +1611,7 @@ fn differentiate_node(expr: &Expr, variable: &str) -> Result<Expr, MathMindError
                 BinaryOp::Pow => differentiate_power(lhs, rhs, left, right),
             }
         }
-        Expr::Call { name, args } => differentiate_call(name, args, variable),
+        Expr::Call { name, args } => differentiate_call(name, args, variable, budget),
     }
 }
 
@@ -1539,7 +1669,12 @@ fn differentiate_power(
     ))
 }
 
-fn differentiate_call(name: &str, args: &[Expr], variable: &str) -> Result<Expr, MathMindError> {
+fn differentiate_call(
+    name: &str,
+    args: &[Expr],
+    variable: &str,
+    budget: &DifferentiateBudget,
+) -> Result<Expr, MathMindError> {
     if args.len() != 1 {
         return Err(MathMindError::evaluation(format!(
             "differentiation requires a unary function, '{name}' has {} arguments",
@@ -1547,7 +1682,7 @@ fn differentiate_call(name: &str, args: &[Expr], variable: &str) -> Result<Expr,
         )));
     }
     let argument = &args[0];
-    let inner = differentiate_node(argument, variable)?;
+    let inner = differentiate_node(argument, variable, budget)?;
     let chain = |outer: Expr| Expr::binary(BinaryOp::Mul, outer, inner.clone());
     match name {
         "sin" => Ok(chain(Expr::call("cos", vec![argument.clone()]))),
@@ -2567,6 +2702,36 @@ mod tests {
     }
 
     #[test]
+    fn rejects_adjacent_numeric_literals() {
+        // Two numeric tokens in a row are malformed "mixed number" input, not
+        // implicit multiplication (W22-C-03).
+        for source in ["2 3", "1.2.3", "1 1/2", "2 3 + 1"] {
+            let err = parse_expression(source).unwrap_err();
+            assert_eq!(err.error_code(), "UNSUPPORTED_NOTATION", "{source:?}");
+            assert_eq!(err.detail("token"), Some(&json!("number")), "{source:?}");
+        }
+        // Implicit multiplication with non-number primaries still parses.
+        assert_eq!(evaluated("2(3 + 4)"), q(14, 1));
+        assert_eq!(evaluated("(2)(3)"), q(6, 1));
+        let context = EvalContext::new().bind("x", q(5, 1));
+        assert_eq!(parsed("2 x").evaluate_with(&context).unwrap(), q(10, 1));
+    }
+
+    #[test]
+    fn rejects_number_literal_scale_overflow() {
+        // `fraction_digits - exponent` must not overflow i64 (W22-C-04).
+        for source in [
+            ".1e-9223372036854775807",
+            ".1e-9223372036854775808",
+            "1e9223372036854775807",
+        ] {
+            let err = parse_expression(source).unwrap_err();
+            assert_eq!(err.error_code(), "SANDBOX_VIOLATION", "{source:?}");
+        }
+        assert_eq!(evaluated("1.5e-2"), q(3, 200));
+    }
+
+    #[test]
     fn display_roundtrips_through_parser() {
         let sources = [
             "x + 1",
@@ -2620,6 +2785,24 @@ mod tests {
         assert!(split_equation("(x + 1").is_err());
         assert!(split_equation("x) + 1").is_err());
         assert!(split_equation("x := 1").is_err());
+        // `=>` (and the other comparison forms) is not an equation separator
+        // (W22-C-07).
+        assert_eq!(
+            split_equation("a => b").unwrap(),
+            ("a => b".to_owned(), None)
+        );
+        assert_eq!(
+            split_equation("a <= b").unwrap(),
+            ("a <= b".to_owned(), None)
+        );
+        assert_eq!(
+            split_equation("a >= b").unwrap(),
+            ("a >= b".to_owned(), None)
+        );
+        assert_eq!(
+            split_equation("a != b").unwrap(),
+            ("a != b".to_owned(), None)
+        );
     }
 
     #[test]
@@ -2725,6 +2908,29 @@ mod tests {
     }
 
     #[test]
+    fn bounds_power_results_before_evaluating() {
+        for source in ["((2^1000)^1000)^1000", "(2^1000)^1000"] {
+            let err = parsed(source).evaluate().unwrap_err();
+            assert_eq!(err.error_code(), "SANDBOX_VIOLATION", "{source:?}");
+            assert_eq!(err.detail("max_bits"), Some(&json!(MAX_POWER_RESULT_BITS)));
+        }
+        // simplify refuses to fold the oversized power instead of allocating it.
+        let simplified = parsed("((2^1000)^1000)^1000").simplify();
+        assert!(matches!(
+            simplified,
+            Expr::Binary {
+                op: BinaryOp::Pow,
+                ..
+            }
+        ));
+        assert!(simplified.node_count() < 10);
+        // Powers below the cap still evaluate and fold.
+        assert!(parsed("2^1000").evaluate().is_ok());
+        assert!(matches!(parsed("2^1000").simplify(), Expr::Number(_)));
+        assert_eq!(evaluated("(2^10)^10"), parsed("2^100").evaluate().unwrap());
+    }
+
+    #[test]
     fn simplifies_identities_and_constants() {
         assert_eq!(parsed("x + 0").simplify(), parsed("x"));
         assert_eq!(parsed("0 + x").simplify(), parsed("x"));
@@ -2733,7 +2939,16 @@ mod tests {
         assert_eq!(parsed("x * 0").simplify(), Expr::int(0));
         assert_eq!(parsed("--x").simplify(), parsed("x"));
         assert_eq!(parsed("(x + 1) - (x + 1)").simplify(), Expr::int(0));
-        assert_eq!(parsed("x / x").simplify(), Expr::int(1));
+        // `u / u = 1` needs `u != 0`: `x / x` is undefined at `x = 0`, so it
+        // must not be cancelled unconditionally (W20-17 / W22-C-02).
+        assert_eq!(parsed("x / x").simplify(), parsed("x / x"));
+        assert_eq!(
+            parsed("(x + 1) / (x + 1)").simplify(),
+            parsed("(x + 1) / (x + 1)")
+        );
+        // Known non-zero constants may still cancel.
+        assert_eq!(parsed("3 / 3").simplify(), Expr::int(1));
+        assert_eq!(parsed("0 / 0").simplify(), parsed("0 / 0"));
         assert_eq!(parsed("x^0").simplify(), Expr::int(1));
         assert_eq!(parsed("x^1").simplify(), parsed("x"));
         assert_eq!(parsed("2^10").simplify(), Expr::int(1024));
@@ -2845,6 +3060,29 @@ mod tests {
     }
 
     #[test]
+    fn differentiation_respects_node_budget() {
+        // The quotient rule duplicates its operands, so this nested quotient
+        // grows exponentially without a budget (W22-C-01).
+        let mut source = "x + 1".to_owned();
+        for _ in 0..200 {
+            source = format!("({source}) / (x + 2)");
+        }
+        let expr = parsed(&source);
+        let err = differentiate(&expr, "x").unwrap_err();
+        assert_eq!(err.error_code(), "SANDBOX_VIOLATION");
+        assert!(err.detail("max_nodes").is_some());
+        // An explicit tiny budget fails fast even for a small expression.
+        assert_eq!(
+            differentiate_with_budget(&parsed("x^3 + 2x"), "x", 0)
+                .unwrap_err()
+                .error_code(),
+            "SANDBOX_VIOLATION"
+        );
+        // Ordinary expressions stay well within the default budget.
+        assert_eq!(differentiate(&parsed("x^2"), "x").unwrap(), parsed("2x"));
+    }
+
+    #[test]
     fn fingerprints_are_stable_and_discriminating() {
         let expr = parsed("x + 1");
         let fingerprint = expr.fingerprint();
@@ -2903,6 +3141,22 @@ mod tests {
         assert!(parse_sandboxed("pow(2, 64)", SandboxLevel::Level2).is_ok());
         assert_eq!(SandboxLevel::Level1.name(), "level1");
         assert_eq!(SandboxLevel::Level2.limits(), SandboxLimits::LEVEL2);
+    }
+
+    #[test]
+    fn parse_bounded_applies_level1_limits() {
+        assert!(parse_bounded("2^1000").is_ok());
+        assert_eq!(
+            parse_bounded("2^1001").unwrap_err().error_code(),
+            "SANDBOX_VIOLATION"
+        );
+        let deep = format!("{}1", "-".repeat(33));
+        assert_eq!(
+            parse_bounded(&deep).unwrap_err().error_code(),
+            "SANDBOX_VIOLATION"
+        );
+        assert!(parse_bounded("eval + 1").is_err());
+        assert!(parse_bounded("x + 1").is_ok());
     }
 
     #[test]
