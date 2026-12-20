@@ -32,7 +32,8 @@ use mathmind_knowledge::{
     KnowledgeError, KnowledgeRepository, KnowledgeSearchRequest, LeanVerifier,
 };
 use mathmind_lean::{
-    CancellationToken, LeanConfig, LeanError, verify_lean_code, verify_lean_code_with_cancellation,
+    CancellationToken, DEFAULT_MAX_MEMORY_MB, LeanConfig, LeanDiagnostic, LeanError,
+    VerifiedArtifact, diagnose_lean_error, verify_lean_code, verify_lean_code_with_cancellation,
 };
 use serde_json::{Value, json};
 
@@ -189,8 +190,39 @@ pub struct LeanBackendVerifier {
 
 impl LeanBackendVerifier {
     /// Adapter for a Lean workspace configuration.
+    ///
+    /// A zero memory cap is treated as unset and replaced with the Lean
+    /// backend default: Lean's `-M` flag cannot express it, and `-M 1` would
+    /// fail every run instead of degrading.
     pub fn new(config: LeanConfig) -> Self {
+        let mut config = config;
+        if config.max_memory_mb == 0 {
+            config.max_memory_mb = DEFAULT_MAX_MEMORY_MB;
+        }
         Self { config }
+    }
+
+    /// Adapter for `workspace` with the Lean backend defaults.
+    pub fn from_workspace(workspace: impl Into<std::path::PathBuf>) -> Self {
+        Self::new(LeanConfig::new(workspace))
+    }
+
+    /// Forward an optional memory cap (MiB) into [`LeanConfig::max_memory_mb`].
+    ///
+    /// `None` - and `Some(0)`, which Lean's `-M` flag cannot express - keeps
+    /// the configuration's current value. A fresh [`LeanConfig`] already
+    /// defaults to the backend default, so callers without a memory budget
+    /// never have to invent a number.
+    pub fn with_max_memory_mb(mut self, max_memory_mb: Option<u64>) -> Self {
+        if let Some(limit) = max_memory_mb.filter(|limit| *limit > 0) {
+            self.config.max_memory_mb = limit;
+        }
+        self
+    }
+
+    /// Effective memory cap (MiB) forwarded to Lean; never zero.
+    pub fn max_memory_mb(&self) -> u64 {
+        self.config.max_memory_mb.max(1)
     }
 
     /// Borrow the underlying configuration.
@@ -204,6 +236,19 @@ impl LeanBackendVerifier {
         request: &LeanVerifyRequest,
     ) -> std::result::Result<VerificationArtifactDTO, LeanError> {
         verify_lean_code(request, &self.config)
+    }
+
+    /// Run the 4-stage audit and return the sealed artifact only when every
+    /// stage passed, preserving [`LeanError`].
+    ///
+    /// Unlike [`Self::verify_request`], the sealed wrapper cannot represent a
+    /// partial or rejected audit: `Ok(None)` means the audit ran (or
+    /// short-circuited) and rejected the submission.
+    pub fn verify_sealed(
+        &self,
+        request: &LeanVerifyRequest,
+    ) -> std::result::Result<Option<VerifiedArtifact>, LeanError> {
+        VerifiedArtifact::verify(request, &self.config)
     }
 }
 
@@ -1295,6 +1340,55 @@ fn artifact_contract_violations(
     violations
 }
 
+/// JSON form of one structured Lean diagnostic.
+///
+/// Stored in candidate metadata so downstream consumers can react to the
+/// category instead of re-parsing the human-readable limitation text.
+fn lean_diagnostic_json(diagnostic: &LeanDiagnostic) -> Value {
+    json!({
+        "category": diagnostic.category.as_str(),
+        "summary": diagnostic.summary,
+        "hint": diagnostic.hint,
+        "evidence": diagnostic.evidence,
+    })
+}
+
+/// Fold [`diagnose_lean_error`] hints for raw Lean output into the run.
+///
+/// Every recognized category becomes one limitation line (category, summary,
+/// repair hint and evidence) and the structured form is attached to
+/// `candidate.metadata["lean_diagnostics"]`. Unrecognized output changes
+/// nothing, so the existing free-text limitation stays the only record.
+fn record_lean_diagnostics(
+    scope: &str,
+    stderr: &str,
+    stdout: &str,
+    candidate: &mut CandidateResult,
+    limitations: &mut Vec<String>,
+) {
+    let diagnostics = diagnose_lean_error(stderr, stdout);
+    if diagnostics.is_empty() {
+        return;
+    }
+    for diagnostic in &diagnostics {
+        let evidence = if diagnostic.evidence.is_empty() {
+            String::new()
+        } else {
+            format!(" Evidence: {}.", diagnostic.evidence.join(" | "))
+        };
+        limitations.push(format!(
+            "Lean diagnostic for '{scope}' [{}]: {}. Hint: {}{evidence}",
+            diagnostic.category.as_str(),
+            diagnostic.summary,
+            diagnostic.hint,
+        ));
+    }
+    candidate.metadata.insert(
+        "lean_diagnostics".to_owned(),
+        Value::Array(diagnostics.iter().map(lean_diagnostic_json).collect()),
+    );
+}
+
 fn verify_result_candidates(
     result: &mut OperatorResult,
     verifier: &dyn CancellableLeanVerifier,
@@ -1406,12 +1500,33 @@ fn verify_result_candidates(
                         "Lean verification rejected '{theorem_name}': {}.",
                         violations.join(", ")
                     ));
+                    // The artifact carries Lean's raw streams even when the
+                    // audit rejected it, so real repair hints can be derived.
+                    record_lean_diagnostics(
+                        &theorem_name,
+                        &artifact.stderr,
+                        &artifact.stdout,
+                        candidate,
+                        &mut new_limitations,
+                    );
                 }
                 artifacts.push(artifact);
             }
-            Err(error) => new_limitations.push(format!(
-                "Lean verification of '{theorem_name}' could not run: {error}"
-            )),
+            Err(error) => {
+                new_limitations.push(format!(
+                    "Lean verification of '{theorem_name}' could not run: {error}"
+                ));
+                // The verifier error carries no raw streams; its message is
+                // the only Lean-shaped text available, so diagnose it as
+                // stderr (it recognizes e.g. timeout and workspace failures).
+                record_lean_diagnostics(
+                    &theorem_name,
+                    &error.to_string(),
+                    "",
+                    candidate,
+                    &mut new_limitations,
+                );
+            }
         }
     }
 
@@ -2630,6 +2745,80 @@ mod tests {
             verifier.config().lean_workspace,
             std::path::PathBuf::from("lean_workspace")
         );
+    }
+
+    #[test]
+    fn lean_adapter_forwards_memory_cap_with_clean_defaults() {
+        let config = LeanConfig::new("lean_workspace");
+        let default_cap = config.max_memory_mb;
+        let verifier = LeanBackendVerifier::new(config);
+        assert_eq!(verifier.max_memory_mb(), default_cap.max(1));
+
+        // None keeps the configured (defaulted) value.
+        let verifier = verifier.with_max_memory_mb(None);
+        assert_eq!(verifier.config().max_memory_mb, default_cap);
+
+        // A real cap is forwarded verbatim.
+        let verifier = verifier.with_max_memory_mb(Some(512));
+        assert_eq!(verifier.config().max_memory_mb, 512);
+        assert_eq!(verifier.max_memory_mb(), 512);
+
+        // Zero is not a usable Lean cap; it falls back to the current value.
+        let verifier = verifier.with_max_memory_mb(Some(0));
+        assert_eq!(verifier.config().max_memory_mb, 512);
+
+        // A zero cap handed to the constructor defaults instead of reaching
+        // Lean as an unusable `-M 1`.
+        let mut zero = LeanConfig::new("lean_workspace");
+        zero.max_memory_mb = 0;
+        assert_eq!(
+            LeanBackendVerifier::new(zero).max_memory_mb(),
+            DEFAULT_MAX_MEMORY_MB
+        );
+    }
+
+    #[test]
+    fn lean_diagnostics_become_limitations_and_metadata() {
+        let mut candidate = CandidateResult {
+            id: "c1".to_owned(),
+            title: "candidate".to_owned(),
+            domain: "algebra".to_owned(),
+            expression: "1 = 2".to_owned(),
+            canonical_form: "1 = 2".to_owned(),
+            score: 0.5,
+            verification_status: VerificationStatus::Candidate,
+            holding_conditions: Vec::new(),
+            formalizable_lean: None,
+            metadata: JsonMap::new(),
+        };
+        let mut limitations = Vec::new();
+        record_lean_diagnostics(
+            "demo",
+            "error: unsolved goals\ncase h\n⊢ 1 = 2",
+            "",
+            &mut candidate,
+            &mut limitations,
+        );
+        assert!(
+            limitations
+                .iter()
+                .any(|line| line.contains("[unsolved_goals]") && line.contains("Hint:")),
+            "{limitations:?}"
+        );
+        let stored = candidate.metadata.get("lean_diagnostics").unwrap();
+        assert_eq!(stored[0]["category"], json!("unsolved_goals"));
+        assert!(
+            stored[0]["evidence"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+        );
+
+        // Unrecognized output changes neither the limitations nor metadata.
+        let before = candidate.metadata.clone();
+        let mut limitations = Vec::new();
+        record_lean_diagnostics("demo", "all good", "", &mut candidate, &mut limitations);
+        assert!(limitations.is_empty());
+        assert_eq!(candidate.metadata, before);
     }
 
     #[test]
