@@ -163,8 +163,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Assert Lean is on PATH for the Rust tests
+        working-directory: lean_workspace
         shell: bash
-        run: lean --version
+        run: |
+          elan default "$(tr -d '[:space:]' < lean-toolchain)"
+          lean --version
 
       - name: Cache cargo registry and target directory
         uses: actions/cache@v4
