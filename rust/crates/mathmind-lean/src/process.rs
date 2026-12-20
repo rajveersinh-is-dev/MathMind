@@ -518,6 +518,7 @@ pub fn run_lean_process(
             let _ = handle.join();
         }
     }
+    output_exceeded |= budget.exceeded.load(Ordering::SeqCst);
 
     let stdout_bytes = buffers
         .first()
