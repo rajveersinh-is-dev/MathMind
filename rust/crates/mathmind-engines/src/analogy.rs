@@ -41,6 +41,8 @@ type Alignment = (AlignmentClass, f64, BTreeMap<String, String>, Vec<String>);
 pub const MAX_GROUP_ORDER: usize = 256;
 /// Largest graph order for which a transitive closure is materialized.
 pub const MAX_TRANSITIVE_CLOSURE_NODES: usize = 256;
+/// Largest numerator/denominator degree accepted for a generating function.
+pub const MAX_GENERATING_FUNCTION_DEGREE: usize = 32;
 
 /// Domain-independent structural signature for cross-domain analogy.
 #[derive(Clone, Debug, PartialEq)]
@@ -141,6 +143,28 @@ pub enum AnalogyData {
         /// AST graph.
         graph: Graph,
     },
+    /// Markov chain with a row-stochastic transition matrix.
+    MarkovChain {
+        /// Exact transition matrix (every row is a probability distribution).
+        matrix: Matrix,
+        /// Directed weighted graph: `state_i -> state_j` has weight `P_ij`.
+        graph: Graph,
+        /// Unique stationary distribution, when the chain has one.
+        stationary: Option<Vec<BigRational>>,
+        /// Period of an irreducible chain.
+        period: Option<usize>,
+    },
+    /// Rational generating function `P(x)/Q(x)`.
+    GeneratingFunction {
+        /// Numerator coefficients.
+        numerator: Vec<BigRational>,
+        /// Denominator coefficients.
+        denominator: Vec<BigRational>,
+        /// Recurrence `a_n = sum c_k*a_(n-k)` implied by `Q`.
+        recurrence: Vec<BigRational>,
+        /// Initial terms `a_0 ..`.
+        initial_terms: Vec<BigRational>,
+    },
 }
 
 impl AnalogyData {
@@ -149,9 +173,10 @@ impl AnalogyData {
             Self::Graph { graph, .. }
             | Self::Matrix { graph, .. }
             | Self::LinearRecurrence { graph, .. }
+            | Self::MarkovChain { graph, .. }
             | Self::Poset { graph, .. }
             | Self::Algebraic { graph, .. } => Some(graph),
-            Self::Group { .. } => None,
+            Self::Group { .. } | Self::GeneratingFunction { .. } => None,
         }
     }
 
@@ -170,7 +195,9 @@ impl AnalogyData {
 
     fn matrix(&self) -> Option<&Matrix> {
         match self {
-            Self::Matrix { matrix, .. } | Self::LinearRecurrence { matrix, .. } => Some(matrix),
+            Self::Matrix { matrix, .. }
+            | Self::LinearRecurrence { matrix, .. }
+            | Self::MarkovChain { matrix, .. } => Some(matrix),
             Self::Graph { adjacency, .. } => Some(adjacency),
             _ => None,
         }
@@ -186,6 +213,10 @@ impl AnalogyData {
     fn weighted(&self) -> bool {
         match self {
             Self::Graph { weighted, .. } | Self::Matrix { weighted, .. } => *weighted,
+            Self::MarkovChain { matrix, .. } => matrix
+                .iter()
+                .flatten()
+                .any(|value| *value != BigRational::zero() && *value != BigRational::one()),
             _ => false,
         }
     }
@@ -919,12 +950,23 @@ fn detect_object_domain(object: &JsonMap) -> Result<String, MathMindError> {
         "dag",
         "algebraic",
         "expression",
+        "markov_chain",
+        "stochastic_matrix",
+        "generating_function",
     ];
     if KNOWN.contains(&explicit.as_str()) {
         return Ok(explicit);
     }
     if object.contains_key("cayley_table") || object.contains_key("group_name") {
         return Ok("group".to_owned());
+    }
+    if object.contains_key("transition_matrix") {
+        return Ok("markov_chain".to_owned());
+    }
+    if object.contains_key("generating_function")
+        || (object.contains_key("numerator") && object.contains_key("denominator"))
+    {
+        return Ok("generating_function".to_owned());
     }
     if object.contains_key("coefficients") {
         return Ok("linear_recurrence".to_owned());
@@ -1049,6 +1091,122 @@ fn extra_map(entries: Vec<(&str, Value)>) -> BTreeMap<String, Value> {
         .collect()
 }
 
+/// Zero-padded state label so lexicographic order matches index order.
+fn state_label(index: usize, count: usize) -> String {
+    let width = count.saturating_sub(1).to_string().len().max(1);
+    format!("state_{index:0width$}")
+}
+
+/// Unique stationary distribution of a stochastic matrix, when it exists.
+///
+/// Solves `pi*P = pi` with `sum(pi) = 1` through an exact nullspace of
+/// `P^T - I`. Returns `None` when the nullspace is not one-dimensional (several
+/// closed classes) or when the basis vector cannot be normalized to a
+/// non-negative distribution.
+fn stationary_distribution(matrix: &Matrix) -> Option<Vec<BigRational>> {
+    if !matrix_is_square(matrix) || matrix.is_empty() {
+        return None;
+    }
+    if matrix.len() > linalg::MAX_EXACT_MATRIX_DIMENSION {
+        return None;
+    }
+    let mut system = linalg::transpose(matrix);
+    for (index, row) in system.iter_mut().enumerate() {
+        if let Some(entry) = row.get_mut(index) {
+            *entry -= BigRational::one();
+        }
+    }
+    let basis = linalg::nullspace(&system);
+    if basis.len() != 1 {
+        return None;
+    }
+    let vector = basis.first()?;
+    let sum: BigRational = vector.iter().cloned().sum();
+    if sum.is_zero() {
+        return None;
+    }
+    let sign = if sum.is_negative() {
+        -BigRational::one()
+    } else {
+        BigRational::one()
+    };
+    let normalized: Vec<BigRational> = vector.iter().map(|value| value * &sign / &sum).collect();
+    if normalized.iter().any(|value| value.is_negative()) {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Period of a strongly connected directed graph: the gcd of all cycle
+/// lengths, computed from a BFS level function as
+/// `gcd(level(u) + 1 - level(v))` over edges.
+fn markov_period(graph: &Graph) -> Option<usize> {
+    if graph.node_count() == 0 || !is_strongly_connected(graph) {
+        return None;
+    }
+    let root = graph.nodes().first()?.clone();
+    let mut level: BTreeMap<String, usize> = BTreeMap::from([(root.clone(), 0)]);
+    let mut queue = VecDeque::from([root]);
+    while let Some(node) = queue.pop_front() {
+        let Some(current) = level.get(&node).copied() else {
+            continue;
+        };
+        for successor in graph.neighbors(&node) {
+            if !level.contains_key(&successor) {
+                level.insert(successor.clone(), current + 1);
+                queue.push_back(successor);
+            }
+        }
+    }
+    let mut period = 0usize;
+    for (u, v, _) in graph.edges() {
+        let (Some(level_u), Some(level_v)) = (level.get(&u), level.get(&v)) else {
+            continue;
+        };
+        period = gcd_usize(period, (level_u + 1).abs_diff(*level_v));
+    }
+    Some(if period == 0 { 1 } else { period })
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a
+}
+
+/// Parse a JSON list of exact rationals (numbers or rational expressions).
+fn rational_coefficient_list(
+    value: Option<&Value>,
+    name: &str,
+) -> Result<Vec<BigRational>, MathMindError> {
+    let Some(Value::Array(items)) = value else {
+        return Err(MathMindError::unsupported_notation(format!(
+            "Generating function requires a '{name}' coefficient list"
+        )));
+    };
+    let mut coefficients = Vec::with_capacity(items.len());
+    for item in items {
+        let parsed = match item {
+            Value::Number(number) => json_number_rational(number),
+            Value::String(text) => text
+                .parse::<Expr>()
+                .ok()
+                .and_then(|expr| expr.evaluate().ok()),
+            _ => None,
+        };
+        let Some(parsed) = parsed else {
+            return Err(MathMindError::unsupported_notation(format!(
+                "Generating-function coefficient {item} is not an exact rational"
+            )));
+        };
+        coefficients.push(parsed);
+    }
+    Ok(coefficients)
+}
+
 fn extract_object_bundle(
     object: &JsonMap,
 ) -> Result<(StructuralSignature, AnalogyData), MathMindError> {
@@ -1085,6 +1243,236 @@ fn extract_object_bundle(
             adjacency,
             nodes,
             weighted: signature.extra["weighted"] == json!(true),
+        };
+        return Ok((signature, data));
+    }
+
+    if matches!(raw_domain.as_str(), "markov_chain" | "stochastic_matrix") {
+        let raw = object
+            .get("transition_matrix")
+            .or_else(|| object.get("matrix"))
+            .ok_or_else(|| {
+                MathMindError::unsupported_notation(
+                    "Markov chain requires a 'transition_matrix' (or 'matrix')",
+                )
+            })?;
+        let matrix = matrix_from_json(raw)?;
+        if !matrix_is_square(&matrix) {
+            return Err(MathMindError::unsupported_notation(
+                "Markov transition matrix must be non-empty and square",
+            ));
+        }
+        let n = matrix.len();
+        if n > linalg::MAX_EXACT_MATRIX_DIMENSION {
+            return Err(MathMindError::unsupported_notation(format!(
+                "Markov transition matrix exceeds the {}-state exact cap",
+                linalg::MAX_EXACT_MATRIX_DIMENSION
+            )));
+        }
+        for (index, row) in matrix.iter().enumerate() {
+            if row.iter().any(|value| value.is_negative()) {
+                return Err(MathMindError::unsupported_notation(format!(
+                    "Transition row {index} contains a negative probability"
+                )));
+            }
+            let total: BigRational = row.iter().cloned().sum();
+            if total != BigRational::one() {
+                return Err(MathMindError::unsupported_notation(format!(
+                    "Transition row {index} sums to {total}, not 1; a stochastic matrix is \
+                     required"
+                )));
+            }
+        }
+        let mut graph = Graph::new(true);
+        for index in 0..n {
+            graph.add_node(state_label(index, n));
+        }
+        for (i, row) in matrix.iter().enumerate() {
+            for (j, value) in row.iter().enumerate() {
+                if !value.is_zero() {
+                    graph.add_edge(state_label(i, n), state_label(j, n), value.clone());
+                }
+            }
+        }
+        let nodes = graph.nodes();
+        let (histogram, hash) = graph.wl1(3);
+        let stationary = stationary_distribution(&matrix);
+        let irreducible = is_strongly_connected(&graph);
+        let period = if irreducible {
+            markov_period(&graph)
+        } else {
+            None
+        };
+        let determinant = linalg::determinant(&matrix);
+        let signature = StructuralSignature {
+            domain: "markov_chain".to_owned(),
+            size: n,
+            arity: 2,
+            commutativity: Some(matrix_is_symmetric(&matrix)),
+            associativity: Some(true),
+            has_identity: Some(matrix == linalg::identity(n)),
+            has_inverses: determinant.as_ref().map(|value| !value.is_zero()),
+            wl1_histogram: histogram,
+            wl1_hash: hash,
+            eigenvalue_signature: spectral_signature(&matrix),
+            recurrence_order: None,
+            characteristic_roots: Vec::new(),
+            degree_sequence: degree_labels(&graph, &nodes),
+            extra: extra_map(vec![
+                ("stochastic", json!(true)),
+                ("irreducible", json!(irreducible)),
+                ("aperiodic", json!(period == Some(1))),
+                ("period", json!(period)),
+                (
+                    "stationary",
+                    json!(stationary.as_ref().map(|distribution| {
+                        distribution
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    })),
+                ),
+            ]),
+        };
+        let data = AnalogyData::MarkovChain {
+            matrix,
+            graph,
+            stationary,
+            period,
+        };
+        return Ok((signature, data));
+    }
+
+    if raw_domain == "generating_function" {
+        let nested = object.get("generating_function");
+        let (numerator_value, denominator_value) = match nested {
+            Some(Value::Object(inner)) => (inner.get("numerator"), inner.get("denominator")),
+            _ => (object.get("numerator"), object.get("denominator")),
+        };
+        let numerator = rational_coefficient_list(numerator_value, "numerator")?;
+        let denominator = rational_coefficient_list(denominator_value, "denominator")?;
+        if denominator.is_empty() {
+            return Err(MathMindError::unsupported_notation(
+                "Generating function denominator must be non-empty",
+            ));
+        }
+        if numerator.len() > MAX_GENERATING_FUNCTION_DEGREE + 1
+            || denominator.len() > MAX_GENERATING_FUNCTION_DEGREE + 1
+        {
+            return Err(MathMindError::unsupported_notation(format!(
+                "Generating function exceeds the degree-{MAX_GENERATING_FUNCTION_DEGREE} cap"
+            )));
+        }
+        let Some(constant) = denominator.first().cloned() else {
+            return Err(MathMindError::unsupported_notation(
+                "Generating function denominator must be non-empty",
+            ));
+        };
+        if constant.is_zero() {
+            return Err(MathMindError::unsupported_notation(
+                "Generating function denominator must satisfy Q(0) != 0",
+            ));
+        }
+        let recurrence: Vec<BigRational> = denominator
+            .iter()
+            .skip(1)
+            .map(|coefficient| -coefficient / &constant)
+            .collect();
+        let order = recurrence.len();
+        let initial_terms = crate::number_theory::generating_function_coefficients(
+            &numerator,
+            &denominator,
+            order.max(1),
+        )
+        .ok_or_else(|| {
+            MathMindError::unsupported_notation(
+                "Generating function coefficients exceed the exact extraction cap",
+            )
+        })?;
+        let companion = if order == 0 {
+            vec![vec![BigRational::zero()]]
+        } else {
+            let mut companion = vec![vec![BigRational::zero(); order]; order];
+            for (column, coefficient) in recurrence.iter().enumerate() {
+                companion[0][column] = coefficient.clone();
+            }
+            for row in 1..order {
+                companion[row][row - 1] = BigRational::one();
+            }
+            companion
+        };
+        let mut support = Graph::new(true);
+        for index in 0..companion.len() {
+            support.add_node(index.to_string());
+        }
+        for (i, row) in companion.iter().enumerate() {
+            for (j, value) in row.iter().enumerate() {
+                if !value.is_zero() {
+                    support.add_unweighted_edge(i.to_string(), j.to_string());
+                }
+            }
+        }
+        let (histogram, hash) = support.wl1(3);
+        let nodes = support.nodes();
+        let eigenvalues = spectral_signature(&companion);
+        let signature = StructuralSignature {
+            domain: "generating_function".to_owned(),
+            size: order.max(1),
+            arity: 1,
+            commutativity: if order <= 1 { Some(true) } else { None },
+            associativity: Some(true),
+            has_identity: None,
+            has_inverses: Some(true),
+            wl1_histogram: histogram,
+            wl1_hash: hash,
+            eigenvalue_signature: eigenvalues.clone(),
+            recurrence_order: Some(order),
+            characteristic_roots: eigenvalues,
+            degree_sequence: degree_labels(&support, &nodes),
+            extra: extra_map(vec![
+                (
+                    "numerator",
+                    json!(
+                        numerator
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    ),
+                ),
+                (
+                    "denominator",
+                    json!(
+                        denominator
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    ),
+                ),
+                (
+                    "recurrence",
+                    json!(
+                        recurrence
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    ),
+                ),
+                (
+                    "initial_terms",
+                    json!(
+                        initial_terms
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    ),
+                ),
+            ]),
+        };
+        let data = AnalogyData::GeneratingFunction {
+            numerator,
+            denominator,
+            recurrence,
+            initial_terms,
         };
         return Ok((signature, data));
     }
@@ -1815,6 +2203,127 @@ fn compute_alignment(
         }
     }
 
+    // 3b. Markov chain / stochastic matrix <-> directed weighted graph.
+    if is_markov(data_source) || is_markov(data_target) {
+        let source_view = adjacency_view(data_source);
+        let target_view = adjacency_view(data_target);
+        if let (
+            Some((source_matrix, source_graph, source_labels)),
+            Some((target_matrix, target_graph, target_labels)),
+        ) = (source_view, target_view)
+        {
+            if let Some((mapping, weights_match)) = matrix_correspondence(
+                source_matrix,
+                source_graph,
+                &source_labels,
+                target_matrix,
+                target_graph,
+                &target_labels,
+            ) {
+                if weights_match {
+                    notes.push(
+                        "Exact operator correspondence: the (row-stochastic) transition matrix \
+                         equals the target weighted adjacency matrix under the displayed \
+                         state-to-vertex bijection."
+                            .to_owned(),
+                    );
+                    return (AlignmentClass::ExactIsomorphism, 1.0, mapping, notes);
+                }
+                notes.push(
+                    "Support/topology is isomorphic but transition weights differ from the target \
+                     adjacency weights; this is a partial correspondence, not an exact transfer."
+                        .to_owned(),
+                );
+                return (AlignmentClass::PartialCorrespondence, 0.8, mapping, notes);
+            }
+        }
+    }
+
+    // 3c. Generating function <-> linear recurrence / generating function.
+    if is_generating_function(data_source) || is_generating_function(data_target) {
+        let source_view = recurrence_view(data_source);
+        let target_view = recurrence_view(data_target);
+        if let (Some(source_view), Some(target_view)) = (source_view, target_view) {
+            let source_recurrence = trim_trailing_zeros(source_view.recurrence);
+            let target_recurrence = trim_trailing_zeros(target_view.recurrence);
+            if !source_recurrence.is_empty() && source_recurrence == target_recurrence {
+                let order = source_recurrence.len();
+                let mapping: BTreeMap<String, String> = (0..order)
+                    .map(|index| {
+                        if is_generating_function(data_source) {
+                            (format!("a_{index}"), format!("state_{index}"))
+                        } else {
+                            (format!("state_{index}"), format!("a_{index}"))
+                        }
+                    })
+                    .collect();
+                notes.push(format!(
+                    "Exact transfer: the normalized denominator recurrence matches on {order} \
+                     coefficient(s); generating-function coefficients a_n correspond to \
+                     recurrence states."
+                ));
+                return (AlignmentClass::ExactIsomorphism, 1.0, mapping, notes);
+            }
+            if !source_recurrence.is_empty() && source_recurrence.len() == target_recurrence.len() {
+                notes.push(
+                    "Both sides have the same recurrence order but different coefficients; \
+                     partial correspondence only."
+                        .to_owned(),
+                );
+                return (
+                    AlignmentClass::PartialCorrespondence,
+                    0.6,
+                    BTreeMap::new(),
+                    notes,
+                );
+            }
+            if let (Some((source_num, source_den)), Some((target_num, target_den))) = (
+                source_view.numerator.zip(source_view.denominator),
+                target_view.numerator.zip(target_view.denominator),
+            ) {
+                if let (Some(left), Some(right)) = (
+                    polynomial_product(source_num, target_den),
+                    polynomial_product(target_num, source_den),
+                ) {
+                    if left == right {
+                        let order = source_view
+                            .initial
+                            .len()
+                            .max(target_view.initial.len())
+                            .max(1);
+                        let mapping: BTreeMap<String, String> = (0..order)
+                            .map(|index| (format!("a_{index}"), format!("b_{index}")))
+                            .collect();
+                        notes.push(
+                            "Exact rational-function equivalence verified by cross \
+                             multiplication P1*Q2 = P2*Q1."
+                                .to_owned(),
+                        );
+                        return (AlignmentClass::ExactIsomorphism, 1.0, mapping, notes);
+                    }
+                }
+                let common = source_view
+                    .initial
+                    .iter()
+                    .zip(target_view.initial)
+                    .take_while(|(left, right)| left == right)
+                    .count();
+                if common >= 2 {
+                    notes.push(format!(
+                        "The generating functions agree on {common} initial coefficient(s) but \
+                         are not the same rational function."
+                    ));
+                    return (
+                        AlignmentClass::PartialCorrespondence,
+                        0.6,
+                        BTreeMap::new(),
+                        notes,
+                    );
+                }
+            }
+        }
+    }
+
     // 4. Algebraic <-> algebraic alpha-renaming isomorphism.
     if let (Some((expr_source, symbols_source)), Some((expr_target, symbols_target))) =
         (data_source.expression(), data_target.expression())
@@ -1945,6 +2454,158 @@ fn compute_alignment(
         BTreeMap::new(),
         notes,
     )
+}
+
+/// Exact matrix plus a label for every row/column index.
+fn adjacency_view(data: &AnalogyData) -> Option<(&Matrix, &Graph, Vec<String>)> {
+    match data {
+        AnalogyData::Graph {
+            adjacency, graph, ..
+        } => Some((adjacency, graph, graph.nodes())),
+        AnalogyData::Matrix { matrix, graph, .. } => Some((
+            matrix,
+            graph,
+            (0..matrix.len()).map(|index| index.to_string()).collect(),
+        )),
+        AnalogyData::MarkovChain { matrix, graph, .. } => {
+            let count = matrix.len();
+            Some((
+                matrix,
+                graph,
+                (0..count).map(|index| state_label(index, count)).collect(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn is_markov(data: &AnalogyData) -> bool {
+    matches!(data, AnalogyData::MarkovChain { .. })
+}
+
+fn is_generating_function(data: &AnalogyData) -> bool {
+    matches!(data, AnalogyData::GeneratingFunction { .. })
+}
+
+/// Match two square matrices up to a permutation of the index set.
+///
+/// The permutation is found from the unweighted support graphs (VF2), then
+/// every entry is compared exactly. Returns the node bijection and whether all
+/// weights agree.
+fn matrix_correspondence(
+    source_matrix: &Matrix,
+    source_graph: &Graph,
+    source_labels: &[String],
+    target_matrix: &Matrix,
+    target_graph: &Graph,
+    target_labels: &[String],
+) -> Option<(BTreeMap<String, String>, bool)> {
+    let n = source_matrix.len();
+    if n == 0
+        || target_matrix.len() != n
+        || source_labels.len() != n
+        || target_labels.len() != n
+        || source_matrix.iter().any(|row| row.len() != n)
+        || target_matrix.iter().any(|row| row.len() != n)
+    {
+        return None;
+    }
+    let direct: BTreeMap<String, String> = source_labels
+        .iter()
+        .cloned()
+        .zip(target_labels.iter().cloned())
+        .collect();
+    if source_matrix
+        .iter()
+        .zip(target_matrix)
+        .all(|(left, right)| left == right)
+    {
+        return Some((direct, true));
+    }
+    if source_graph.node_count() != n
+        || target_graph.node_count() != n
+        || source_graph.is_directed() != target_graph.is_directed()
+    {
+        return None;
+    }
+    let mapping = source_graph.support_is_isomorphic_to(target_graph)?;
+    let target_positions: BTreeMap<&str, usize> = target_labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| (label.as_str(), index))
+        .collect();
+    let mut exact = true;
+    for (i, row) in source_matrix.iter().enumerate() {
+        let mapped_i = *target_positions.get(mapping.get(source_labels.get(i)?)?.as_str())?;
+        for (j, value) in row.iter().enumerate() {
+            let mapped_j = *target_positions.get(mapping.get(source_labels.get(j)?)?.as_str())?;
+            let target_value = target_matrix.get(mapped_i)?.get(mapped_j)?;
+            if value != target_value {
+                exact = false;
+            }
+        }
+    }
+    Some((mapping, exact))
+}
+
+fn trim_trailing_zeros(coefficients: &[BigRational]) -> &[BigRational] {
+    let end = coefficients
+        .iter()
+        .rposition(|coefficient| !coefficient.is_zero())
+        .map_or(0, |position| position + 1);
+    &coefficients[..end]
+}
+
+/// Exact polynomial product with a length cap (no silently dropped terms).
+fn polynomial_product(left: &[BigRational], right: &[BigRational]) -> Option<Vec<BigRational>> {
+    let length = left.len() + right.len();
+    if length > 2 * (MAX_GENERATING_FUNCTION_DEGREE + 1) {
+        return None;
+    }
+    let mut product = vec![BigRational::zero(); length.saturating_sub(1)];
+    for (i, a) in left.iter().enumerate() {
+        for (j, b) in right.iter().enumerate() {
+            if let Some(entry) = product.get_mut(i + j) {
+                *entry += a * b;
+            }
+        }
+    }
+    while product.last().is_some_and(BigRational::is_zero) {
+        product.pop();
+    }
+    Some(product)
+}
+
+/// Common view of a linear recurrence, whether given directly or through a
+/// generating function.
+struct RecurrenceView<'a> {
+    recurrence: &'a [BigRational],
+    initial: &'a [BigRational],
+    numerator: Option<&'a [BigRational]>,
+    denominator: Option<&'a [BigRational]>,
+}
+
+fn recurrence_view(data: &AnalogyData) -> Option<RecurrenceView<'_>> {
+    match data {
+        AnalogyData::GeneratingFunction {
+            numerator,
+            denominator,
+            recurrence,
+            initial_terms,
+        } => Some(RecurrenceView {
+            recurrence,
+            initial: initial_terms,
+            numerator: Some(numerator),
+            denominator: Some(denominator),
+        }),
+        AnalogyData::LinearRecurrence { coefficients, .. } => Some(RecurrenceView {
+            recurrence: coefficients,
+            initial: &[],
+            numerator: None,
+            denominator: None,
+        }),
+        _ => None,
+    }
 }
 
 fn permutations_of_exprs(items: &[Expr]) -> Vec<Vec<Expr>> {
@@ -2259,6 +2920,115 @@ pub fn evaluate_claim_in_domain(
         }
     }
 
+    if let AnalogyData::MarkovChain {
+        matrix,
+        graph,
+        stationary,
+        period,
+    } = data
+    {
+        let irreducible = is_strongly_connected(graph);
+        let polarity = claim_predicate(&claim_text, &["irreducible"]);
+        if let Some(polarity) = polarity {
+            return finish_claim(
+                claim,
+                Some(irreducible),
+                !polarity,
+                "The transition graph is strongly connected (irreducible).",
+                "The transition graph is NOT strongly connected (reducible).",
+                if irreducible {
+                    None
+                } else {
+                    Some(json!({"communicating_classes": graph.components()}))
+                },
+            );
+        }
+        let polarity = claim_predicate(&claim_text, &["aperiodic"]);
+        if let Some(polarity) = polarity {
+            let holds = period == &Some(1);
+            return finish_claim(
+                claim,
+                Some(holds),
+                !polarity,
+                "The chain is aperiodic (period 1).",
+                "The chain is periodic (period > 1).",
+                if holds {
+                    None
+                } else {
+                    Some(json!({"period": period}))
+                },
+            );
+        }
+        let polarity = claim_predicate(&claim_text, &["ergodic"]);
+        if let Some(polarity) = polarity {
+            let holds = irreducible && period == &Some(1);
+            return finish_claim(
+                claim,
+                Some(holds),
+                !polarity,
+                "The chain is ergodic (irreducible and aperiodic).",
+                "The chain is NOT ergodic.",
+                if holds {
+                    None
+                } else {
+                    Some(json!({"irreducible": irreducible, "period": period}))
+                },
+            );
+        }
+        let polarity = claim_predicate(&claim_text, &["periodic"]);
+        if let Some(polarity) = polarity {
+            let holds = period.is_some_and(|value| value > 1);
+            return finish_claim(
+                claim,
+                Some(holds),
+                !polarity,
+                "The chain is periodic (period > 1).",
+                "The chain is aperiodic (period 1).",
+                period.map(|value| json!({"period": value})),
+            );
+        }
+        let polarity = claim_predicate(&claim_text, &["stationary"]);
+        if let Some(polarity) = polarity {
+            let holds = stationary.is_some();
+            return finish_claim(
+                claim,
+                Some(holds),
+                !polarity,
+                "A unique stationary distribution exists.",
+                "No unique stationary distribution was found.",
+                stationary.as_ref().map(|distribution| {
+                    json!({"stationary": distribution
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()})
+                }),
+            );
+        }
+        let polarity = claim_predicate(&claim_text, &["stochastic"]);
+        if let Some(polarity) = polarity {
+            let holds = !matrix.is_empty()
+                && matrix.iter().all(|row| {
+                    row.iter().all(|value| !value.is_negative())
+                        && row.iter().cloned().sum::<BigRational>() == BigRational::one()
+                });
+            return finish_claim(
+                claim,
+                Some(holds),
+                !polarity,
+                "Every row is a probability distribution (stochastic).",
+                "The matrix is NOT row-stochastic.",
+                if holds {
+                    None
+                } else {
+                    Some(json!({"rows": matrix
+                        .iter()
+                        .map(|row| row.iter().cloned().sum::<BigRational>().to_string())
+                        .collect::<Vec<_>>()}))
+                },
+            );
+        }
+    }
+
     let invertible = claim_predicate(&claim_text, &["invertible"]);
     let singular = claim_predicate(&claim_text, &["singular"]);
     if invertible.is_some() || singular.is_some() {
@@ -2424,6 +3194,17 @@ pub fn transfer_analogy(
             ),
         ]),
     }];
+    if let Some(witness) = translate_witness(&data_source, &data_target, &mapping) {
+        evidence.push(EvidenceItem {
+            kind: "witness_translation".to_owned(),
+            description: "Exact witness translated between the source and target domains."
+                .to_owned(),
+            symbolic_check: Some(true),
+            numerical_trials: None,
+            counterexample: None,
+            data: json_map([("witness", witness)]),
+        });
+    }
     let mut overall_status = if matches!(
         classification,
         AlignmentClass::ExactIsomorphism
@@ -2692,6 +3473,234 @@ pub fn classify_analogy(
         source,
         target,
         source_claim: None,
+    })
+}
+
+fn polynomial_text(coefficients: &[BigRational]) -> String {
+    format!(
+        "[{}]",
+        coefficients
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Translate an alignment witness between two analogous domains.
+///
+/// The witness is exact: transition weights are copied unchanged under the
+/// state/vertex bijection, and generating-function initial terms are carried to
+/// the recurrence state names. Returns `None` when no transfer rule is
+/// registered for the pair, so a witness is never invented.
+pub fn translate_witness(
+    source: &AnalogyData,
+    target: &AnalogyData,
+    mapping: &BTreeMap<String, String>,
+) -> Option<Value> {
+    match (source, target) {
+        (
+            AnalogyData::MarkovChain {
+                graph,
+                matrix,
+                stationary,
+                ..
+            },
+            AnalogyData::Graph { graph: other, .. } | AnalogyData::Matrix { graph: other, .. },
+        ) => markov_graph_witness(graph, matrix, stationary.as_deref(), other, mapping, true),
+        (
+            AnalogyData::Graph { graph: other, .. } | AnalogyData::Matrix { graph: other, .. },
+            AnalogyData::MarkovChain {
+                graph,
+                matrix,
+                stationary,
+                ..
+            },
+        ) => markov_graph_witness(graph, matrix, stationary.as_deref(), other, mapping, false),
+        (
+            AnalogyData::MarkovChain {
+                graph,
+                matrix,
+                stationary,
+                ..
+            },
+            AnalogyData::MarkovChain { graph: other, .. },
+        ) => markov_graph_witness(graph, matrix, stationary.as_deref(), other, mapping, true),
+        (
+            AnalogyData::GeneratingFunction {
+                recurrence,
+                initial_terms,
+                ..
+            },
+            AnalogyData::LinearRecurrence { coefficients, .. },
+        ) => Some(generating_function_witness(
+            recurrence,
+            initial_terms,
+            coefficients,
+            mapping,
+            true,
+        )),
+        (
+            AnalogyData::LinearRecurrence { coefficients, .. },
+            AnalogyData::GeneratingFunction {
+                recurrence,
+                initial_terms,
+                ..
+            },
+        ) => Some(generating_function_witness(
+            recurrence,
+            initial_terms,
+            coefficients,
+            mapping,
+            false,
+        )),
+        (
+            AnalogyData::GeneratingFunction {
+                numerator,
+                denominator,
+                initial_terms,
+                ..
+            },
+            AnalogyData::GeneratingFunction {
+                numerator: target_numerator,
+                denominator: target_denominator,
+                initial_terms: target_initial,
+                ..
+            },
+        ) => Some(json!({
+            "transfer": "generating_function->generating_function",
+            "source_rational_function": format!(
+                "{}/{}",
+                polynomial_text(numerator),
+                polynomial_text(denominator)
+            ),
+            "target_rational_function": format!(
+                "{}/{}",
+                polynomial_text(target_numerator),
+                polynomial_text(target_denominator)
+            ),
+            "source_initial_terms": initial_terms
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            "target_initial_terms": target_initial
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            "cross_product_identity": true,
+            "mapping": mapping,
+        })),
+        _ => None,
+    }
+}
+
+fn markov_graph_witness(
+    markov_graph: &Graph,
+    matrix: &Matrix,
+    stationary: Option<&[BigRational]>,
+    other_graph: &Graph,
+    mapping: &BTreeMap<String, String>,
+    markov_is_source: bool,
+) -> Option<Value> {
+    let markov_nodes = markov_graph.nodes();
+    let state_to_vertex: BTreeMap<&str, &str> = if markov_is_source {
+        mapping
+            .iter()
+            .map(|(state, vertex)| (state.as_str(), vertex.as_str()))
+            .collect()
+    } else {
+        mapping
+            .iter()
+            .map(|(vertex, state)| (state.as_str(), vertex.as_str()))
+            .collect()
+    };
+    let mut transitions = Vec::new();
+    for (i, state) in markov_nodes.iter().enumerate() {
+        let Some(row) = matrix.get(i) else {
+            continue;
+        };
+        for (j, weight) in row.iter().enumerate() {
+            if weight.is_zero() {
+                continue;
+            }
+            let Some(successor) = markov_nodes.get(j) else {
+                continue;
+            };
+            let Some(from_vertex) = state_to_vertex.get(state.as_str()) else {
+                continue;
+            };
+            let Some(to_vertex) = state_to_vertex.get(successor.as_str()) else {
+                continue;
+            };
+            let graph_weight = other_graph.edge_weight(from_vertex, to_vertex);
+            let weight_matches = graph_weight.as_ref() == Some(weight);
+            transitions.push(json!({
+                "state_from": state,
+                "state_to": successor,
+                "vertex_from": from_vertex,
+                "vertex_to": to_vertex,
+                "transition": weight.to_string(),
+                "graph_weight": graph_weight.as_ref().map(ToString::to_string),
+                "weight_matches": weight_matches,
+            }));
+        }
+    }
+    let stationary_entries: Vec<Value> = stationary
+        .map(|distribution| {
+            distribution
+                .iter()
+                .enumerate()
+                .filter_map(|(index, probability)| {
+                    let state = markov_nodes.get(index)?;
+                    let vertex = state_to_vertex.get(state.as_str())?;
+                    Some(json!({
+                        "state": state,
+                        "vertex": vertex,
+                        "probability": probability.to_string(),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(json!({
+        "transfer": if markov_is_source {
+            "markov_chain->directed_weighted_graph"
+        } else {
+            "directed_weighted_graph->markov_chain"
+        },
+        "transition_count": transitions.len(),
+        "transition_count_matches": transitions.len() == other_graph.edge_count(),
+        "transitions": transitions,
+        "stationary_distribution": stationary_entries,
+    }))
+}
+
+fn generating_function_witness(
+    recurrence: &[BigRational],
+    initial_terms: &[BigRational],
+    target_coefficients: &[BigRational],
+    mapping: &BTreeMap<String, String>,
+    source_is_generating_function: bool,
+) -> Value {
+    json!({
+        "transfer": if source_is_generating_function {
+            "generating_function->linear_recurrence"
+        } else {
+            "linear_recurrence->generating_function"
+        },
+        "source_recurrence": recurrence
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        "target_recurrence": target_coefficients
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        "initial_terms": initial_terms
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        "mapping": mapping,
     })
 }
 
@@ -3059,5 +4068,183 @@ mod tests {
         assert!(classify_analogy(bad_group.clone(), bad_group).is_err());
         let symbolic_matrix = object(vec![("matrix", json!([["x", 1], [1, "x"]]))]);
         assert!(classify_analogy(symbolic_matrix.clone(), symbolic_matrix).is_err());
+    }
+
+    fn q(numer: i64, denom: i64) -> BigRational {
+        BigRational::new(BigInt::from(numer), BigInt::from(denom))
+    }
+
+    fn markov_object(matrix: Value) -> JsonMap {
+        object(vec![
+            ("domain", json!("markov_chain")),
+            ("transition_matrix", matrix),
+        ])
+    }
+
+    #[test]
+    fn markov_chain_matches_weighted_directed_graph() {
+        let markov = markov_object(json!([["1/2", "1/2"], ["1/4", "3/4"]]));
+        let graph = object(vec![
+            ("domain", json!("graph")),
+            ("directed", json!(true)),
+            ("adjacency", json!([["1/2", "1/2"], ["1/4", "3/4"]])),
+        ]);
+        let result = classify_analogy(markov.clone(), graph.clone()).unwrap();
+        assert_eq!(result.source_signature.domain, "markov_chain");
+        assert_eq!(result.classification, AlignmentClass::ExactIsomorphism);
+        assert_eq!(result.similarity_score, 1.0);
+        assert_eq!(result.mapping.len(), 2);
+        assert_eq!(
+            result.source_signature.extra["stationary"],
+            json!(["1/3", "2/3"])
+        );
+        assert_eq!(result.source_signature.extra["aperiodic"], json!(true));
+        assert!(
+            result
+                .evidence
+                .iter()
+                .any(|item| item.kind == "witness_translation")
+        );
+
+        // The translated witness copies every weight to the mapped edge.
+        let (_, markov_data) = extract_object_bundle(&markov).unwrap();
+        let (_, graph_data) = extract_object_bundle(&graph).unwrap();
+        let witness = translate_witness(&markov_data, &graph_data, &result.mapping).unwrap();
+        assert_eq!(
+            witness["transfer"],
+            json!("markov_chain->directed_weighted_graph")
+        );
+        assert_eq!(witness["transition_count"], json!(4));
+        assert_eq!(witness["transition_count_matches"], json!(true));
+        for transition in witness["transitions"].as_array().unwrap() {
+            assert_eq!(transition["weight_matches"], json!(true));
+        }
+        assert_eq!(
+            witness["stationary_distribution"].as_array().unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn markov_weights_must_match_for_exact_transfer() {
+        let markov = markov_object(json!([["1/2", "1/2"], ["1/4", "3/4"]]));
+        let graph = object(vec![
+            ("domain", json!("graph")),
+            ("directed", json!(true)),
+            ("adjacency", json!([["1/3", "2/3"], ["1/4", "3/4"]])),
+        ]);
+        let result = classify_analogy(markov, graph).unwrap();
+        assert_eq!(result.classification, AlignmentClass::PartialCorrespondence);
+        assert_eq!(result.similarity_score, 0.8);
+        assert!(
+            result
+                .mathematical_explanations
+                .iter()
+                .any(|text| text.contains("weights differ"))
+        );
+    }
+
+    #[test]
+    fn markov_claims_are_decided_exactly() {
+        let chain = markov_object(json!([["1/2", "1/2"], ["1/4", "3/4"]]));
+        for (claim, expected) in [
+            ("the chain is irreducible", VerificationStatus::Candidate),
+            ("the chain is aperiodic", VerificationStatus::Candidate),
+            ("the chain is ergodic", VerificationStatus::Candidate),
+            ("the chain is periodic", VerificationStatus::Refuted),
+        ] {
+            let result = transfer_analogy(&TransferAnalogyInput {
+                source: chain.clone(),
+                target: chain.clone(),
+                source_claim: Some(claim.to_owned()),
+            })
+            .unwrap();
+            assert_eq!(result.claim_transfer_status, Some(expected), "{claim}");
+        }
+        let two_cycle = markov_object(json!([[0, 1], [1, 0]]));
+        let result = transfer_analogy(&TransferAnalogyInput {
+            source: two_cycle.clone(),
+            target: two_cycle,
+            source_claim: Some("the chain is periodic".to_owned()),
+        })
+        .unwrap();
+        assert_eq!(
+            result.claim_transfer_status,
+            Some(VerificationStatus::Candidate)
+        );
+    }
+
+    #[test]
+    fn generating_function_transfers_to_linear_recurrence() {
+        let generating = object(vec![
+            ("domain", json!("generating_function")),
+            ("numerator", json!([1])),
+            ("denominator", json!([1, -1, -1])),
+        ]);
+        let recurrence = object(vec![
+            ("domain", json!("linear_recurrence")),
+            ("coefficients", json!([1, 1])),
+        ]);
+        let result = classify_analogy(generating.clone(), recurrence).unwrap();
+        assert_eq!(result.source_signature.domain, "generating_function");
+        assert_eq!(result.source_signature.recurrence_order, Some(2));
+        assert_eq!(result.classification, AlignmentClass::ExactIsomorphism);
+        assert_eq!(result.mapping.get("a_1"), Some(&"state_1".to_owned()));
+        assert!(
+            result
+                .evidence
+                .iter()
+                .any(|item| item.kind == "witness_translation")
+        );
+
+        let (_, gf_data) = extract_object_bundle(&generating).unwrap();
+        match &gf_data {
+            AnalogyData::GeneratingFunction {
+                recurrence,
+                initial_terms,
+                ..
+            } => {
+                assert_eq!(recurrence, &vec![q(1, 1), q(1, 1)]);
+                assert_eq!(initial_terms, &vec![q(1, 1), q(1, 1)]);
+            }
+            other => panic!("expected generating function, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn generating_functions_are_compared_by_cross_multiplication() {
+        let simple = object(vec![
+            ("numerator", json!([1])),
+            ("denominator", json!([1, -1])),
+        ]);
+        let equivalent = object(vec![
+            ("numerator", json!([1, 1])),
+            ("denominator", json!([1, 0, -1])),
+        ]);
+        let result = classify_analogy(simple, equivalent).unwrap();
+        assert_eq!(result.classification, AlignmentClass::ExactIsomorphism);
+        assert!(result.mapping.contains_key("a_0"));
+    }
+
+    #[test]
+    fn markov_and_generating_function_inputs_are_validated() {
+        // A row that does not sum to one is rejected.
+        let not_stochastic = markov_object(json!([[1, 0], [1, 1]]));
+        assert!(classify_analogy(not_stochastic.clone(), not_stochastic).is_err());
+        // A denominator with Q(0) = 0 has no Taylor expansion at zero.
+        let bad_generating = object(vec![
+            ("numerator", json!([1])),
+            ("denominator", json!([0, 1])),
+        ]);
+        assert!(classify_analogy(bad_generating.clone(), bad_generating).is_err());
+        // Oversized generating functions are capped before extraction.
+        let wide: Vec<Value> = (0..=MAX_GENERATING_FUNCTION_DEGREE + 1)
+            .map(|index| json!(index))
+            .collect();
+        let oversized = object(vec![
+            ("numerator", Value::Array(vec![json!(1)])),
+            ("denominator", Value::Array(wide)),
+        ]);
+        assert!(classify_analogy(oversized.clone(), oversized).is_err());
     }
 }

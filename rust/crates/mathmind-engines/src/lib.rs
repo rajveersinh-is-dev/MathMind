@@ -43,17 +43,24 @@
 //!   exact pattern detection; findings are typed by
 //!   [`experiment::ExperimentalStatus`], which has no `VERIFIED` variant, so
 //!   experiments can never promote themselves to proofs.
+//! - [`number_theory`]: deterministic Miller-Rabin, bounded Pollard rho
+//!   factorization, extended GCD/CRT, linear Diophantine families, Euler's
+//!   totient, rational generating-function extraction, and sequence patterns.
+//! - [`calculus`]: pattern-table integration with explicit unsupported forms,
+//!   exact rational Taylor series/composition, and constant-coefficient ODEs.
 //!
 //! Supporting modules [`linalg`], [`polynomial`], [`graph`], and [`support`]
 //! hold the exact primitives shared by the engines.
 
 pub mod abstraction;
 pub mod analogy;
+pub mod calculus;
 pub mod counterexample;
 pub mod experiment;
 pub mod graph;
 pub mod invariant;
 pub mod linalg;
+pub mod number_theory;
 pub mod polynomial;
 pub mod recursion;
 pub mod representation;
@@ -65,7 +72,14 @@ pub use abstraction::{
     TransferResult, abstract_object, classify_structure, refine_abstraction,
     transfer_verified_result,
 };
-pub use analogy::{AnalogyTransferResult, StructuralSignature, transfer_analogy};
+pub use analogy::{
+    AnalogyTransferResult, StructuralSignature, transfer_analogy, translate_witness,
+};
+pub use calculus::{
+    IntegrationOutcome, QuadraticRoot, SecondOrderSolution, UnsupportedIntegration, compose_series,
+    integrate, second_order_general_solution, solve_first_order_ode, solve_second_order_ode,
+    taylor_series,
+};
 pub use counterexample::{
     AttackInput, ConjectureAttackResult, CounterexampleVerdict, CounterexampleWitness,
     SearchBounds, SearchDomain, SeededRng, attack_conjecture,
@@ -76,6 +90,11 @@ pub use experiment::{
 };
 pub use graph::Graph;
 pub use invariant::{InvariantDiscoveryResult, discover_invariants};
+pub use number_theory::{
+    DiophantineSolution, SequencePattern, chinese_remainder, detect_sequence_pattern,
+    euler_totient, extended_gcd, factorize, generating_function_coefficient,
+    generating_function_coefficients, is_prime, rational_nth_root, solve_linear_diophantine,
+};
 pub use recursion::{
     CircularityAnalysis, FiniteDifferenceResult, LinearRecurrenceResult, RecursionAnalysisResult,
     RecursionInput, analyze_recursion, compute_finite_differences, detect_linear_recurrence,
