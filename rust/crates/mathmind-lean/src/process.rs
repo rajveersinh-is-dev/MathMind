@@ -418,13 +418,14 @@ fn prepend_executable_dir(command: &mut Command, executable: &str) {
 
 /// Apply the platform-specific address-space backstop to `command`.
 ///
-/// Only Unix gets the `ulimit -v` wrapper; elsewhere Lean's `-M` flag is the
-/// only memory cap and the command is returned unchanged.
+/// Lean's native `-M <mb>` flag is passed on every platform and respects the
+/// runtime's virtual-address reservations (worker thread stacks, mimalloc
+/// arenas, and mmap-backed `.olean` files). Applying `ulimit -v` to Lean on
+/// Linux causes `pthread_create` to fail with `Resource temporarily
+/// unavailable`, so `limited_command` leaves `command` unchanged and relies on
+/// `-M`. [`unix_memory_limited_command`] remains exported for callers that want
+/// an explicit POSIX `ulimit -v` wrapper around other commands.
 fn limited_command(command: &[String], max_memory_mb: Option<u64>) -> Vec<String> {
-    #[cfg(unix)]
-    if let Some(max_memory_mb) = max_memory_mb {
-        return unix_memory_limited_command(command, max_memory_mb);
-    }
     let _ = max_memory_mb;
     command.to_vec()
 }
