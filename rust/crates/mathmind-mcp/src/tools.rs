@@ -21,8 +21,7 @@ use mathmind_core::schemas::{
 use mathmind_core::{KnowledgeTier, VerificationStatus};
 use mathmind_knowledge::dto::KnowledgeSearchRequest;
 use mathmind_knowledge::time::now_iso;
-use mathmind_lean::CancellationToken;
-use mathmind_lean::verify_lean_code;
+use mathmind_lean::{CancellationToken, verify_lean_code_with_cancellation};
 use mathmind_orchestrator::combine_verification_status;
 use mathmind_orchestrator::engine::{OrchestrateRequest, ReasoningOrchestrator};
 use mathmind_orchestrator::operators::{
@@ -132,6 +131,333 @@ fn array_prop(items: Value, description: &str) -> Value {
 
 fn object_prop(description: &str) -> Value {
     json!({"type": "object", "description": description, "additionalProperties": true})
+}
+
+// ---------------------------------------------------------------------------
+// Output schemas (MCP 2025-06-18 `outputSchema`)
+// ---------------------------------------------------------------------------
+
+fn string_output() -> Value {
+    json!({"type": "string"})
+}
+
+fn number_output() -> Value {
+    json!({"type": "number"})
+}
+
+fn integer_output() -> Value {
+    json!({"type": "integer"})
+}
+
+fn boolean_output() -> Value {
+    json!({"type": "boolean"})
+}
+
+fn nullable_string_output() -> Value {
+    json!({"type": ["string", "null"]})
+}
+
+/// Any JSON value (used for open, polymorphic payload slots).
+fn any_output() -> Value {
+    json!({})
+}
+
+fn array_output(items: Value) -> Value {
+    json!({"type": "array", "items": items})
+}
+
+fn open_object_output() -> Value {
+    json!({"type": "object", "additionalProperties": true})
+}
+
+fn object_output(properties: Vec<(&str, Value)>, required: &[&str]) -> Value {
+    let mut map = Map::new();
+    for (name, schema) in properties {
+        map.insert(name.to_owned(), schema);
+    }
+    json!({
+        "type": "object",
+        "properties": map,
+        "required": required,
+        "additionalProperties": true,
+    })
+}
+
+fn one_of_output(options: Vec<Value>) -> Value {
+    json!({"type": "object", "oneOf": options})
+}
+
+/// Shared payload of `isError` tool results (kept in `structuredContent` for
+/// machine consumers), so an `outputSchema` stays valid on failures too.
+fn tool_error_output_schema() -> Value {
+    object_output(
+        vec![
+            ("error_type", string_output()),
+            ("error_code", string_output()),
+            ("http_status", integer_output()),
+            ("detail", string_output()),
+            ("details", open_object_output()),
+        ],
+        &["error_code", "detail"],
+    )
+}
+
+/// Success schema plus the shared error alternative.
+fn with_error_output(success: Value) -> Value {
+    json!({
+        "type": "object",
+        "anyOf": [success, tool_error_output_schema()],
+    })
+}
+
+/// Shared contract of all eleven reasoning operators.
+fn operator_output_schema() -> Value {
+    object_output(
+        vec![
+            ("operation_id", string_output()),
+            ("operator_name", string_output()),
+            ("input_summary", string_output()),
+            (
+                "candidates",
+                array_output(object_output(
+                    vec![
+                        ("id", string_output()),
+                        ("title", string_output()),
+                        ("verification_status", string_output()),
+                        ("score", number_output()),
+                        ("canonical_form", nullable_string_output()),
+                    ],
+                    &["id", "verification_status"],
+                )),
+            ),
+            ("mathematical_explanations", array_output(string_output())),
+            ("verification_status", string_output()),
+            ("evidence", array_output(open_object_output())),
+            ("computational_cost", open_object_output()),
+            ("known_limitations", array_output(string_output())),
+            ("reproducibility", open_object_output()),
+            (
+                "suggested_next_operations",
+                array_output(open_object_output()),
+            ),
+        ],
+        &[
+            "operation_id",
+            "operator_name",
+            "input_summary",
+            "verification_status",
+            "computational_cost",
+            "reproducibility",
+        ],
+    )
+}
+
+fn knowledge_search_output_schema() -> Value {
+    object_output(
+        vec![
+            ("total", integer_output()),
+            (
+                "results",
+                array_output(object_output(
+                    vec![
+                        ("item", open_object_output()),
+                        ("score", number_output()),
+                        ("exact_fingerprint_match", boolean_output()),
+                        ("cosine_similarity", number_output()),
+                        ("jaccard_similarity", number_output()),
+                        ("text_match_score", number_output()),
+                    ],
+                    &["item", "score"],
+                )),
+            ),
+        ],
+        &["total", "results"],
+    )
+}
+
+fn dependency_graph_output_schema() -> Value {
+    object_output(
+        vec![
+            ("root_id", string_output()),
+            ("nodes", array_output(open_object_output())),
+            ("edges", array_output(open_object_output())),
+            ("ancestors", array_output(open_object_output())),
+            ("descendants", array_output(open_object_output())),
+        ],
+        &["root_id", "nodes", "edges"],
+    )
+}
+
+fn job_output_schema() -> Value {
+    object_output(
+        vec![
+            ("job_id", string_output()),
+            ("kind", string_output()),
+            ("status", string_output()),
+            ("progress", number_output()),
+            ("result", any_output()),
+            ("error", any_output()),
+            ("created_at", string_output()),
+            ("updated_at", string_output()),
+        ],
+        &["job_id", "status", "progress"],
+    )
+}
+
+fn lean_artifact_output_schema(extra: Vec<(&str, Value)>, required_extra: &[&str]) -> Value {
+    let mut properties = vec![
+        ("id", string_output()),
+        ("knowledge_item_id", nullable_string_output()),
+        ("backend", string_output()),
+        ("theorem_name", string_output()),
+        ("expected_statement", string_output()),
+        ("exit_code", integer_output()),
+        ("stdout", string_output()),
+        ("stderr", string_output()),
+        ("has_sorry", boolean_output()),
+        ("forbidden_constructs", array_output(string_output())),
+        ("axioms_used", array_output(string_output())),
+        ("unintended_axioms", array_output(string_output())),
+        ("statement_matched", boolean_output()),
+        ("verified", boolean_output()),
+        ("environment", open_object_output()),
+        ("created_at", string_output()),
+    ];
+    properties.extend(extra);
+    let mut required = vec![
+        "id",
+        "backend",
+        "theorem_name",
+        "verified",
+        "statement_matched",
+    ];
+    required.extend(required_extra);
+    object_output(properties, &required)
+}
+
+fn orchestration_output_schema() -> Value {
+    object_output(
+        vec![
+            ("orchestration_id", string_output()),
+            ("problem_class", string_output()),
+            ("steps", array_output(open_object_output())),
+            ("final_verification_status", string_output()),
+            ("summary", string_output()),
+            (
+                "suggested_next_operations",
+                array_output(open_object_output()),
+            ),
+            ("reproducibility", open_object_output()),
+        ],
+        &[
+            "orchestration_id",
+            "problem_class",
+            "final_verification_status",
+            "summary",
+        ],
+    )
+}
+
+fn knowledge_store_output_schema() -> Value {
+    object_output(
+        vec![
+            ("id", string_output()),
+            ("title", string_output()),
+            ("domain", string_output()),
+            ("tier", string_output()),
+            ("verification_status", string_output()),
+            ("statement_text", string_output()),
+            ("created", boolean_output()),
+            ("payload", open_object_output()),
+        ],
+        &["id", "tier", "verification_status", "created"],
+    )
+}
+
+fn system_health_output_schema() -> Value {
+    object_output(
+        vec![
+            ("status", string_output()),
+            ("server", open_object_output()),
+            ("security", open_object_output()),
+            ("tools", open_object_output()),
+            ("prompts", open_object_output()),
+            ("resources", open_object_output()),
+            ("jobs", open_object_output()),
+            ("knowledge", open_object_output()),
+            ("lean", open_object_output()),
+        ],
+        &["status", "server"],
+    )
+}
+
+fn batch_investigate_output_schema() -> Value {
+    object_output(
+        vec![
+            ("expression", string_output()),
+            ("domain", string_output()),
+            ("depth", integer_output()),
+            ("seed", integer_output()),
+            ("steps", array_output(open_object_output())),
+            ("step_count", integer_output()),
+            ("failed_steps", integer_output()),
+            ("aggregate_verification_status", string_output()),
+        ],
+        &[
+            "steps",
+            "step_count",
+            "failed_steps",
+            "aggregate_verification_status",
+        ],
+    )
+}
+
+impl ToolSpec {
+    /// MCP `outputSchema` for the tool's `structuredContent` (success and
+    /// `isError` payloads both validate). Composite/open-ended results stay
+    /// permissive but are still objects.
+    pub fn output_schema(&self) -> Option<Value> {
+        let success = match self.handler {
+            ToolHandler::Operator(_) => operator_output_schema(),
+            ToolHandler::Orchestrate => orchestration_output_schema(),
+            ToolHandler::VerifyLean => lean_artifact_output_schema(
+                vec![
+                    ("persisted", boolean_output()),
+                    ("persist_error", string_output()),
+                ],
+                &[],
+            ),
+            ToolHandler::KnowledgeQuery => one_of_output(vec![
+                knowledge_search_output_schema(),
+                object_output(
+                    vec![
+                        ("item", open_object_output()),
+                        ("dependency_graph", dependency_graph_output_schema()),
+                    ],
+                    &["item", "dependency_graph"],
+                ),
+            ]),
+            ToolHandler::KnowledgeSearch => knowledge_search_output_schema(),
+            ToolHandler::KnowledgeDependencies => dependency_graph_output_schema(),
+            ToolHandler::KnowledgeStore => knowledge_store_output_schema(),
+            ToolHandler::JobStatus | ToolHandler::CancelJob => job_output_schema(),
+            ToolHandler::SystemHealth => system_health_output_schema(),
+            ToolHandler::BatchInvestigate => batch_investigate_output_schema(),
+            ToolHandler::VerifyAndStore => object_output(
+                vec![
+                    ("verified", boolean_output()),
+                    ("stored", boolean_output()),
+                    ("failures", array_output(string_output())),
+                    ("artifact", lean_artifact_output_schema(Vec::new(), &[])),
+                    ("artifact_persisted", boolean_output()),
+                    ("artifact_persist_error", string_output()),
+                    ("knowledge", open_object_output()),
+                ],
+                &["verified", "stored"],
+            ),
+        };
+        Some(with_error_output(success))
+    }
 }
 
 fn common_props() -> Vec<(&'static str, Value)> {
@@ -873,12 +1199,16 @@ pub fn tool_list_json() -> Value {
     let tools: Vec<Value> = tool_specs()
         .into_iter()
         .map(|spec| {
-            json!({
+            let mut entry = json!({
                 "name": spec.name,
                 "title": spec.title,
                 "description": spec.description,
                 "inputSchema": spec.input_schema,
-            })
+            });
+            if let Some(output_schema) = spec.output_schema() {
+                entry["outputSchema"] = output_schema;
+            }
+            entry
         })
         .collect();
     json!({"tools": tools})
@@ -944,6 +1274,19 @@ pub fn call_tool(
     name: &str,
     arguments: Value,
 ) -> Result<Value, ToolError> {
+    call_tool_cancellable(runtime, name, arguments, None)
+}
+
+/// Invoke one tool, cooperatively checking `cancellation` at its boundaries.
+pub fn call_tool_cancellable(
+    runtime: &ServerRuntime,
+    name: &str,
+    arguments: Value,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Value, ToolError> {
+    if let Some(token) = cancellation {
+        token.raise_if_cancelled().map_err(cancellation_error)?;
+    }
     let spec =
         find_tool(name).ok_or_else(|| ToolError::not_found(format!("Tool {name:?} not found")))?;
     let args = match arguments {
@@ -953,7 +1296,11 @@ pub fn call_tool(
     };
     enforce_argument_size(&args)?;
     runtime.record_tool_call();
-    dispatch(runtime, spec.handler, &args)
+    dispatch(runtime, spec.handler, &args, cancellation)
+}
+
+fn cancellation_error(error: mathmind_lean::LeanError) -> ToolError {
+    ToolError::new("Cancelled", "OPERATION_CANCELLED", 409, error.to_string())
 }
 
 fn enforce_argument_size(args: &Map<String, Value>) -> Result<(), ToolError> {
@@ -978,11 +1325,12 @@ fn dispatch(
     runtime: &ServerRuntime,
     handler: ToolHandler,
     args: &Map<String, Value>,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<Value, ToolError> {
     match handler {
-        ToolHandler::Operator(kind) => operator_tool(runtime, kind, args),
-        ToolHandler::Orchestrate => orchestrate_tool(runtime, args),
-        ToolHandler::VerifyLean => verify_lean_tool(runtime, args),
+        ToolHandler::Operator(kind) => operator_tool(runtime, kind, args, cancellation),
+        ToolHandler::Orchestrate => orchestrate_tool(runtime, args, cancellation),
+        ToolHandler::VerifyLean => verify_lean_tool(runtime, args, cancellation),
         ToolHandler::KnowledgeQuery => knowledge_query_tool(runtime, args),
         ToolHandler::KnowledgeSearch => knowledge_search_tool(runtime, args),
         ToolHandler::KnowledgeDependencies => knowledge_dependencies_tool(runtime, args),
@@ -990,8 +1338,8 @@ fn dispatch(
         ToolHandler::JobStatus => job_status_tool(runtime, args),
         ToolHandler::CancelJob => cancel_job_tool(runtime, args),
         ToolHandler::SystemHealth => Ok(crate::health::health_json(runtime)),
-        ToolHandler::BatchInvestigate => batch_investigate_tool(runtime, args),
-        ToolHandler::VerifyAndStore => verify_and_store_tool(runtime, args),
+        ToolHandler::BatchInvestigate => batch_investigate_tool(runtime, args, cancellation),
+        ToolHandler::VerifyAndStore => verify_and_store_tool(runtime, args, cancellation),
     }
 }
 
@@ -1141,6 +1489,7 @@ fn operator_tool(
     runtime: &ServerRuntime,
     kind: OperatorKind,
     args: &Map<String, Value>,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<Value, ToolError> {
     let budget = budget_from(args)?;
     let seed = seed_from(args);
@@ -1154,7 +1503,7 @@ fn operator_tool(
             Ok(json!(result.output()))
         })
     } else {
-        let result = execute_call(&call, budget, seed, None)?;
+        let result = execute_call(&call, budget, seed, cancellation.cloned())?;
         Ok(json!(result.output()))
     }
 }
@@ -1162,6 +1511,7 @@ fn operator_tool(
 fn orchestrate_tool(
     runtime: &ServerRuntime,
     args: &Map<String, Value>,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<Value, ToolError> {
     let problem = required_object(args, "problem")?;
     let request = OrchestrateRequest {
@@ -1188,7 +1538,7 @@ fn orchestrate_tool(
     } else {
         let mut orchestrator = ReasoningOrchestrator::new().with_seed(seed);
         let response = orchestrator
-            .orchestrate(&request)
+            .orchestrate_with_cancellation(&request, cancellation)
             .map_err(orchestrator_tool_error)?;
         Ok(json!(response))
     }
@@ -1226,12 +1576,13 @@ fn persist_artifact(
 fn verify_lean_tool(
     runtime: &ServerRuntime,
     args: &Map<String, Value>,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<Value, ToolError> {
     let request = lean_request(args)?;
     request.validate().map_err(ToolError::from)?;
     let config = runtime.lean_config()?;
-    let artifact =
-        verify_lean_code(&request, &config).map_err(|error| ToolError::lean(error.to_string()))?;
+    let artifact = verify_lean_code_with_cancellation(&request, &config, cancellation)
+        .map_err(|error| ToolError::lean(error.to_string()))?;
     let (persisted, persist_error) = persist_artifact(runtime, &artifact);
     let mut value = json!(artifact);
     value["persisted"] = json!(persisted);
@@ -1402,8 +1753,9 @@ fn push_operator_step(
     call: &OperatorCall,
     budget: &ResourceBudget,
     seed: i64,
+    cancellation: Option<&CancellationToken>,
 ) {
-    match execute_call(call, budget.clone(), seed, None) {
+    match execute_call(call, budget.clone(), seed, cancellation.cloned()) {
         Ok(result) => {
             let output: &OperatorOutput = result.output();
             statuses.push(output.verification_status);
@@ -1448,9 +1800,12 @@ fn push_built_step(
     call: Result<OperatorCall, ToolError>,
     budget: &ResourceBudget,
     seed: i64,
+    cancellation: Option<&CancellationToken>,
 ) {
     match call {
-        Ok(call) => push_operator_step(steps, statuses, operator, &call, budget, seed),
+        Ok(call) => {
+            push_operator_step(steps, statuses, operator, &call, budget, seed, cancellation)
+        }
         Err(error) => steps.push(json!({
             "operator": operator,
             "ok": false,
@@ -1479,6 +1834,7 @@ fn split_budget(full: &ResourceBudget, steps: u64) -> ResourceBudget {
 fn batch_investigate_tool(
     runtime: &ServerRuntime,
     args: &Map<String, Value>,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<Value, ToolError> {
     let problem = required_object(args, "problem")?;
     let depth = get_u64(args, "depth")?.unwrap_or(2);
@@ -1531,6 +1887,7 @@ fn batch_investigate_tool(
         ),
         &per_step_budget,
         seed,
+        cancellation,
     );
 
     push_built_step(
@@ -1543,6 +1900,7 @@ fn batch_investigate_tool(
         ),
         &per_step_budget,
         seed,
+        cancellation,
     );
 
     if include_knowledge {
@@ -1605,6 +1963,7 @@ fn batch_investigate_tool(
             build_call(OperatorKind::DiscoverInvariants, Value::Object(input)),
             &per_step_budget,
             seed,
+            cancellation,
         );
     }
 
@@ -1633,6 +1992,7 @@ fn batch_investigate_tool(
             ),
             &per_step_budget,
             seed,
+            cancellation,
         );
     }
 
@@ -1647,6 +2007,7 @@ fn batch_investigate_tool(
             ),
             &per_step_budget,
             seed,
+            cancellation,
         );
     }
 
@@ -1669,6 +2030,7 @@ fn batch_investigate_tool(
 fn verify_and_store_tool(
     runtime: &ServerRuntime,
     args: &Map<String, Value>,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<Value, ToolError> {
     let request = lean_request(args)?;
     request.validate().map_err(ToolError::from)?;
@@ -1676,8 +2038,8 @@ fn verify_and_store_tool(
         .unwrap_or_else(|| format!("Lean verification: {}", request.theorem_name));
     let domain = get_string(args, "domain")?.unwrap_or_else(|| "algebra".to_owned());
     let config = runtime.lean_config()?;
-    let artifact =
-        verify_lean_code(&request, &config).map_err(|error| ToolError::lean(error.to_string()))?;
+    let artifact = verify_lean_code_with_cancellation(&request, &config, cancellation)
+        .map_err(|error| ToolError::lean(error.to_string()))?;
     let (artifact_persisted, artifact_persist_error) = persist_artifact(runtime, &artifact);
 
     let mut failures: Vec<String> = Vec::new();
@@ -2117,5 +2479,60 @@ mod tests {
                 .iter()
                 .any(|step| step["operator"] == json!("attack_conjecture"))
         );
+    }
+
+    #[test]
+    fn tool_list_advertises_output_schemas_for_every_tool() {
+        let listed = tool_list_json();
+        let tools = listed["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 22);
+        for tool in tools {
+            let schema = &tool["outputSchema"];
+            assert_eq!(schema["type"], json!("object"), "{tool}");
+            assert_eq!(schema["anyOf"].as_array().unwrap().len(), 2, "{tool}");
+            assert!(schema["anyOf"][0].is_object(), "{tool}");
+            assert!(schema["anyOf"][1].is_object(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn structured_results_satisfy_the_advertised_output_schema() {
+        let runtime = ServerRuntime::in_memory();
+        let spec = find_tool("analyze_structure").unwrap();
+        let schema = spec.output_schema().unwrap();
+
+        let output = call_tool(
+            &runtime,
+            "analyze_structure",
+            json!({"expression": "x + 1"}),
+        )
+        .unwrap();
+        for key in schema["anyOf"][0]["required"].as_array().unwrap() {
+            let key = key.as_str().unwrap();
+            assert!(output.get(key).is_some(), "success payload lacks {key}");
+        }
+
+        let error = call_tool(&runtime, "missing_tool", json!({})).unwrap_err();
+        let payload = error.to_json();
+        for key in schema["anyOf"][1]["required"].as_array().unwrap() {
+            let key = key.as_str().unwrap();
+            assert!(payload.get(key).is_some(), "error payload lacks {key}");
+        }
+    }
+
+    #[test]
+    fn cancelled_operator_calls_do_not_run() {
+        let runtime = ServerRuntime::in_memory();
+        let token = CancellationToken::new();
+        token.cancel_with_reason("unit test");
+        let error = call_tool_cancellable(
+            &runtime,
+            "analyze_structure",
+            json!({"expression": "x + 1"}),
+            Some(&token),
+        )
+        .unwrap_err();
+        assert_eq!(error.error_code, "OPERATION_CANCELLED");
+        assert_eq!(runtime.tool_call_count(), 0);
     }
 }

@@ -143,6 +143,8 @@ pub mod codes {
     pub const INVALID_PARAMS: i64 = -32602;
     /// Internal server failure.
     pub const INTERNAL_ERROR: i64 = -32603;
+    /// MCP: the requested resource URI does not exist.
+    pub const RESOURCE_NOT_FOUND: i64 = -32002;
 }
 
 impl RpcError {
@@ -173,6 +175,15 @@ impl RpcError {
     /// Invalid method parameters.
     pub fn invalid_params(message: impl Into<String>) -> Self {
         Self::new(codes::INVALID_PARAMS, message)
+    }
+
+    /// MCP resource-not-found error (`-32002`) for an unknown URI.
+    pub fn resource_not_found(uri: &str) -> Self {
+        Self::new(
+            codes::RESOURCE_NOT_FOUND,
+            format!("Resource not found: {uri:?}"),
+        )
+        .with_data(json!({"uri": uri}))
     }
 }
 

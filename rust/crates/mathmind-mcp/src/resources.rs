@@ -67,11 +67,7 @@ pub fn read_resource(uri: &str) -> Result<Value, RpcError> {
     let document = match uri {
         OPERATORS_CATALOG_URI => crate::tools::operator_catalog(),
         KNOWLEDGE_TIERS_URI => knowledge_tiers_document(),
-        other => {
-            return Err(RpcError::invalid_params(format!(
-                "Unknown resource URI {other:?}"
-            )));
-        }
+        other => return Err(RpcError::resource_not_found(other)),
     };
     let text = serde_json::to_string(&document)
         .map_err(|error| RpcError::new(crate::error::codes::INTERNAL_ERROR, error.to_string()))?;
@@ -122,8 +118,13 @@ mod tests {
     }
 
     #[test]
-    fn unknown_uri_is_invalid_params() {
+    fn unknown_uri_is_mcp_resource_not_found() {
         let error = read_resource("mathmind://nope").unwrap_err();
-        assert_eq!(error.code, crate::error::codes::INVALID_PARAMS);
+        assert_eq!(error.code, crate::error::codes::RESOURCE_NOT_FOUND);
+        assert_eq!(error.code, -32002);
+        assert_eq!(
+            error.data.as_ref().unwrap()["uri"],
+            json!("mathmind://nope")
+        );
     }
 }

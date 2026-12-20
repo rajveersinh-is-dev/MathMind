@@ -3,7 +3,8 @@
 //! The crate provides:
 //!
 //! - a zero-external-LLM-key **MCP stdio JSON-RPC 2.0 server** with a 2 MiB
-//!   frame cap, clean EOF handling, and bounded background-job tracking;
+//!   frame cap, concurrent bounded dispatch, cooperative cancellation, clean
+//!   EOF handling, and bounded background-job tracking;
 //! - **22 tools**: the 11 standardized reasoning operators, 9 service tools
 //!   (`orchestrate_reasoning`, `verify_lean`, `knowledge_query`,
 //!   `knowledge_search`, `knowledge_dependencies`, `knowledge_store`,
@@ -11,7 +12,8 @@
 //!   composites (`batch_investigate`, `verify_and_store`);
 //! - the **4 guided prompts** and **2 read-only resources** of the MathMind
 //!   MCP surface;
-//! - a CLI with `serve` (default), `health`, and `bench` subcommands.
+//! - a CLI with `serve` (default), `health`, `bench`, `schema`, and `verify`
+//!   subcommands.
 //!
 //! Reasoning runs on the native Rust engines in `mathmind-orchestrator`;
 //! persistence uses `mathmind-knowledge` (SQLite), and Lean 4 auditing uses
@@ -20,6 +22,7 @@
 pub mod cli;
 pub mod error;
 pub mod health;
+pub mod introspection;
 pub mod jobs;
 pub mod prompts;
 pub mod protocol;

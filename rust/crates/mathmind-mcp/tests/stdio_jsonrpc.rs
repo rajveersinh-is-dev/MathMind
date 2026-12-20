@@ -5,17 +5,43 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-fn temp_db_path() -> PathBuf {
+fn temp_path(stem: &str, extension: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!("mathmind-mcp-it-{}-{nanos}.db", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "mathmind-mcp-it-{stem}-{}-{nanos}.{extension}",
+        std::process::id()
+    ))
+}
+
+fn temp_db_path() -> PathBuf {
+    temp_path("db", "db")
+}
+
+/// Run the real binary with `args`, feeding `stdin_text`, and return its output.
+fn run_cli(args: &[&str], stdin_text: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mathmind-mcp"))
+        .args(args)
+        .env("MATHMIND_LOG_LEVEL", "off")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mathmind-mcp");
+    child
+        .stdin
+        .take()
+        .expect("child stdin")
+        .write_all(stdin_text.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for mathmind-mcp")
 }
 
 struct Session {
@@ -165,6 +191,8 @@ fn initialize_lists_the_full_mcp_surface() {
     }
     for tool in tools["result"]["tools"].as_array().unwrap() {
         assert_eq!(tool["inputSchema"]["type"], json!("object"));
+        assert_eq!(tool["outputSchema"]["type"], json!("object"));
+        assert_eq!(tool["outputSchema"]["anyOf"].as_array().unwrap().len(), 2);
     }
 
     let prompts = session.request(2, "prompts/list", json!({}));
@@ -402,10 +430,167 @@ fn malformed_and_unknown_requests_are_reported_without_crashing() {
     assert_eq!(invalid_prompt["error"]["code"], json!(-32602));
 
     let invalid_uri = session.request(3, "resources/read", json!({"uri": "mathmind://nope"}));
-    assert_eq!(invalid_uri["error"]["code"], json!(-32602));
+    assert_eq!(invalid_uri["error"]["code"], json!(-32002));
+    assert_eq!(
+        invalid_uri["error"]["data"]["uri"],
+        json!("mathmind://nope")
+    );
 
     let ping = session.request(4, "ping", json!({}));
     assert_eq!(ping["result"], json!({}));
 
     session.finish();
+}
+
+#[test]
+fn pipelined_requests_each_receive_one_response() {
+    let mut session = Session::start();
+    session.initialize();
+
+    let mut sent = 0;
+    for id in 100..110 {
+        session.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "ping",
+            "params": {},
+        }));
+        session.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id + 100,
+            "method": "tools/call",
+            "params": {
+                "name": "analyze_structure",
+                "arguments": {"expression": format!("x + {id}")},
+            },
+        }));
+        sent += 2;
+    }
+
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..sent {
+        let response = session.recv();
+        assert!(response["jsonrpc"] == json!("2.0"), "{response}");
+        assert!(
+            ids.insert(response["id"].as_i64().expect("numeric id")),
+            "duplicate response id: {response}"
+        );
+    }
+    assert_eq!(ids.len(), sent);
+    assert!((100..110).all(|id| ids.contains(&id)));
+    assert!((200..210).all(|id| ids.contains(&id)));
+    session.finish();
+}
+
+#[test]
+fn cancellation_notification_for_an_unknown_request_is_ignored() {
+    let mut session = Session::start();
+    session.initialize();
+    session.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": 12345, "reason": "nothing is running"},
+    }));
+    let ping = session.request(1, "ping", json!({}));
+    assert_eq!(ping["result"], json!({}));
+    session.finish();
+}
+
+#[test]
+fn schema_subcommand_prints_compact_introspection_json() {
+    let output = run_cli(&["schema"], "");
+    assert!(output.status.success(), "schema failed: {output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1, "schema must be one compact line");
+    let document: Value = serde_json::from_str(text.trim_end()).unwrap();
+    assert_eq!(document["counts"]["tools"], json!(22));
+    assert_eq!(document["counts"]["prompts"], json!(4));
+    assert_eq!(document["counts"]["resources"], json!(2));
+    assert_eq!(document["tools"].as_array().unwrap().len(), 22);
+    assert_eq!(document["prompts"].as_array().unwrap().len(), 4);
+    assert_eq!(document["resources"].as_array().unwrap().len(), 2);
+    for tool in document["tools"].as_array().unwrap() {
+        assert!(tool["inputSchema"].is_object(), "{tool}");
+        assert!(tool["outputSchema"].is_object(), "{tool}");
+    }
+    assert!(
+        document["prompts"][0]["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|argument| argument["default"].is_string())
+    );
+}
+
+#[test]
+fn verify_subcommand_reports_an_unverified_artifact_with_exit_1() {
+    let workspace = temp_path("workspace", "d");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let lean_file = temp_path("proof", "lean");
+    std::fs::write(&lean_file, "theorem present : 1 = 1 := rfl\n").unwrap();
+
+    // JSON request mode: the theorem is not declared in the source.
+    let request_file = temp_path("request", "json");
+    std::fs::write(
+        &request_file,
+        serde_json::to_string(&json!({
+            "lean_source": "theorem present : 1 = 1 := rfl\n",
+            "theorem_name": "missing_theorem",
+            "expected_statement": "1 = 1",
+            "timeout_s": 5,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let output = run_cli(
+        &[
+            "verify",
+            "--file",
+            request_file.to_str().unwrap(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(output.status.code(), Some(1), "verify: {output:?}");
+    let artifact: Value =
+        serde_json::from_str(String::from_utf8(output.stdout).unwrap().trim_end()).unwrap();
+    assert_eq!(artifact["theorem_name"], json!("missing_theorem"));
+    assert_eq!(artifact["verified"], json!(false));
+
+    // Flag mode: Lean source plus --theorem/--expected.
+    let output = run_cli(
+        &[
+            "verify",
+            "--file",
+            lean_file.to_str().unwrap(),
+            "--theorem",
+            "missing_theorem",
+            "--expected",
+            "1 = 1",
+            "--workspace",
+            workspace.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(output.status.code(), Some(1), "verify: {output:?}");
+    let artifact: Value =
+        serde_json::from_str(String::from_utf8(output.stdout).unwrap().trim_end()).unwrap();
+    assert_eq!(artifact["verified"], json!(false));
+
+    for path in [workspace, lean_file, request_file] {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&path);
+    }
+}
+
+#[test]
+fn verify_subcommand_rejects_malformed_json_with_exit_2() {
+    let output = run_cli(&["verify"], "this is not json");
+    assert_eq!(output.status.code(), Some(2), "verify: {output:?}");
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("invalid verify JSON")
+    );
 }
