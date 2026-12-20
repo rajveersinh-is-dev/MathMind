@@ -62,7 +62,11 @@ pub const OPERATOR_NAMES: [&str; 11] = mathmind_core::schemas::OPERATOR_NAMES;
 
 /// Limitation recorded on every output because this crate cannot measure
 /// process CPU time or peak memory without platform-specific unsafe code.
-pub const UNMEASURED_COST_LIMITATION: &str = "CPU time and peak memory are not measured by the Rust orchestrator (reported as 0.0); wall time is measured.";
+///
+/// `max_wall_time_s`, `max_iterations` and `max_output_bytes` are enforced;
+/// `max_cpu_time_s` and `max_memory_mb` are therefore advisory in this backend
+/// until real CPU/memory accounting exists.
+pub const UNMEASURED_COST_LIMITATION: &str = "CPU time and peak memory are not measured by the Rust orchestrator (reported as 0.0); wall time is measured. max_wall_time_s, max_iterations and max_output_bytes are enforced; max_cpu_time_s and max_memory_mb are advisory in this backend.";
 
 /// Default random seed used when a context does not override it.
 pub const DEFAULT_SEED: i64 = 20_261_215;
@@ -379,6 +383,38 @@ impl OperatorContext {
         }
         Ok(())
     }
+
+    /// Fail when an operator output exceeds the iteration or serialized-output
+    /// limits of the budget.
+    ///
+    /// CPU time and peak memory cannot be measured without platform-specific
+    /// unsafe code; they are documented as advisory in
+    /// [`UNMEASURED_COST_LIMITATION`] instead of being silently ignored.
+    pub fn ensure_within_resource_limits(
+        &self,
+        output: &OperatorOutput,
+        started: Instant,
+    ) -> Result<()> {
+        if output.computational_cost.iterations > self.budget.max_iterations {
+            return Err(OrchestratorError::resource_budget_exceeded(
+                "iterations",
+                self.budget.max_iterations,
+                output.computational_cost.iterations,
+            ));
+        }
+        let serialized = serde_json::to_vec(output).map_err(|error| {
+            MathMindError::validation(format!("operator output is not serializable: {error}"))
+        })?;
+        let bytes = u64::try_from(serialized.len()).unwrap_or(u64::MAX);
+        if bytes > self.budget.max_output_bytes {
+            return Err(OrchestratorError::resource_budget_exceeded(
+                "output_bytes",
+                self.budget.max_output_bytes,
+                bytes,
+            ));
+        }
+        self.ensure_within_budget(started)
+    }
 }
 
 /// Summary of a knowledge-memory match used as a prerequisite lemma.
@@ -392,6 +428,8 @@ pub struct KnowledgeHit {
     pub domain: String,
     /// Epistemic tier wire name.
     pub tier: String,
+    /// Verification status recorded for the source item.
+    pub verification_status: VerificationStatus,
     /// Statement text.
     pub statement_text: String,
     /// Canonical form.
@@ -408,6 +446,7 @@ impl KnowledgeHit {
             title: search_match.item.title.clone(),
             domain: search_match.item.domain.clone(),
             tier: search_match.item.tier.as_str().to_owned(),
+            verification_status: search_match.item.verification_status,
             statement_text: search_match.item.statement_text.clone(),
             canonical_form: search_match.item.canonical_form.clone(),
             score: search_match.score,
@@ -421,10 +460,34 @@ impl KnowledgeHit {
             "title": self.title,
             "domain": self.domain,
             "tier": self.tier,
+            "verification_status": self.verification_status,
             "statement_text": self.statement_text,
             "canonical_form": self.canonical_form,
             "score": self.score,
         })
+    }
+}
+
+/// Whether knowledge from `tier` may be used as a supporting premise.
+///
+/// `REJECTED_OR_INVALID_RESULTS` stores refuted claims and failed runs; using
+/// one as a prerequisite would invert its meaning, so it is never a premise.
+pub(crate) fn is_supporting_knowledge_tier(tier: &str) -> bool {
+    matches!(
+        tier,
+        "VERIFIED_KNOWLEDGE" | "CANDIDATE_KNOWLEDGE" | "EXPERIMENTAL_EVIDENCE"
+    )
+}
+
+/// Status a knowledge hit keeps when converted into a lemma premise.
+///
+/// A source `VERIFIED` item cannot make the generated lemma `VERIFIED` (only
+/// the Lean gate can), but every weaker source status is preserved verbatim
+/// instead of being upgraded to `CANDIDATE`.
+fn premise_status(source: VerificationStatus) -> VerificationStatus {
+    match source {
+        VerificationStatus::Verified => VerificationStatus::Candidate,
+        other => other,
     }
 }
 
@@ -613,7 +676,7 @@ impl OutputDraft {
             timestamp: now_iso(),
             duration_ms: wall_ms,
         };
-        OperatorOutput {
+        let mut output = OperatorOutput {
             operation_id: operation_id(self.operator, &self.input),
             operator_name: self.operator.as_str().to_owned(),
             input_summary: self.input_summary,
@@ -630,7 +693,70 @@ impl OutputDraft {
             known_limitations: limitations,
             reproducibility,
             suggested_next_operations: self.next_ops,
+        };
+        downgrade_unbacked_verified_claims(&mut output);
+        output
+    }
+}
+
+/// Strongest status among `statuses` using the engine's precedence
+/// (`REFUTED` > `VERIFIED` > `CANDIDATE` > `EXPERIMENTAL` > `INCONCLUSIVE`).
+fn strongest_status(statuses: &[VerificationStatus]) -> VerificationStatus {
+    fn rank(status: VerificationStatus) -> u8 {
+        match status {
+            VerificationStatus::Refuted => 5,
+            VerificationStatus::Verified => 4,
+            VerificationStatus::Candidate => 3,
+            VerificationStatus::Experimental => 2,
+            VerificationStatus::Inconclusive => 1,
+            VerificationStatus::Error => 0,
         }
+    }
+    statuses
+        .iter()
+        .copied()
+        .max_by_key(|status| rank(*status))
+        .unwrap_or(VerificationStatus::Inconclusive)
+}
+
+/// Central honesty invariant: no operator output may claim `VERIFIED`.
+///
+/// Only the engine's Lean-backed verification gate can promote a result, so a
+/// `VERIFIED` label produced inside an operator is an invariant violation. It
+/// is downgraded to the strongest remaining status and recorded as a
+/// limitation instead of being trusted.
+fn downgrade_unbacked_verified_claims(output: &mut OperatorOutput) {
+    let mut violations: Vec<String> = Vec::new();
+    for candidate in &mut output.candidates {
+        if candidate.verification_status == VerificationStatus::Verified {
+            candidate.verification_status = VerificationStatus::Candidate;
+            if let Some(artifact_id) = candidate.metadata.remove("artifact_id") {
+                candidate
+                    .metadata
+                    .insert("downgraded_artifact_id".to_owned(), artifact_id);
+            }
+            violations.push(format!("candidate '{}'", candidate.id));
+        }
+    }
+    if output.verification_status == VerificationStatus::Verified {
+        let remaining: Vec<VerificationStatus> = output
+            .candidates
+            .iter()
+            .map(|candidate| candidate.verification_status)
+            .collect();
+        output.verification_status = if remaining.is_empty() {
+            VerificationStatus::Candidate
+        } else {
+            strongest_status(&remaining)
+        };
+        violations.push("aggregate output".to_owned());
+    }
+    if !violations.is_empty() {
+        output.known_limitations.push(format!(
+            "Downgraded unbacked VERIFIED claim(s) from {}: operators cannot mint VERIFIED without a Lean kernel artifact.",
+            violations.join(", ")
+        ));
+        output.reproducibility.verification_status = output.verification_status;
     }
 }
 
@@ -841,9 +967,14 @@ fn seed_u64(seed: i64) -> u64 {
 
 /// Execute one typed operator call under `context`.
 ///
-/// The budget is checked before and after the run and the cancellation token
-/// (when present) is honoured at both boundaries. Engine failures surface as
-/// [`OrchestratorError`] without being converted into a successful empty output.
+/// The budget is checked before and after the run (wall time at both
+/// boundaries, iterations and serialized output size after it) and the
+/// cancellation token (when present) is honoured at both boundaries. Engine
+/// failures surface as [`OrchestratorError`] without being converted into a
+/// successful empty output.
+///
+/// The returned output never claims [`VerificationStatus::Verified`]: only the
+/// engine's Lean-backed gate may promote a result.
 ///
 /// Cancellation is cooperative at operator boundaries: the underlying engines
 /// are deterministic, bounded computations that do not accept a token, so a
@@ -852,6 +983,7 @@ pub fn execute_operator(call: &OperatorCall, context: &OperatorContext) -> Resul
     context.validate()?;
     context.check_cancellation()?;
     let started = Instant::now();
+    context.ensure_within_budget(started)?;
 
     let output = match call {
         OperatorCall::AnalyzeStructure(input) => run_analyze_structure(input, started, context)?,
@@ -878,6 +1010,7 @@ pub fn execute_operator(call: &OperatorCall, context: &OperatorContext) -> Resul
     };
 
     context.ensure_within_budget(started)?;
+    context.ensure_within_resource_limits(&output, started)?;
     context.check_cancellation()?;
     Ok(OperatorResult::new(call.kind(), output))
 }
@@ -2348,8 +2481,23 @@ fn run_generate_intermediate_lemmas(
     let mut overall_status = VerificationStatus::Candidate;
 
     // 1. Knowledge-memory matches become foundational supporting lemmas.
+    //
+    // Only supporting tiers may be premises: a REFUTED item from
+    // REJECTED_OR_INVALID_RESULTS must never be presented as a prerequisite,
+    // and the source status is preserved instead of being upgraded.
+    let supporting_hits: Vec<&KnowledgeHit> = hits
+        .iter()
+        .filter(|hit| is_supporting_knowledge_tier(&hit.tier))
+        .collect();
+    let excluded_hits = hits.len() - supporting_hits.len();
+    if excluded_hits > 0 {
+        limitations.push(format!(
+            "Excluded {excluded_hits} knowledge hit(s) from unsupported tiers (including REJECTED_OR_INVALID_RESULTS) as supporting premises."
+        ));
+    }
     let mut prior_ids: Vec<String> = Vec::new();
-    for hit in hits.iter().take(2) {
+    let mut prior_hit_ids: Vec<String> = Vec::new();
+    for hit in supporting_hits.iter().take(2) {
         let statement = if hit.statement_text.trim().is_empty() {
             hit.canonical_form.clone()
         } else {
@@ -2363,7 +2511,9 @@ fn run_generate_intermediate_lemmas(
             &statement,
             raw_lemmas.len(),
         );
+        let status = premise_status(hit.verification_status);
         prior_ids.push(id.clone());
+        prior_hit_ids.push(hit.id.clone());
         raw_lemmas.push(LemmaDraft {
             id,
             title: format!("Prior Knowledge Lemma: {}", hit.title),
@@ -2379,8 +2529,11 @@ fn run_generate_intermediate_lemmas(
                 hit.canonical_form.clone()
             },
             score: (0.75 + 0.2 * hit.score).min(0.99),
-            status: VerificationStatus::Candidate,
-            holding_conditions: vec![format!("tier={}", hit.tier)],
+            status,
+            holding_conditions: vec![
+                format!("tier={}", hit.tier),
+                format!("source_status={}", hit.verification_status.as_str()),
+            ],
             formalizable_lean: Some(lean_skeleton(
                 &format!("prior_lemma_{}", raw_lemmas.len() + 1),
                 &[],
@@ -2393,6 +2546,11 @@ fn run_generate_intermediate_lemmas(
             metadata: lemma_metadata(vec![
                 ("knowledge_item_id", json!(hit.id)),
                 ("similarity_score", json!(hit.score)),
+                ("source_tier", json!(hit.tier)),
+                (
+                    "source_verification_status",
+                    json!(hit.verification_status.as_str()),
+                ),
             ]),
         });
     }
@@ -2406,15 +2564,7 @@ fn run_generate_intermediate_lemmas(
             symbolic_check: None,
             numerical_trials: None,
             counterexample: None,
-            data: lemma_metadata(vec![(
-                "matched_ids",
-                json!(
-                    hits.iter()
-                        .take(prior_ids.len())
-                        .map(|hit| hit.id.clone())
-                        .collect::<Vec<_>>()
-                ),
-            )]),
+            data: lemma_metadata(vec![("matched_ids", json!(prior_hit_ids))]),
         });
     }
 
@@ -4045,6 +4195,7 @@ mod tests {
             title: "Difference of squares".to_owned(),
             domain: "algebra".to_owned(),
             tier: "CANDIDATE_KNOWLEDGE".to_owned(),
+            verification_status: VerificationStatus::Candidate,
             statement_text: "a^2 - b^2 = (a - b)*(a + b)".to_owned(),
             canonical_form: "a^2 - b^2".to_owned(),
             score: 0.8,
@@ -4418,5 +4569,148 @@ mod tests {
         );
         assert_eq!(result.output().operation_id, expected.operation_id);
         assert_eq!(result.clone().into_output(), expected);
+    }
+
+    #[test]
+    fn knowledge_premises_exclude_rejected_tiers() {
+        let supporting = KnowledgeHit {
+            id: "ki-supporting".to_owned(),
+            title: "Supporting identity".to_owned(),
+            domain: "algebra".to_owned(),
+            tier: "CANDIDATE_KNOWLEDGE".to_owned(),
+            verification_status: VerificationStatus::Candidate,
+            statement_text: "a + 0 = a".to_owned(),
+            canonical_form: "a".to_owned(),
+            score: 0.9,
+        };
+        let rejected = KnowledgeHit {
+            id: "ki-rejected".to_owned(),
+            title: "Refuted identity".to_owned(),
+            domain: "algebra".to_owned(),
+            tier: "REJECTED_OR_INVALID_RESULTS".to_owned(),
+            verification_status: VerificationStatus::Refuted,
+            statement_text: "a + 1 = a".to_owned(),
+            canonical_form: "1 = 0".to_owned(),
+            score: 0.95,
+        };
+        let context = OperatorContext::new().with_knowledge_hits(vec![rejected, supporting]);
+        let result = execute_operator(
+            &OperatorCall::GenerateIntermediateLemmas(GenerateIntermediateLemmasInput {
+                target_statement: "x^2 - 1 = (x - 1)*(x + 1)".to_owned(),
+                domain: "algebra".to_owned(),
+                assumptions: Vec::new(),
+                max_lemmas: 8,
+            }),
+            &context,
+        )
+        .unwrap();
+        assert!(
+            result.candidates().iter().all(|candidate| {
+                candidate
+                    .metadata
+                    .get("knowledge_item_id")
+                    .and_then(Value::as_str)
+                    != Some("ki-rejected")
+            }),
+            "a refuted knowledge item must never become a premise"
+        );
+        assert!(
+            result
+                .limitations()
+                .iter()
+                .any(|limitation| limitation.contains("Excluded 1 knowledge hit")),
+            "{:?}",
+            result.limitations()
+        );
+        assert!(
+            result
+                .candidates()
+                .iter()
+                .any(|candidate| candidate.metadata.get("knowledge_item_id")
+                    == Some(&json!("ki-supporting")))
+        );
+    }
+
+    #[test]
+    fn knowledge_premises_preserve_the_source_status() {
+        let experimental = KnowledgeHit {
+            id: "ki-experimental".to_owned(),
+            title: "Experimental identity".to_owned(),
+            domain: "algebra".to_owned(),
+            tier: "EXPERIMENTAL_EVIDENCE".to_owned(),
+            verification_status: VerificationStatus::Experimental,
+            statement_text: "a^2 - b^2 = (a - b)*(a + b)".to_owned(),
+            canonical_form: "a^2 - b^2".to_owned(),
+            score: 0.8,
+        };
+        let context = OperatorContext::new().with_knowledge_hits(vec![experimental]);
+        let result = execute_operator(
+            &OperatorCall::GenerateIntermediateLemmas(GenerateIntermediateLemmasInput {
+                target_statement: "x^2 - 1 = (x - 1)*(x + 1)".to_owned(),
+                domain: "algebra".to_owned(),
+                assumptions: Vec::new(),
+                max_lemmas: 8,
+            }),
+            &context,
+        )
+        .unwrap();
+        let premise = result
+            .candidates()
+            .iter()
+            .find(|candidate| {
+                candidate.metadata.get("role") == Some(&json!("knowledge_memory_premise"))
+            })
+            .expect("knowledge premise");
+        assert_eq!(
+            premise.verification_status,
+            VerificationStatus::Experimental,
+            "the source status must not be upgraded to CANDIDATE"
+        );
+        assert_eq!(
+            premise.metadata.get("source_tier"),
+            Some(&json!("EXPERIMENTAL_EVIDENCE"))
+        );
+        assert_eq!(
+            premise.metadata.get("source_verification_status"),
+            Some(&json!("EXPERIMENTAL"))
+        );
+        assert!(
+            premise
+                .holding_conditions
+                .iter()
+                .any(|condition| condition == "source_status=EXPERIMENTAL")
+        );
+    }
+
+    #[test]
+    fn operator_outputs_claiming_verified_are_downgraded() {
+        let mut output = run(OperatorCall::AnalyzeStructure(AnalyzeStructureInput {
+            expression: Some("x + 1".to_owned()),
+            ..Default::default()
+        }));
+        for candidate in &mut output.candidates {
+            candidate.verification_status = VerificationStatus::Candidate;
+        }
+        output.verification_status = VerificationStatus::Verified;
+        output.candidates[0].verification_status = VerificationStatus::Verified;
+        output.reproducibility.verification_status = VerificationStatus::Verified;
+
+        downgrade_unbacked_verified_claims(&mut output);
+
+        assert_eq!(output.verification_status, VerificationStatus::Candidate);
+        assert_eq!(
+            output.candidates[0].verification_status,
+            VerificationStatus::Candidate
+        );
+        assert_eq!(
+            output.reproducibility.verification_status,
+            VerificationStatus::Candidate
+        );
+        assert!(
+            output
+                .known_limitations
+                .iter()
+                .any(|limitation| limitation.contains("Downgraded unbacked VERIFIED"))
+        );
     }
 }

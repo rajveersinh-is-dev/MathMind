@@ -21,10 +21,10 @@ pub use classifier::{
     domain_compatibility, extract_features, has_indexed_call, primary_expression,
 };
 pub use engine::{
-    CombinedFindings, LeanBackendVerifier, MAX_GOAL_CHARS, MAX_ORCHESTRATION_STEPS,
-    MAX_PROBLEM_KEYS, OrchestrateRequest, OrchestratorConfig, ReasoningOrchestrator,
-    combine_candidate_status, combine_step_findings, combine_verification_status,
-    explain_rationale, tier_for_status,
+    CancellableLeanVerifier, CombinedFindings, LeanBackendVerifier, MAX_GOAL_CHARS,
+    MAX_ORCHESTRATION_STEPS, MAX_PROBLEM_KEYS, OrchestrateRequest, OrchestratorConfig,
+    ReasoningOrchestrator, STANDARD_LEAN_AXIOMS, combine_candidate_status, combine_step_findings,
+    combine_verification_status, explain_rationale, tier_for_status,
 };
 pub use error::{OrchestratorError, Result};
 pub use learning::{

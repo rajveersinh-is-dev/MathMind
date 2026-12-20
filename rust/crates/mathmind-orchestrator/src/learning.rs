@@ -427,6 +427,93 @@ impl LearningLayer {
         }
     }
 
+    /// Fold one recorded execution into an already-loaded telemetry snapshot.
+    ///
+    /// This is the incremental counterpart of [`Self::aggregate`]: an
+    /// orchestration loads telemetry once and updates it from the rows it
+    /// records, instead of re-scanning (and re-deserializing) the SQLite table
+    /// on every step.
+    pub fn fold_execution(
+        &self,
+        telemetry: &mut LearningTelemetry,
+        execution: &ExecutionTelemetry,
+    ) {
+        telemetry.total_executions += 1;
+        let class = execution.problem_class.clone();
+        let duration_ms = if execution.duration_ms.is_finite() {
+            execution.duration_ms
+        } else {
+            0.0
+        };
+        let cost_score = if execution.cost_score.is_finite() {
+            execution.cost_score
+        } else {
+            0.0
+        };
+
+        match telemetry.stats.iter_mut().find(|stat| {
+            stat.operator_name == execution.operator_name && stat.problem_class == class
+        }) {
+            Some(stat) => {
+                let previous_trials = stat.trials as f64;
+                stat.trials += 1;
+                stat.successes += if execution.success { 1 } else { 0 };
+                stat.verified_yields += if execution.verified_yield { 1 } else { 0 };
+                stat.refutations += if execution.refuted { 1 } else { 0 };
+                stat.avg_duration_ms = round6(
+                    (stat.avg_duration_ms * previous_trials + duration_ms)
+                        / (previous_trials + 1.0),
+                );
+                stat.avg_cost_score = round6(
+                    (stat.avg_cost_score * previous_trials + cost_score) / (previous_trials + 1.0),
+                );
+                stat.success_rate = round6(stat.successes as f64 / stat.trials as f64);
+                stat.last_updated = execution.reproducibility.timestamp.clone();
+            }
+            None => telemetry.stats.push(OperatorLearningStat {
+                operator_name: execution.operator_name.clone(),
+                problem_class: class.clone(),
+                trials: 1,
+                successes: if execution.success { 1 } else { 0 },
+                verified_yields: if execution.verified_yield { 1 } else { 0 },
+                refutations: if execution.refuted { 1 } else { 0 },
+                avg_duration_ms: round6(duration_ms),
+                avg_cost_score: round6(cost_score),
+                success_rate: if execution.success { 1.0 } else { 0.0 },
+                ucb_preview_score: 0.0,
+                last_updated: execution.reproducibility.timestamp.clone(),
+            }),
+        }
+
+        // Only the touched problem class changes; recompute its UCB previews
+        // exactly like `aggregate` does.
+        let total_class_runs: usize = telemetry
+            .stats
+            .iter()
+            .filter(|stat| stat.problem_class == class)
+            .map(|stat| stat.trials)
+            .sum();
+        for stat in telemetry
+            .stats
+            .iter_mut()
+            .filter(|stat| stat.problem_class == class)
+        {
+            let ucb_bonus = self.exploration_c
+                * ((total_class_runs as f64 + 1.0).ln() / (stat.trials as f64 + 1.0)).sqrt();
+            let normalized_duration =
+                (stat.avg_duration_ms / self.duration_scale_ms).clamp(0.0, 1.0);
+            stat.ucb_preview_score =
+                round6(stat.success_rate + ucb_bonus - self.cost_weight * normalized_duration);
+        }
+        telemetry.stats.sort_by(|left, right| {
+            right
+                .ucb_preview_score
+                .total_cmp(&left.ucb_preview_score)
+                .then_with(|| right.trials.cmp(&left.trials))
+                .then_with(|| left.operator_name.cmp(&right.operator_name))
+        });
+    }
+
     /// Score one operator with the interpretable formula
     ///
     /// `domain_fit + empirical_success_rate
@@ -875,5 +962,45 @@ mod tests {
         assert_eq!(layer.cost_weight(), 0.0);
         assert_eq!(layer.duration_scale_ms(), 1.0);
         assert_eq!(LearningLayer::new().exploration_c(), 0.35);
+    }
+
+    #[test]
+    fn incremental_folding_matches_the_batch_aggregate() {
+        let mut repository = KnowledgeRepository::open_in_memory().unwrap();
+        let layer = LearningLayer::new();
+        let rows = vec![
+            telemetry_row("analyze_structure", "general", true, false, 100.0),
+            telemetry_row("analyze_structure", "general", true, true, 300.0),
+            telemetry_row("experiment", "general", false, false, 500.0),
+            telemetry_row("analyze_structure", "graph_matrix", true, false, 50.0),
+        ];
+        for row in &rows {
+            layer.record_execution(&mut repository, row).unwrap();
+        }
+        let batch = layer.get_telemetry(Some(&repository), None).unwrap();
+        let mut folded = LearningTelemetry::default();
+        for row in &rows {
+            layer.fold_execution(&mut folded, row);
+        }
+        assert_eq!(folded.total_executions, batch.total_executions);
+        assert_eq!(folded.stats.len(), batch.stats.len());
+        for expected in &batch.stats {
+            let actual = folded
+                .stats
+                .iter()
+                .find(|stat| {
+                    stat.operator_name == expected.operator_name
+                        && stat.problem_class == expected.problem_class
+                })
+                .expect("the same (operator, class) groups");
+            assert_eq!(actual.trials, expected.trials);
+            assert_eq!(actual.successes, expected.successes);
+            assert_eq!(actual.verified_yields, expected.verified_yields);
+            assert_eq!(actual.refutations, expected.refutations);
+            assert_eq!(actual.success_rate, expected.success_rate);
+            assert!((actual.avg_duration_ms - expected.avg_duration_ms).abs() < 1e-6);
+            assert!((actual.avg_cost_score - expected.avg_cost_score).abs() < 1e-6);
+            assert!((actual.ucb_preview_score - expected.ucb_preview_score).abs() < 1e-6);
+        }
     }
 }

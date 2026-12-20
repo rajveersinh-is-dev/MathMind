@@ -16,7 +16,7 @@
 //!   matches their status, so nothing is relabelled across tiers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mathmind_core::schemas::{
     AnalyzeStructureInput, CandidateResult, DuplicatePolicy, EvidenceItem, JsonMap,
@@ -31,7 +31,9 @@ use mathmind_knowledge::time::now_iso;
 use mathmind_knowledge::{
     KnowledgeError, KnowledgeRepository, KnowledgeSearchRequest, LeanVerifier,
 };
-use mathmind_lean::{CancellationToken, LeanConfig, LeanError, verify_lean_code};
+use mathmind_lean::{
+    CancellationToken, LeanConfig, LeanError, verify_lean_code, verify_lean_code_with_cancellation,
+};
 use serde_json::{Value, json};
 
 use crate::classifier::{
@@ -210,13 +212,70 @@ impl LeanVerifier for LeanBackendVerifier {
         &self,
         request: &LeanVerifyRequest,
     ) -> mathmind_knowledge::Result<VerificationArtifactDTO> {
-        verify_lean_code(request, &self.config).map_err(|error| {
-            KnowledgeError::Domain(MathMindError::verification(format!(
-                "Lean verification failed: {error}"
-            )))
-        })
+        verify_lean_code(request, &self.config).map_err(lean_error_to_knowledge)
     }
 }
+
+/// Axioms the Lean kernel may legitimately report for a verified theorem
+/// (mirrors the knowledge repository's persistence-time allowlist).
+pub const STANDARD_LEAN_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+
+fn lean_error_to_knowledge(error: LeanError) -> KnowledgeError {
+    if let LeanError::Cancelled(reason) = &error {
+        return KnowledgeError::Domain(
+            MathMindError::cancelled(format!("Lean verification cancelled: {reason}"))
+                .with_detail("reason", reason.clone()),
+        );
+    }
+    KnowledgeError::Domain(MathMindError::verification(format!(
+        "Lean verification failed: {error}"
+    )))
+}
+
+/// [`LeanVerifier`] that can also observe cooperative cancellation.
+///
+/// The base trait lives in `mathmind-knowledge`, which cannot depend on
+/// `mathmind-lean`; this orchestrator-local subtrait adds the optional
+/// cancellation-aware entry point. Implementations that cannot be interrupted
+/// inherit the default, which forwards to [`LeanVerifier::verify`].
+pub trait CancellableLeanVerifier: LeanVerifier {
+    /// Verify `request`, aborting when `cancellation` fires.
+    fn verify_with_cancellation(
+        &self,
+        request: &LeanVerifyRequest,
+        cancellation: Option<&CancellationToken>,
+    ) -> mathmind_knowledge::Result<VerificationArtifactDTO> {
+        let _ = cancellation;
+        self.verify(request)
+    }
+}
+
+impl CancellableLeanVerifier for LeanBackendVerifier {
+    fn verify_with_cancellation(
+        &self,
+        request: &LeanVerifyRequest,
+        cancellation: Option<&CancellationToken>,
+    ) -> mathmind_knowledge::Result<VerificationArtifactDTO> {
+        verify_lean_code_with_cancellation(request, &self.config, cancellation)
+            .map_err(lean_error_to_knowledge)
+    }
+}
+
+/// Adapter for a plain [`LeanVerifier`]: keeps the historical
+/// [`ReasoningOrchestrator::with_lean_verifier`] entry point while documenting
+/// that such a verifier cannot observe cancellation mid-run.
+struct ForwardingVerifier(Box<dyn LeanVerifier>);
+
+impl LeanVerifier for ForwardingVerifier {
+    fn verify(
+        &self,
+        request: &LeanVerifyRequest,
+    ) -> mathmind_knowledge::Result<VerificationArtifactDTO> {
+        self.0.verify(request)
+    }
+}
+
+impl CancellableLeanVerifier for ForwardingVerifier {}
 
 // ---------------------------------------------------------------------------
 // Orchestrator
@@ -227,7 +286,7 @@ impl LeanVerifier for LeanBackendVerifier {
 pub struct ReasoningOrchestrator {
     repository: Option<KnowledgeRepository>,
     learning: LearningLayer,
-    lean_verifier: Option<Box<dyn LeanVerifier>>,
+    lean_verifier: Option<Box<dyn CancellableLeanVerifier>>,
     config: OrchestratorConfig,
     seed: i64,
 }
@@ -262,8 +321,21 @@ impl ReasoningOrchestrator {
         self
     }
 
-    /// Attach a Lean verifier.
+    /// Attach a Lean verifier that cannot observe cancellation mid-run.
+    ///
+    /// Use [`Self::with_cancellable_lean_verifier`] for backends (such as
+    /// [`LeanBackendVerifier`]) that can be interrupted while Lean runs.
     pub fn with_lean_verifier(mut self, verifier: Box<dyn LeanVerifier>) -> Self {
+        self.lean_verifier = Some(Box::new(ForwardingVerifier(verifier)));
+        self
+    }
+
+    /// Attach a Lean verifier that observes the orchestration's
+    /// [`CancellationToken`] while the backend runs.
+    pub fn with_cancellable_lean_verifier(
+        mut self,
+        verifier: Box<dyn CancellableLeanVerifier>,
+    ) -> Self {
         self.lean_verifier = Some(verifier);
         self
     }
@@ -340,15 +412,31 @@ impl ReasoningOrchestrator {
     /// Attempt Lean verification of every formalizable candidate in `result`.
     ///
     /// A candidate is promoted to [`VerificationStatus::Verified`] only when
-    /// the artifact is verified, its statement matched, it contains no `sorry`
-    /// and no unintended axioms. Produced artifacts are persisted when a
+    /// the artifact passes the full contract re-check (Lean 4 backend, exit
+    /// code 0, no `sorry`, no forbidden constructs, standard axioms only,
+    /// matching theorem/statement). Produced artifacts are persisted when a
     /// repository is attached. Returns the artifacts that were produced.
     pub fn verify_operator_result(
         &mut self,
         result: &mut OperatorResult,
         remaining_s: f64,
     ) -> Result<Vec<VerificationArtifactDTO>> {
+        self.verify_operator_result_with_cancellation(result, remaining_s, None)
+    }
+
+    /// [`Self::verify_operator_result`] with cooperative cancellation.
+    ///
+    /// The remaining wall budget is treated as a deadline: it is recomputed
+    /// before every Lean candidate and the per-candidate timeout is
+    /// `min(remaining, lean_timeout_s)`.
+    pub fn verify_operator_result_with_cancellation(
+        &mut self,
+        result: &mut OperatorResult,
+        remaining_s: f64,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Vec<VerificationArtifactDTO>> {
         self.config.validate()?;
+        check_cancellation(cancellation)?;
         let Some(verifier) = self.lean_verifier.as_ref() else {
             return Ok(Vec::new());
         };
@@ -357,6 +445,7 @@ impl ReasoningOrchestrator {
             verifier.as_ref(),
             self.config.lean_timeout_s,
             remaining_s,
+            cancellation,
         );
         if let Some(repository) = self.repository.as_mut() {
             for artifact in &artifacts {
@@ -406,6 +495,20 @@ impl ReasoningOrchestrator {
         let mut steps: Vec<OrchestrationStep> = Vec::new();
         let mut budget_exhausted = false;
         let max_steps = request.max_steps.min(MAX_ORCHESTRATION_STEPS);
+        // One telemetry load per orchestration: recorded executions are folded
+        // in incrementally instead of re-scanning SQLite on every step.
+        let mut telemetry = self
+            .learning
+            .get_telemetry(self.repository.as_ref(), Some(problem_class))?;
+        let mut iterations_used: u64 = 0;
+        let mut output_bytes_used: u64 = 0;
+
+        if request.budget.max_wall_time_s <= 0.05 {
+            return Err(OrchestratorError::budget_exceeded(
+                request.budget.max_wall_time_s,
+                0.0,
+            ));
+        }
 
         for step_index in 0..max_steps {
             check_cancellation(cancellation)?;
@@ -421,14 +524,31 @@ impl ReasoningOrchestrator {
                 budget_exhausted = true;
                 break;
             }
+            // Cumulative caps: each step receives only what earlier steps did
+            // not consume, so the orchestration cannot multiply them.
+            let remaining_iterations = request
+                .budget
+                .max_iterations
+                .saturating_sub(iterations_used);
+            if remaining_iterations == 0 {
+                budget_exhausted = true;
+                break;
+            }
+            let remaining_output_bytes = request
+                .budget
+                .max_output_bytes
+                .saturating_sub(output_bytes_used);
+            if remaining_output_bytes < 1024 {
+                budget_exhausted = true;
+                break;
+            }
             let step_budget = ResourceBudget {
                 max_wall_time_s: remaining.max(0.05),
+                max_iterations: remaining_iterations,
+                max_output_bytes: remaining_output_bytes,
                 ..request.budget.clone()
             };
 
-            let telemetry = self
-                .learning
-                .get_telemetry(self.repository.as_ref(), Some(problem_class))?;
             let mut scored: Vec<(f64, OperatorKind, OperatorCall, Vec<ScoreFactor>)> = Vec::new();
             for operator in &candidate_operators {
                 let Some(call) = build_operator_input(*operator, &context) else {
@@ -503,7 +623,7 @@ impl ReasoningOrchestrator {
                     if let Some(repository) = self.repository.as_mut() {
                         let reproducibility =
                             error_reproducibility(&chosen_call, &error, request.seed);
-                        let telemetry = ExecutionTelemetry::failure(
+                        let failure_record = ExecutionTelemetry::failure(
                             chosen_operator.as_str(),
                             problem_class,
                             format!(
@@ -513,7 +633,14 @@ impl ReasoningOrchestrator {
                             ),
                             reproducibility,
                         );
-                        let _ = self.learning.record_execution(repository, &telemetry);
+                        if self
+                            .learning
+                            .record_execution(repository, &failure_record)
+                            .is_ok()
+                        {
+                            self.learning
+                                .fold_execution(&mut telemetry, &failure_record);
+                        }
                     }
                     if error.is_budget_exceeded() && !steps.is_empty() {
                         budget_exhausted = true;
@@ -526,15 +653,28 @@ impl ReasoningOrchestrator {
             if self.config.verify_with_lean {
                 let remaining =
                     (request.budget.max_wall_time_s - started.elapsed().as_secs_f64()).max(0.0);
-                self.verify_operator_result(&mut result, remaining)?;
+                self.verify_operator_result_with_cancellation(
+                    &mut result,
+                    remaining,
+                    cancellation,
+                )?;
             }
+            check_cancellation(cancellation)?;
 
             if let Some(repository) = self.repository.as_mut() {
-                let telemetry = ExecutionTelemetry::from_output(problem_class, result.output());
-                let _ = self.learning.record_execution(repository, &telemetry);
+                let record = ExecutionTelemetry::from_output(problem_class, result.output());
+                if self.learning.record_execution(repository, &record).is_ok() {
+                    self.learning.fold_execution(&mut telemetry, &record);
+                }
             }
 
             let output = result.into_output();
+            let serialized_len = serde_json::to_vec(&output)
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or(0);
+            iterations_used =
+                iterations_used.saturating_add(output.computational_cost.iterations.max(1));
+            output_bytes_used = output_bytes_used.saturating_add(serialized_len);
             update_context_from_output(chosen_operator, &output, &mut context);
             steps.push(OrchestrationStep {
                 step_index,
@@ -542,6 +682,23 @@ impl ReasoningOrchestrator {
                 rationale_breakdown: rationale,
                 output,
             });
+
+            // Wall time is re-checked after the step (including the final one).
+            if started.elapsed().as_secs_f64() > request.budget.max_wall_time_s {
+                budget_exhausted = true;
+                break;
+            }
+        }
+
+        let elapsed_at_exit = started.elapsed().as_secs_f64();
+        if elapsed_at_exit > request.budget.max_wall_time_s {
+            budget_exhausted = true;
+        }
+        if budget_exhausted && steps.is_empty() {
+            return Err(OrchestratorError::budget_exceeded(
+                request.budget.max_wall_time_s,
+                elapsed_at_exit,
+            ));
         }
 
         let statuses: Vec<VerificationStatus> = steps
@@ -583,7 +740,9 @@ impl ReasoningOrchestrator {
             combined.status.as_str(),
         );
         if budget_exhausted {
-            summary.push_str(" Stopped early due to cumulative wall-time budget.");
+            summary.push_str(
+                " Stopped early due to the cumulative resource budget (wall time, iterations or output size).",
+            );
         }
 
         let reproducibility = ReproducibilityMetadata {
@@ -647,6 +806,16 @@ impl ReasoningOrchestrator {
             .results
             .into_iter()
             .filter(|search_match| search_match.score >= 0.15)
+            // Supporting premises only: REJECTED_OR_INVALID_RESULTS holds
+            // refuted claims and failed runs and must never become a premise.
+            .filter(|search_match| {
+                matches!(
+                    search_match.item.tier,
+                    KnowledgeTier::VerifiedKnowledge
+                        | KnowledgeTier::CandidateKnowledge
+                        | KnowledgeTier::ExperimentalEvidence
+                )
+            })
             .map(|search_match| KnowledgeHit::from_search_match(&search_match))
             .collect())
     }
@@ -843,26 +1012,47 @@ impl CombinedFindings {
     }
 }
 
-/// Merge compatible findings from all steps: identical canonical forms are
-/// combined (highest score, strongest status, union of conditions), evidence
-/// and explanations are de-duplicated.
+/// Identity of a finding claim used for de-duplication.
+///
+/// `canonical_form` alone is a heuristic alias, not an identity: different
+/// domains or different statements can canonicalize to the same text. The key
+/// therefore includes the normalized domain, the normalized canonical form and
+/// the normalized expression, so only genuinely matching claims merge.
+fn claim_key(candidate: &CandidateResult) -> (String, String, String) {
+    let canonical = if candidate.canonical_form.trim().is_empty() {
+        candidate.expression.trim()
+    } else {
+        candidate.canonical_form.trim()
+    };
+    (
+        candidate.domain.trim().to_lowercase(),
+        normalized_claim(canonical),
+        normalized_claim(&candidate.expression),
+    )
+}
+
+/// Whitespace-insensitive claim text. Case is preserved so that `X` and `x`
+/// are not conflated.
+fn normalized_claim(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+/// Merge compatible findings from all steps: identical claims (same domain and
+/// normalized statement) are combined (highest score, strongest status, union
+/// of conditions), evidence and explanations are de-duplicated.
 pub fn combine_step_findings(steps: &[OrchestrationStep]) -> CombinedFindings {
     if steps.is_empty() {
         return CombinedFindings::empty();
     }
-    let mut order: Vec<String> = Vec::new();
-    let mut merged: BTreeMap<String, CandidateResult> = BTreeMap::new();
+    let mut order: Vec<(String, String, String)> = Vec::new();
+    let mut merged: BTreeMap<(String, String, String), CandidateResult> = BTreeMap::new();
     let mut evidence: Vec<EvidenceItem> = Vec::new();
     let mut seen_evidence: BTreeSet<(String, String)> = BTreeSet::new();
     let mut explanations: Vec<String> = Vec::new();
 
     for step in steps {
         for candidate in &step.output.candidates {
-            let key = if candidate.canonical_form.trim().is_empty() {
-                candidate.expression.clone()
-            } else {
-                candidate.canonical_form.clone()
-            };
+            let key = claim_key(candidate);
             match merged.get_mut(&key) {
                 Some(existing) => {
                     existing.score = existing.score.max(candidate.score);
@@ -879,6 +1069,31 @@ pub fn combine_step_findings(steps: &[OrchestrationStep]) -> CombinedFindings {
                         existing.formalizable_lean = candidate.formalizable_lean.clone();
                     }
                     for (metadata_key, metadata_value) in &candidate.metadata {
+                        if metadata_key == "artifact_id" {
+                            // An artifact may only stay attached to the claim
+                            // it was produced for: keep the first one and
+                            // record any other instead of overwriting it.
+                            match existing.metadata.get("artifact_id") {
+                                Some(existing_id) if existing_id != metadata_value => {
+                                    let merged_ids = existing
+                                        .metadata
+                                        .entry("merged_artifact_ids".to_owned())
+                                        .or_insert_with(|| json!([]));
+                                    if let Value::Array(ids) = merged_ids {
+                                        if !ids.contains(metadata_value) {
+                                            ids.push(metadata_value.clone());
+                                        }
+                                    }
+                                }
+                                Some(_) => {}
+                                None => {
+                                    existing
+                                        .metadata
+                                        .insert(metadata_key.clone(), metadata_value.clone());
+                                }
+                            }
+                            continue;
+                        }
                         existing
                             .metadata
                             .entry(metadata_key.clone())
@@ -1006,25 +1221,131 @@ fn extract_theorem_name(lean_source: &str) -> Option<String> {
     None
 }
 
+/// Normalize a theorem constant for the artifact/request binding check
+/// (`@Foo.t`, `_root_.Foo.t` and `Foo.t` are the same declaration).
+fn normalized_theorem_name(name: &str) -> &str {
+    let name = name.trim();
+    let name = name.strip_prefix('@').unwrap_or(name);
+    name.strip_prefix("_root_.").unwrap_or(name).trim()
+}
+
+/// Every way `artifact` fails the full Lean contract for the request.
+///
+/// The promotion gate re-checks the artifact instead of trusting its
+/// `verified` boolean: [`LeanVerifier`] is a public trait, so a mock or future
+/// backend must not be able to mint a `VERIFIED` candidate in the response.
+fn artifact_contract_violations(
+    artifact: &VerificationArtifactDTO,
+    theorem_name: &str,
+    expected_statement: &str,
+) -> Vec<String> {
+    let mut violations: Vec<String> = Vec::new();
+    if !artifact.verified {
+        violations.push("verified=false".to_owned());
+    }
+    if artifact.backend != "lean4" {
+        violations.push(format!(
+            "backend={:?} (expected \"lean4\")",
+            artifact.backend
+        ));
+    }
+    if artifact.exit_code != 0 {
+        violations.push(format!("exit_code={}", artifact.exit_code));
+    }
+    if artifact.has_sorry {
+        violations.push("has_sorry=true".to_owned());
+    }
+    if !artifact.forbidden_constructs.is_empty() {
+        violations.push(format!(
+            "forbidden_constructs={:?}",
+            artifact.forbidden_constructs
+        ));
+    }
+    if !artifact.unintended_axioms.is_empty() {
+        violations.push(format!(
+            "unintended_axioms={:?}",
+            artifact.unintended_axioms
+        ));
+    }
+    let unexpected_axioms: Vec<&str> = artifact
+        .axioms_used
+        .iter()
+        .map(String::as_str)
+        .filter(|axiom| !STANDARD_LEAN_AXIOMS.contains(axiom))
+        .collect();
+    if !unexpected_axioms.is_empty() {
+        violations.push(format!("non_standard_axioms={unexpected_axioms:?}"));
+    }
+    if !artifact.statement_matched {
+        violations.push("statement_matched=false".to_owned());
+    }
+    if normalized_theorem_name(&artifact.theorem_name) != normalized_theorem_name(theorem_name) {
+        violations.push(format!(
+            "theorem_name={:?} (expected {theorem_name:?})",
+            artifact.theorem_name
+        ));
+    }
+    if artifact.expected_statement.trim() != expected_statement.trim() {
+        violations.push(format!(
+            "expected_statement={:?} (expected {:?})",
+            artifact.expected_statement,
+            expected_statement.trim()
+        ));
+    }
+    violations
+}
+
 fn verify_result_candidates(
     result: &mut OperatorResult,
-    verifier: &dyn LeanVerifier,
+    verifier: &dyn CancellableLeanVerifier,
     lean_timeout_s: f64,
     remaining_s: f64,
+    cancellation: Option<&CancellationToken>,
 ) -> Vec<VerificationArtifactDTO> {
     let mut artifacts: Vec<VerificationArtifactDTO> = Vec::new();
     let output = result.output_mut();
     let mut verified_any = false;
     let mut new_limitations: Vec<String> = Vec::new();
     let mut new_evidence: Vec<EvidenceItem> = Vec::new();
+    // The remaining wall budget is a deadline: it is recomputed before every
+    // candidate instead of being handed out unchanged to each one. NaN is
+    // treated as an exhausted budget (Duration::from_secs_f64 would panic).
+    let remaining = if remaining_s.is_nan() {
+        0.0
+    } else {
+        remaining_s.clamp(0.0, 120.0)
+    };
+    let deadline = Instant::now() + Duration::from_secs_f64(remaining);
 
     for index in 0..output.candidates.len() {
-        if remaining_s <= 0.5 {
+        if let Some(token) = cancellation {
+            if token.is_cancelled() {
+                new_limitations
+                    .push("Lean verification stopped: orchestration was cancelled.".to_owned());
+                break;
+            }
+        }
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64();
+        if remaining <= 0.5 {
             new_limitations
                 .push("Lean verification stopped: wall-time budget exhausted.".to_owned());
             break;
         }
         let candidate = &mut output.candidates[index];
+        if candidate.verification_status == VerificationStatus::Verified {
+            candidate.verification_status = VerificationStatus::Candidate;
+            if let Some(artifact_id) = candidate.metadata.remove("artifact_id") {
+                candidate
+                    .metadata
+                    .insert("downgraded_artifact_id".to_owned(), artifact_id);
+            }
+            new_limitations.push(format!(
+                "Candidate '{}' claimed VERIFIED before this Lean check; downgraded to CANDIDATE (operators cannot mint VERIFIED).",
+                candidate.id
+            ));
+        }
         if candidate.verification_status == VerificationStatus::Refuted {
             continue;
         }
@@ -1046,17 +1367,15 @@ fn verify_result_candidates(
         let request = LeanVerifyRequest {
             lean_source,
             theorem_name: theorem_name.clone(),
-            expected_statement,
+            expected_statement: expected_statement.clone(),
             knowledge_item_id: None,
-            timeout_s: remaining_s.min(lean_timeout_s).clamp(0.5, 120.0),
+            timeout_s: remaining.min(lean_timeout_s).clamp(0.5, 120.0),
         };
-        match verifier.verify(&request) {
+        match verifier.verify_with_cancellation(&request, cancellation) {
             Ok(artifact) => {
-                let accepted = artifact.verified
-                    && artifact.statement_matched
-                    && !artifact.has_sorry
-                    && artifact.unintended_axioms.is_empty();
-                if accepted {
+                let violations =
+                    artifact_contract_violations(&artifact, &theorem_name, &expected_statement);
+                if violations.is_empty() {
                     candidate.verification_status = VerificationStatus::Verified;
                     candidate
                         .metadata
@@ -1084,11 +1403,8 @@ fn verify_result_candidates(
                     });
                 } else {
                     new_limitations.push(format!(
-                        "Lean verification rejected '{theorem_name}': verified={}, statement_matched={}, has_sorry={}, unintended_axioms={:?}.",
-                        artifact.verified,
-                        artifact.statement_matched,
-                        artifact.has_sorry,
-                        artifact.unintended_axioms
+                        "Lean verification rejected '{theorem_name}': {}.",
+                        violations.join(", ")
                     ));
                 }
                 artifacts.push(artifact);
@@ -1106,6 +1422,24 @@ fn verify_result_candidates(
             output.verification_status,
             VerificationStatus::Verified,
         ]);
+    } else if output.verification_status == VerificationStatus::Verified {
+        // A pre-existing aggregate VERIFIED label is an invariant violation
+        // when this call produced no Lean artifact to back it.
+        let remaining: Vec<VerificationStatus> = output
+            .candidates
+            .iter()
+            .map(|candidate| candidate.verification_status)
+            .collect();
+        output.verification_status = if remaining.is_empty() {
+            VerificationStatus::Candidate
+        } else {
+            combine_verification_status(&remaining)
+        };
+        output.reproducibility.verification_status = output.verification_status;
+        output.known_limitations.push(format!(
+            "Aggregate output claimed VERIFIED without a Lean artifact from this call; downgraded to {}.",
+            output.verification_status.as_str()
+        ));
     }
     artifacts
 }

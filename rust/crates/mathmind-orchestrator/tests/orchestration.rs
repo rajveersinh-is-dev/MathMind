@@ -3,19 +3,22 @@
 //! verification gating, budgets and cancellation.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mathmind_core::schemas::{
-    CandidateResult, ComputationalCost, ExecutionEnvironment, GenerateIntermediateLemmasInput,
-    JsonMap, LeanVerifyRequest, OperatorOutput, OrchestrateResponse, OrchestrationStep,
-    ParameterValues, RankReasoningPathsInput, ReproducibilityMetadata,
+    CandidateResult, ComputationalCost, DuplicatePolicy, ExecutionEnvironment,
+    GenerateIntermediateLemmasInput, JsonMap, KnowledgeCreateRequest, LeanVerifyRequest,
+    OperatorOutput, OrchestrateResponse, OrchestrationStep, ParameterValues,
+    RankReasoningPathsInput, ReproducibilityMetadata, ResourceBudget,
 };
 use mathmind_core::{KnowledgeTier, ProblemClass, VerificationArtifactDTO, VerificationStatus};
 use mathmind_knowledge::{KnowledgeError, KnowledgeRepository, LeanVerifier};
 use mathmind_lean::CancellationToken;
 use mathmind_orchestrator::{
-    LearningLayer, OperatorCall, OperatorKind, OrchestrateRequest, OrchestratorConfig,
-    ReasoningOrchestrator, classify_problem, combine_step_findings, execute_operator,
-    tier_for_status,
+    CancellableLeanVerifier, LearningLayer, OperatorCall, OperatorKind, OrchestrateRequest,
+    OrchestratorConfig, ReasoningOrchestrator, classify_problem, combine_step_findings,
+    execute_operator, tier_for_status,
 };
 use serde_json::json;
 
@@ -103,10 +106,37 @@ fn verified_response(artifact_id: &str) -> OrchestrateResponse {
     }
 }
 
-/// Verifier that accepts, rejects or fails on demand.
+/// One recorded Lean verifier call.
+#[derive(Debug, Clone, PartialEq)]
+struct LeanCallRecord {
+    timeout_s: f64,
+    has_token: bool,
+    token_cancelled: bool,
+}
+
+/// A single field the mock deliberately breaks to test the promotion gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactDefect {
+    WrongBackend,
+    NonZeroExit,
+    Sorry,
+    ForbiddenConstruct,
+    UnintendedAxiom,
+    NonStandardAxiom,
+    WrongTheoremName,
+    WrongExpectedStatement,
+    StatementNotMatched,
+    NotVerified,
+}
+
+/// Verifier that accepts, rejects or fails on demand, optionally breaking one
+/// artifact field, sleeping, and recording every call.
 struct MockLeanVerifier {
     accept: bool,
     fail: bool,
+    defect: Option<ArtifactDefect>,
+    delay_ms: u64,
+    log: Option<Arc<Mutex<Vec<LeanCallRecord>>>>,
 }
 
 impl MockLeanVerifier {
@@ -114,38 +144,65 @@ impl MockLeanVerifier {
         Self {
             accept: true,
             fail: false,
+            defect: None,
+            delay_ms: 0,
+            log: None,
         }
     }
 
     fn rejecting() -> Self {
         Self {
             accept: false,
-            fail: false,
+            ..Self::accepting()
         }
     }
 
     fn failing() -> Self {
         Self {
-            accept: false,
             fail: true,
+            ..Self::accepting()
         }
     }
-}
 
-impl LeanVerifier for MockLeanVerifier {
-    fn verify(
+    fn with_defect(mut self, defect: ArtifactDefect) -> Self {
+        self.defect = Some(defect);
+        self
+    }
+
+    fn with_delay_ms(mut self, delay_ms: u64) -> Self {
+        self.delay_ms = delay_ms;
+        self
+    }
+
+    fn with_log(mut self, log: Arc<Mutex<Vec<LeanCallRecord>>>) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    fn run(
         &self,
         request: &LeanVerifyRequest,
+        cancellation: Option<&CancellationToken>,
     ) -> mathmind_knowledge::Result<VerificationArtifactDTO> {
+        if let Some(log) = &self.log {
+            log.lock().expect("call log").push(LeanCallRecord {
+                timeout_s: request.timeout_s,
+                has_token: cancellation.is_some(),
+                token_cancelled: cancellation.is_some_and(CancellationToken::is_cancelled),
+            });
+        }
+        if self.delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(self.delay_ms));
+        }
         if self.fail {
             return Err(KnowledgeError::Domain(
                 mathmind_core::MathMindError::verification("mock Lean backend is unavailable"),
             ));
         }
-        Ok(VerificationArtifactDTO {
+        let mut artifact = VerificationArtifactDTO {
             id: format!("artifact-{}", request.theorem_name),
             knowledge_item_id: request.knowledge_item_id.clone(),
-            backend: "lean".to_owned(),
+            backend: "lean4".to_owned(),
             theorem_name: request.theorem_name.clone(),
             expected_statement: request.expected_statement.clone(),
             exit_code: if self.accept { 0 } else { 1 },
@@ -163,7 +220,50 @@ impl LeanVerifier for MockLeanVerifier {
             verified: self.accept,
             environment: JsonMap::new(),
             created_at: "2026-12-20T00:00:00Z".to_owned(),
-        })
+        };
+        match self.defect {
+            None => {}
+            Some(ArtifactDefect::WrongBackend) => artifact.backend = "lean".to_owned(),
+            Some(ArtifactDefect::NonZeroExit) => artifact.exit_code = 1,
+            Some(ArtifactDefect::Sorry) => artifact.has_sorry = true,
+            Some(ArtifactDefect::ForbiddenConstruct) => {
+                artifact.forbidden_constructs = vec!["#eval".to_owned()];
+            }
+            Some(ArtifactDefect::UnintendedAxiom) => {
+                artifact.unintended_axioms = vec!["sorryAx".to_owned()];
+            }
+            Some(ArtifactDefect::NonStandardAxiom) => {
+                artifact.axioms_used = vec!["propext".to_owned(), "evilAx".to_owned()];
+            }
+            Some(ArtifactDefect::WrongTheoremName) => {
+                artifact.theorem_name = "some_other_theorem".to_owned();
+            }
+            Some(ArtifactDefect::WrongExpectedStatement) => {
+                artifact.expected_statement = "False".to_owned();
+            }
+            Some(ArtifactDefect::StatementNotMatched) => artifact.statement_matched = false,
+            Some(ArtifactDefect::NotVerified) => artifact.verified = false,
+        }
+        Ok(artifact)
+    }
+}
+
+impl LeanVerifier for MockLeanVerifier {
+    fn verify(
+        &self,
+        request: &LeanVerifyRequest,
+    ) -> mathmind_knowledge::Result<VerificationArtifactDTO> {
+        self.run(request, None)
+    }
+}
+
+impl CancellableLeanVerifier for MockLeanVerifier {
+    fn verify_with_cancellation(
+        &self,
+        request: &LeanVerifyRequest,
+        cancellation: Option<&CancellationToken>,
+    ) -> mathmind_knowledge::Result<VerificationArtifactDTO> {
+        self.run(request, cancellation)
     }
 }
 
@@ -180,6 +280,69 @@ fn request(expression: &str) -> OrchestrateRequest {
     let mut request = OrchestrateRequest::new(problem(json!({"expression": expression})));
     request.max_steps = 2;
     request
+}
+
+fn lean_candidate(index: usize) -> CandidateResult {
+    let statement = format!("x + {index} = x + {index}");
+    CandidateResult {
+        id: format!("lean-candidate-{index}"),
+        title: format!("Lean candidate {index}"),
+        domain: "algebra".to_owned(),
+        expression: statement.clone(),
+        canonical_form: statement.clone(),
+        score: 0.5,
+        verification_status: VerificationStatus::Candidate,
+        holding_conditions: Vec::new(),
+        formalizable_lean: Some(format!(
+            "theorem lean_candidate_{index} : x + {index} = x + {index} := by ring"
+        )),
+        metadata: JsonMap::new(),
+    }
+}
+
+fn operator_result_with_lean_candidates(count: usize) -> mathmind_orchestrator::OperatorResult {
+    let output = OperatorOutput {
+        operation_id: "op-lean".to_owned(),
+        operator_name: "generate_intermediate_lemmas".to_owned(),
+        input_summary: "deadline test".to_owned(),
+        candidates: (0..count).map(lean_candidate).collect(),
+        mathematical_explanations: Vec::new(),
+        verification_status: VerificationStatus::Candidate,
+        evidence: Vec::new(),
+        computational_cost: ComputationalCost {
+            wall_ms: 0.0,
+            cpu_ms: 0.0,
+            iterations: 1,
+            memory_peak_mb: 0.0,
+        },
+        known_limitations: Vec::new(),
+        reproducibility: reproducibility(VerificationStatus::Candidate),
+        suggested_next_operations: Vec::new(),
+    };
+    mathmind_orchestrator::OperatorResult::new(OperatorKind::GenerateIntermediateLemmas, output)
+}
+
+fn create_knowledge_item(
+    repository: &mut KnowledgeRepository,
+    tier: KnowledgeTier,
+    status: VerificationStatus,
+    statement: &str,
+) {
+    let request = KnowledgeCreateRequest {
+        title: statement.to_owned(),
+        domain: "algebra".to_owned(),
+        tier,
+        verification_status: status,
+        statement_text: statement.to_owned(),
+        canonical_form: Some(statement.to_owned()),
+        structural_fingerprint: None,
+        payload: JsonMap::new(),
+        reproducibility: reproducibility(status),
+        verification_artifact_id: None,
+        dependencies: Vec::new(),
+        on_duplicate: DuplicatePolicy::ReturnExisting,
+    };
+    repository.create_item(&request).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -643,4 +806,305 @@ fn verified_findings_are_stored_only_with_a_matching_artifact() {
     let unbacked = verified_response("artifact-that-does-not-exist");
     let error = orchestrator.persist_findings(&unbacked).unwrap_err();
     assert_eq!(error.error_code(), "TIER_PROMOTION_ERROR");
+}
+
+// ---------------------------------------------------------------------------
+// Wave 22 orchestrator regressions (W22-O-01 .. W22-O-07)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lean_verification_shares_one_deadline_across_candidates() {
+    let log: Arc<Mutex<Vec<LeanCallRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut orchestrator = ReasoningOrchestrator::new().with_cancellable_lean_verifier(Box::new(
+        MockLeanVerifier::accepting()
+            .with_delay_ms(400)
+            .with_log(log.clone()),
+    ));
+    let mut result = operator_result_with_lean_candidates(3);
+    let artifacts = orchestrator
+        .verify_operator_result(&mut result, 1.0)
+        .unwrap();
+    assert!(!artifacts.is_empty());
+
+    let calls = log.lock().unwrap().clone();
+    assert!(
+        calls.len() >= 2,
+        "expected several Lean calls, got {calls:?}"
+    );
+    for window in calls.windows(2) {
+        assert!(
+            window[1].timeout_s < window[0].timeout_s,
+            "each candidate must receive the remaining budget, not the first one: {calls:?}"
+        );
+    }
+    assert!(
+        calls.iter().all(|call| call.timeout_s <= 1.0 + 1e-9),
+        "no candidate may exceed the orchestration's remaining budget: {calls:?}"
+    );
+    assert!(
+        result
+            .limitations()
+            .iter()
+            .any(|limitation| limitation.contains("wall-time budget exhausted")),
+        "{:?}",
+        result.limitations()
+    );
+}
+
+#[test]
+fn lean_verification_threads_cancellation_into_the_verifier() {
+    let log: Arc<Mutex<Vec<LeanCallRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let token = CancellationToken::new();
+    let mut orchestrator = ReasoningOrchestrator::new().with_cancellable_lean_verifier(Box::new(
+        MockLeanVerifier::accepting().with_log(log.clone()),
+    ));
+    let mut result = operator_result_with_lean_candidates(1);
+    orchestrator
+        .verify_operator_result_with_cancellation(&mut result, 30.0, Some(&token))
+        .unwrap();
+
+    let calls = log.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].has_token, "the token must reach the verifier");
+    assert!(!calls[0].token_cancelled);
+
+    token.cancel_with_reason("client aborted");
+    let mut result = operator_result_with_lean_candidates(1);
+    let error = orchestrator
+        .verify_operator_result_with_cancellation(&mut result, 30.0, Some(&token))
+        .unwrap_err();
+    assert!(error.is_cancelled());
+    assert_eq!(error.error_code(), "OPERATION_CANCELLED");
+}
+
+#[test]
+fn promotion_gate_rechecks_the_full_artifact_contract() {
+    let cases = [
+        (ArtifactDefect::WrongBackend, "backend="),
+        (ArtifactDefect::NonZeroExit, "exit_code=1"),
+        (ArtifactDefect::Sorry, "has_sorry=true"),
+        (ArtifactDefect::ForbiddenConstruct, "forbidden_constructs="),
+        (ArtifactDefect::UnintendedAxiom, "unintended_axioms="),
+        (ArtifactDefect::NonStandardAxiom, "non_standard_axioms="),
+        (ArtifactDefect::WrongTheoremName, "theorem_name="),
+        (
+            ArtifactDefect::WrongExpectedStatement,
+            "expected_statement=",
+        ),
+        (
+            ArtifactDefect::StatementNotMatched,
+            "statement_matched=false",
+        ),
+        (ArtifactDefect::NotVerified, "verified=false"),
+    ];
+    for (defect, expected) in cases {
+        let mut orchestrator = ReasoningOrchestrator::new().with_cancellable_lean_verifier(
+            Box::new(MockLeanVerifier::accepting().with_defect(defect)),
+        );
+        let mut result = operator_result_with_lean_candidates(1);
+        let artifacts = orchestrator
+            .verify_operator_result(&mut result, 10.0)
+            .unwrap();
+        assert_eq!(artifacts.len(), 1, "the artifact is still returned");
+        assert_ne!(
+            result.verification_status(),
+            VerificationStatus::Verified,
+            "defect {defect:?} must not promote"
+        );
+        assert!(
+            result
+                .candidates()
+                .iter()
+                .all(|candidate| candidate.verification_status != VerificationStatus::Verified),
+            "defect {defect:?} promoted a candidate"
+        );
+        assert!(
+            result.limitations().iter().any(|limitation| {
+                limitation.contains("Lean verification rejected") && limitation.contains(expected)
+            }),
+            "defect {defect:?}: {:?}",
+            result.limitations()
+        );
+    }
+}
+
+#[test]
+fn pre_verified_candidate_is_downgraded_before_lean_verification() {
+    let mut orchestrator = ReasoningOrchestrator::new()
+        .with_cancellable_lean_verifier(Box::new(MockLeanVerifier::rejecting()));
+    let mut result = operator_result_with_lean_candidates(1);
+    for candidate in result.output_mut().candidates.iter_mut() {
+        candidate.verification_status = VerificationStatus::Verified;
+    }
+    result.output_mut().verification_status = VerificationStatus::Verified;
+    orchestrator
+        .verify_operator_result(&mut result, 10.0)
+        .unwrap();
+    assert_eq!(
+        result.candidates()[0].verification_status,
+        VerificationStatus::Candidate
+    );
+    assert_eq!(
+        result.verification_status(),
+        VerificationStatus::Candidate,
+        "the aggregate label must be downgraded too"
+    );
+    assert!(
+        result
+            .limitations()
+            .iter()
+            .any(|limitation| limitation.contains("claimed VERIFIED before this Lean check")),
+        "{:?}",
+        result.limitations()
+    );
+    assert!(
+        result
+            .limitations()
+            .iter()
+            .any(|limitation| limitation.contains("Aggregate output claimed VERIFIED")),
+        "{:?}",
+        result.limitations()
+    );
+}
+
+#[test]
+fn orchestration_caps_cumulative_iterations() {
+    let mut orchestrator = ReasoningOrchestrator::new();
+    let mut request = request("x^2 - 1");
+    request.max_steps = 5;
+    request.budget.max_iterations = 1;
+    match orchestrator.orchestrate(&request) {
+        Ok(response) => {
+            assert!(response.steps.len() <= 1);
+            assert_eq!(
+                response.reproducibility.output["budget_exhausted"],
+                json!(true)
+            );
+        }
+        Err(error) => assert!(error.is_budget_exceeded(), "{error}"),
+    }
+}
+
+#[test]
+fn operator_output_bytes_are_enforced() {
+    let context = mathmind_orchestrator::OperatorContext::new().with_budget(ResourceBudget {
+        max_output_bytes: 1024,
+        ..Default::default()
+    });
+    let error = execute_operator(
+        &OperatorCall::RankReasoningPaths(RankReasoningPathsInput {
+            problem: problem(json!({"expression": "x^2 - 1"})),
+            ..Default::default()
+        }),
+        &context,
+    )
+    .unwrap_err();
+    assert!(error.is_budget_exceeded());
+    assert!(error.to_string().contains("output_bytes"), "{error}");
+}
+
+#[test]
+fn knowledge_queries_never_return_rejected_tier_hits() {
+    let mut repository = KnowledgeRepository::open_in_memory().unwrap();
+    create_knowledge_item(
+        &mut repository,
+        KnowledgeTier::CandidateKnowledge,
+        VerificationStatus::Candidate,
+        "x + 0 = x",
+    );
+    create_knowledge_item(
+        &mut repository,
+        KnowledgeTier::RejectedOrInvalidResults,
+        VerificationStatus::Refuted,
+        "x + 0 = x",
+    );
+    let orchestrator = ReasoningOrchestrator::new().with_repository(repository);
+    let hits = orchestrator.query_knowledge("x + 0 = x", 10).unwrap();
+    assert!(!hits.is_empty());
+    assert!(
+        hits.iter()
+            .all(|hit| hit.tier != "REJECTED_OR_INVALID_RESULTS")
+    );
+    assert!(
+        hits.iter()
+            .all(|hit| hit.verification_status != VerificationStatus::Refuted)
+    );
+}
+
+#[test]
+fn finding_merge_keys_distinguish_domains_and_statements() {
+    let candidate =
+        |id: &str, domain: &str, canonical: &str, expression: &str, artifact: Option<&str>| {
+            let mut metadata = JsonMap::new();
+            if let Some(artifact) = artifact {
+                metadata.insert("artifact_id".to_owned(), json!(artifact));
+            }
+            CandidateResult {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                domain: domain.to_owned(),
+                expression: expression.to_owned(),
+                canonical_form: canonical.to_owned(),
+                score: 0.5,
+                verification_status: VerificationStatus::Candidate,
+                holding_conditions: Vec::new(),
+                formalizable_lean: None,
+                metadata,
+            }
+        };
+    let step = |index: u32, candidates: Vec<CandidateResult>| OrchestrationStep {
+        step_index: index,
+        operator_name: "analyze_structure".to_owned(),
+        rationale_breakdown: Vec::new(),
+        output: OperatorOutput {
+            operation_id: format!("op-{index}"),
+            operator_name: "analyze_structure".to_owned(),
+            input_summary: String::new(),
+            candidates,
+            mathematical_explanations: Vec::new(),
+            verification_status: VerificationStatus::Candidate,
+            evidence: Vec::new(),
+            computational_cost: ComputationalCost {
+                wall_ms: 0.0,
+                cpu_ms: 0.0,
+                iterations: 1,
+                memory_peak_mb: 0.0,
+            },
+            known_limitations: Vec::new(),
+            reproducibility: reproducibility(VerificationStatus::Candidate),
+            suggested_next_operations: Vec::new(),
+        },
+    };
+    let steps = vec![
+        step(
+            0,
+            vec![candidate("a", "algebra", "x^2", "x*x", Some("artifact-a"))],
+        ),
+        step(
+            1,
+            vec![candidate("b", "geometry", "x^2", "x*x", Some("artifact-b"))],
+        ),
+        step(2, vec![candidate("c", "algebra", "x^2", "x + x - x", None)]),
+        step(
+            3,
+            vec![candidate("d", "algebra", "x^2", "x*x", Some("artifact-d"))],
+        ),
+    ];
+    let combined = combine_step_findings(&steps);
+    assert_eq!(
+        combined.candidates.len(),
+        3,
+        "different domains or statements must not merge: {:?}",
+        combined.candidates
+    );
+    let merged = combined
+        .candidates
+        .iter()
+        .find(|candidate| candidate.domain == "algebra" && candidate.expression == "x*x")
+        .unwrap();
+    assert_eq!(merged.metadata["artifact_id"], json!("artifact-a"));
+    assert_eq!(
+        merged.metadata["merged_artifact_ids"],
+        json!(["artifact-d"])
+    );
 }

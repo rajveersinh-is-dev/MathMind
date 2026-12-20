@@ -40,6 +40,19 @@ impl OrchestratorError {
         )
     }
 
+    /// The operation exceeded a non-time resource limit (`iterations`,
+    /// `output_bytes`, ...).
+    pub fn resource_budget_exceeded(resource: &str, limit: u64, used: u64) -> Self {
+        Self::Math(
+            MathMindError::budget_exceeded(
+                format!("operation exceeded its {resource} budget (limit {limit}, used {used})"),
+                resource.to_owned(),
+                Some(limit as f64),
+            )
+            .with_detail("used", used),
+        )
+    }
+
     /// The operation was cancelled through a cancellation token.
     pub fn cancelled(reason: impl Into<String>) -> Self {
         let reason = reason.into();
