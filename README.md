@@ -1,6 +1,6 @@
 # MathMind
 
-**MathMind** is a deterministic, algorithmic **Mathematical Reasoning Augmentation Engine** designed as a callable computational tool for LLMs and AI research agents (never an LLM wrapper itself). It combines eight pure symbolic/graph/matrix/numerical/formal reasoning engines (Modules A–H), eleven typed and resource-budgeted reasoning operators, an adaptive UCB1 orchestrator backed by SQLite telemetry, a strictly tiered persistent mathematical memory system, a 4-stage Lean 4 formal verification backend, an MCP 2.3.0 server, a FastAPI REST API, and a 10-view React + TypeScript web workbench. It ships as a zero-API-key MCP server and plugin for Claude Code, OpenCode, Antigravity, Cursor and Python agents.
+**MathMind** is a deterministic, algorithmic **Mathematical Reasoning Augmentation Engine** designed as a callable computational tool for LLMs and AI research agents (never an LLM wrapper itself). It combines eight pure symbolic/graph/matrix/numerical/formal reasoning engines (Modules A–H), eleven typed and resource-budgeted reasoning operators, an adaptive UCB1 orchestrator backed by SQLite telemetry, a strictly tiered persistent mathematical memory system, a 4-stage Lean 4 formal verification backend, a native Rust MCP server (with a Python fallback), a FastAPI REST API, and a 10-view React + TypeScript web workbench. It ships as a zero-API-key MCP server and plugin for Claude Code, OpenCode, Antigravity, Cursor and Python agents.
 
 ---
 
@@ -29,7 +29,8 @@
   - **Module H (`experiment.py`)**: Seeded (`PCG64`) symbolic sweeps, numerical evaluations, Monte Carlo trials, bounded exhaustive checks, and asymptotic scaling regressions ($O(1)$ to $O(2^n)$ with $R^2$).
 - **11 Reasoning Operators & Adaptive Orchestrator** (`backend/mathmind/operators/`, `backend/mathmind/orchestrator/`): 9 module wrappers plus `generate_intermediate_lemmas` and `rank_reasoning_paths`, orchestrated by `AdaptiveOrchestrator` + `LearningLayer` (real SQLite UCB1 telemetry).
 - **Persistent Knowledge & Lean 4 Verifier** (`backend/mathmind/knowledge/`, `backend/mathmind/verification/`, `lean_workspace/`): SQLite WAL-mode DB with SQL migrations, hybrid retrieval (fingerprint + feature cosine + AST Jaccard + text), dependency DAG traversal, checksummed export + Lean-reverified import, and 4-stage Lean 4.37.0 kernel audit.
-- **Interfaces & Workbench** (`backend/mathmind/api/`, `backend/mathmind/mcp/`, `examples/`, `frontend/`): FastAPI REST API (`127.0.0.1:8000`), MCP 2.3.0 server (`stdio`, `streamable-http`, `sse`; 18 tools, 4 guided prompts, 2 resources), Claude Code plugin (`.claude-plugin/`, root `.mcp.json`), OpenCode skill (`.opencode/skills/mathmind/`), agent examples (Claude Code, OpenCode, Antigravity, Python Agent, Generic MCP), and a 10-view React/TypeScript/Vite frontend (`127.0.0.1:5173`).
+- **Interfaces & Workbench** (`backend/mathmind/api/`, `backend/mathmind/mcp/`, `rust/`, `examples/`, `frontend/`): FastAPI REST API (`127.0.0.1:8000`), MCP 2.3.0 server (`stdio`, `streamable-http`, `sse`; 22 tools on the native Rust server, 18 on the Python fallback, 4 guided prompts, 2 resources), Claude Code plugin (`.claude-plugin/`, root `.mcp.json`), OpenCode skill (`.opencode/skills/mathmind/`), agent examples (Claude Code, OpenCode, Antigravity, Python Agent, Generic MCP), and a 10-view React/TypeScript/Vite frontend (`127.0.0.1:5173`).
+- **Native Rust Workspace** (`rust/`): a six-crate Cargo workspace (`mathmind-core`, `mathmind-engines`, `mathmind-orchestrator`, `mathmind-knowledge`, `mathmind-lean`, `mathmind-mcp`) implementing the stdio MCP server, Modules A–H, the 11 operators and UCB1 orchestrator, SQLite knowledge memory, and the 4-stage Lean 4 audit natively. `scripts/launch_mcp.py` prefers its release binary and falls back to the Python server.
 
 ---
 
@@ -40,6 +41,10 @@ From the repository root (`MathMind/`):
 ```powershell
 # 1. Install Python dependencies (uv-managed)
 uv sync --dev
+
+# 1b. (Optional) build the native Rust MCP server; the launcher does this
+# automatically when cargo is on PATH
+Push-Location rust; cargo build --release -p mathmind-mcp; Pop-Location
 
 # 2. Verify standalone Lean 4 workspace (with elan on PATH)
 $env:PATH = "C:\Users\davea\.elan\bin;" + $env:PATH
@@ -76,7 +81,7 @@ powershell -ExecutionPolicy Bypass -File scripts/clean_room_verify.ps1
 
 ## Agent Integration (Zero API Keys)
 
-MathMind is a first-class plugin and MCP server for AI agents. The root [`.mcp.json`](.mcp.json) launches `mathmind-mcp --transport stdio` with no external API keys; the only optional variable is `MATHMIND_LOG_LEVEL`.
+MathMind is a first-class plugin and MCP server for AI agents. The root [`.mcp.json`](.mcp.json) launches `scripts/launch_mcp.py --transport stdio` with no external API keys; the launcher prefers the native Rust release binary, builds it when cargo is available, and otherwise uses the Python server. The only optional variable is `MATHMIND_LOG_LEVEL`.
 
 | Agent | What ships | Verify |
 | :--- | :--- | :--- |
@@ -85,7 +90,7 @@ MathMind is a first-class plugin and MCP server for AI agents. The root [`.mcp.j
 | **Antigravity** | `examples/antigravity/mcp_config.json` | `uv run python examples/antigravity/verify_antigravity.py` |
 | **Python agents** | `examples/generic_mcp_client/mcp_client_demo.py`, `examples/python_agent/agent_workflow.py` | `uv run python examples/generic_mcp_client/mcp_client_demo.py` |
 
-The MCP surface is **18 tools** (11 reasoning operators plus orchestrator, knowledge, Lean 4 verification and job control), **4 guided prompts** (`investigate_problem`, `discover_and_verify_invariant`, `refute_or_repair_conjecture`, `formalize_and_verify_lean4`) and **2 read-only resources** (`mathmind://operators/catalog`, `mathmind://knowledge/tiers`). See [MCP_INTEGRATION.md](MCP_INTEGRATION.md) for per-client setup, including Cursor.
+The MCP surface is **22 tools on the native Rust server** (11 reasoning operators, 9 service tools and 2 composites: `batch_investigate`, `verify_and_store`) or **18 tools on the Python fallback** (11 reasoning operators plus orchestrator, knowledge, Lean 4 verification and job control), with the same **4 guided prompts** (`investigate_problem`, `discover_and_verify_invariant`, `refute_or_repair_conjecture`, `formalize_and_verify_lean4`) and **2 read-only resources** (`mathmind://operators/catalog`, `mathmind://knowledge/tiers`). See [MCP_INTEGRATION.md](MCP_INTEGRATION.md) for per-client setup, including Cursor.
 
 ---
 
@@ -98,7 +103,7 @@ The MCP surface is **18 tools** (11 reasoning operators plus orchestrator, knowl
 | [DEVELOPMENT.md](DEVELOPMENT.md) | Coding conventions, linting, testing, migrations, and dev scripts |
 | [MATHEMATICAL_METHODS.md](MATHEMATICAL_METHODS.md) | Algorithmic details of Modules A–H, Lemma Generator, Path Ranker, UCB1, and Lean 4 audit |
 | [API_REFERENCE.md](API_REFERENCE.md) | Complete FastAPI REST endpoints, frozen DTO contracts, and error codes |
-| [MCP_INTEGRATION.md](MCP_INTEGRATION.md) | MCP 2.3.0 server transports, 18 tools, 4 prompts, 2 resources, zero-key plugin setup, and agent client configs (Claude Code, OpenCode, Antigravity, Cursor, Python) |
+| [MCP_INTEGRATION.md](MCP_INTEGRATION.md) | MCP server transports, the Rust/Python tool surfaces, 4 prompts, 2 resources, zero-key plugin setup, and agent client configs (Claude Code, OpenCode, Antigravity, Cursor, Python) |
 | [SECURITY.md](SECURITY.md) | Level 1 AST/SymPy sandbox, Level 2 `python -I -S` sandbox, Win32 Job Objects, Lean 4 audit |
 | [BENCHMARKS.md](BENCHMARKS.md) | Benchmark methodology, non-leaking seed design, configs A/B/C, ablations (Draft — final numbers in M9) |
 | [LIMITATIONS.md](LIMITATIONS.md) | Honest host and architectural limitations (no Mathlib cache, no external LLM keys, etc.) |

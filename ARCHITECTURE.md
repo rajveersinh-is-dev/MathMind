@@ -43,6 +43,8 @@ This document describes the layered architecture, execution model, persistence d
 +-------------------------------------------------------------------------+
 ```
 
+The MCP interface has a native Rust implementation in `rust/crates/mathmind-mcp` (stdio) alongside the Python `MCPServer`; `scripts/launch_mcp.py` prefers the Rust release binary.
+
 ---
 
 ## 2. Package & Directory Layout
@@ -56,12 +58,15 @@ This document describes the layered architecture, execution model, persistence d
 | `backend/mathmind/knowledge/` | SQLite + SQLAlchemy 2.x ORM (`models.py`), WAL/FK connection hooks & idempotent SQL migrations (`db.py`, `migrations/001_initial.sql`), hybrid structural similarity (`similarity.py`), and `KnowledgeRepository` (`repository.py`). |
 | `backend/mathmind/verification/` | 4-stage Lean 4 formal verification backend (`lean_backend.py`). |
 | `backend/mathmind/api/` | FastAPI application factory (`app.py`), dependency injection (`dependencies.py`), and 8 modular routers (`routes/*.py`). |
-| `backend/mathmind/mcp/` | MCP 2.3.0 `MCPServer` (`server.py`) exposing 18 tools and 2 resources over `stdio`, `streamable-http`, and `sse`. |
+| `backend/mathmind/mcp/` | MCP 2.3.0 `MCPServer` (`server.py`) exposing 18 tools and 2 resources over `stdio`, `streamable-http`, and `sse` (Python fallback; the Rust server is stdio-only). |
+| `rust/` | Six-crate Cargo workspace implementing MathMind natively: `mathmind-core` (domain types + exact expression engine), `mathmind-engines` (Modules A–H), `mathmind-orchestrator` (11 operators, UCB1, adaptive engine), `mathmind-knowledge` (SQLite tiered memory + hybrid search), `mathmind-lean` (4-stage Lean audit), and `mathmind-mcp` (MCP stdio JSON-RPC server with 22 tools, 4 prompts, 2 resources). |
 | `lean_workspace/` | Standalone Lean 4.37.0 Lake package (`MathMindLean`) compiling against Lean core/`Init`/`Std` without network Mathlib fetches. |
 | `frontend/` | React 19 + TypeScript + Vite 6 + Vitest 3 application serving 10 views with accessible ARIA navigation and inline SVG graphs. |
 | `benchmarks/` | Non-leaking seed dataset, `public_core` and `synthetic_heldout` splits, deterministic Configs A/B/C, ablations, and runner. |
 | `demos/` | Five live end-to-end demonstrations (`demo_01`–`demo_05`) and `DemoRegistry`. |
 | `examples/` | Verified integration configs and runnable clients for OpenCode, Antigravity, Python Agent, and generic MCP `stdio`. |
+
+The `rust/` workspace is the native implementation preferred by the launcher: it mirrors the Python JSON contracts and epistemic rules but runs the engines in-process with no Python runtime. It does not replace the FastAPI/frontend stack; the Python server remains the fallback and the only HTTP/SSE transport.
 
 ---
 

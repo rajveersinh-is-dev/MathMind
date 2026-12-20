@@ -21,7 +21,13 @@ powershell -ExecutionPolicy Bypass -File scripts/dev_frontend.ps1
 ### Running the MCP Server Directly
 
 ```powershell
-# stdio transport (default; logs strictly to stderr)
+# Preferred stdio launch: Rust release binary if present, else cargo build, else Python
+uv run python scripts/launch_mcp.py --transport stdio
+
+# Inspect the resolved backend/command without starting the server
+uv run python scripts/launch_mcp.py --print-command --no-build --transport stdio
+
+# stdio transport, Python server directly (logs strictly to stderr)
 uv run mathmind-mcp --transport stdio
 
 # streamable-http transport
@@ -63,6 +69,19 @@ Push-Location frontend; npm test -- --run; Pop-Location
 - **Subprocess vs. In-Process Mode**: Production defaults to `MATHMIND_EXECUTION_MODE=subprocess`. Unit tests that exercise fast internal paths may pass `execution_mode="in_process"` where appropriate, while worker/sandbox/timeout/cancellation tests must verify real subprocess isolation.
 - **Database Isolation**: Tests should always use temporary SQLite paths (`tmp_path / "test.db"`) via `init_db` or `create_app(db_path=...)` rather than touching `data/mathmind.db`.
 - **Settings Cache**: When modifying environment variables in tests, call `mathmind.core.config.reset_settings_cache()` and `mathmind.core.reproducibility.clear_environment_probe_cache()`.
+
+### Rust Workspace Checks
+
+Run from `rust/` (the `rust-checks` CI job does exactly this on Ubuntu and Windows):
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release -p mathmind-mcp
+```
+
+The Lean-backed tests in `crates/mathmind-lean/tests/lean_verification.rs` print `skipping: Lean 4 executable not installed on host` and return early when no `lean` is on `PATH`; the pure cancellation test still runs. The `rust-checks` CI job intentionally does not install Lean, while the separate `lean-verification` job exercises the real Lean 4 toolchain.
 
 ---
 

@@ -12,6 +12,7 @@ This guide covers setting up **MathMind** from scratch on Windows (primary verif
 | **uv** | Latest | Installed at `C:\Users\davea\.local\bin\uv.exe` | Handles virtualenvs, `uv.lock`, and script entrypoints. |
 | **Node.js & npm** | Node `>=20` / npm `>=10` | Node `v26.14.0`, npm `11.21.3` | Required for `frontend/` Vite + React + TypeScript + Vitest. |
 | **Lean 4 & Lake (elan)** | `leanprover/lean4:v4.37.0` | Lean `4.37.0`, Lake `5.0.0` | Optional for basic exploration, **required** for `VERIFIED_KNOWLEDGE` proofs (`C:\Users\davea\.elan\bin`). |
+| **Rust (optional)** | stable toolchain | `cargo 1.100.1`, `rustfmt`, `clippy` | Only for `rust-checks` and the native MCP binary. `scripts/launch_mcp.py` falls back to Python when cargo or the binary is absent. |
 
 > **Mathlib Note**: MathMind's `lean_workspace/` is configured as a standalone Lean `4.37.0` package (`MathMindLean`) using Lean 4 core/`Init`/`Std` only. It does **not** require downloading or caching Mathlib.
 
@@ -34,6 +35,8 @@ Key pinned dependencies installed via `pyproject.toml` / `uv.lock`:
 Console script entrypoints installed into `.venv`:
 - `mathmind-api` -> `mathmind.api.app:main`
 - `mathmind-mcp` -> `mathmind.mcp.server:main`
+
+The shipped MCP configs launch `uv run python scripts/launch_mcp.py --transport stdio`. The launcher prefers `rust/target/release/mathmind-mcp[.exe]`, builds it with cargo when cargo is available, and otherwise uses the `mathmind-mcp` Python entrypoint, so no Rust toolchain is required for a working setup.
 
 ---
 

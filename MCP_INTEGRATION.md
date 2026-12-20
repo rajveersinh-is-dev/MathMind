@@ -1,6 +1,6 @@
 # MathMind MCP Integration Guide
 
-**MathMind** exposes a **Model Context Protocol (MCP 2.3.0)** server implemented in `backend/mathmind/mcp/server.py` using `from mcp.server.mcpserver import MCPServer`. It is a first-class, **zero-API-key** integration for AI agents: no external model provider key is required by the server, the plugin, or any example in this repository.
+**MathMind** exposes a **Model Context Protocol (MCP 2.3.0)** server in two implementations: the native Rust server at `rust/crates/mathmind-mcp` (preferred by `scripts/launch_mcp.py`; stdio only) and the Python server at `backend/mathmind/mcp/server.py` (fallback, and the only implementation serving `streamable-http`/`sse`) using `from mcp.server.mcpserver import MCPServer`. It is a first-class, **zero-API-key** integration for AI agents: no external model provider key is required by the server, the plugin, or any example in this repository.
 
 ---
 
@@ -14,7 +14,7 @@ The repository-root [`.mcp.json`](.mcp.json) is the canonical stdio configuratio
     "mathmind": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "mathmind-mcp", "--transport", "stdio"],
+      "args": ["run", "python", "scripts/launch_mcp.py", "--transport", "stdio"],
       "env": {
         "MATHMIND_LOG_LEVEL": "WARNING"
       }
@@ -23,7 +23,14 @@ The repository-root [`.mcp.json`](.mcp.json) is the canonical stdio configuratio
 }
 ```
 
-- `mathmind-mcp` is the console script declared in `pyproject.toml` (`mathmind.mcp.server:main`).
+- `scripts/launch_mcp.py` is the cross-platform launcher used by the shipped configs. It resolves the server in this order:
+  1. the native Rust release binary `rust/target/release/mathmind-mcp[.exe]` when it already exists;
+  2. the same binary after `cargo build --release -p mathmind-mcp` when `cargo` is on `PATH` (build output is captured, never written to stdout);
+  3. the Python server `python -m mathmind.mcp.server`.
+- The Rust binary is built from the Cargo workspace in `rust/` (see §2) and exposes 22 tools over stdio; the Python server exposes 18 tools and also serves HTTP/SSE.
+- `--no-build` skips the optional cargo build and `--print-command` prints the resolved backend and argv as JSON. Unknown arguments (for example `--transport stdio`) are forwarded verbatim to the server.
+- When the release binary is absent and cannot be built (no cargo, or a build failure), the launcher falls back to the Python server; cargo diagnostics go to stderr, never stdout.
+- `mathmind-mcp` is the console script declared in `pyproject.toml` (`mathmind.mcp.server:main`) and remains available for direct Python launches.
 - The only environment variable shown is optional logging. There is **no** `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, or other provider credential anywhere in the configuration.
 - `MATHMIND_API_TOKEN` exists only to authenticate **network** transports (`streamable-http`, `sse`); stdio is local trust and ignores it.
 - Run `uv sync --dev` once in the repository root so `uv run` resolves the project environment.
@@ -32,11 +39,12 @@ The repository-root [`.mcp.json`](.mcp.json) is the canonical stdio configuratio
 
 ## 2. Transports & CLI Startup
 
-Entrypoint: `mathmind-mcp` (or `python -m mathmind.mcp.server`).
+Entrypoint: `mathmind-mcp` (or `python -m mathmind.mcp.server`); `scripts/launch_mcp.py` wraps both and prefers a native Rust binary when one is available.
 
 | Transport | Command | Notes |
 | :--- | :--- | :--- |
-| **`stdio`** (default) | `uv run mathmind-mcp --transport stdio` | Logs go strictly to `stderr` so `stdout` carries clean JSON-RPC frames. |
+| **`stdio`** (default) | `uv run python scripts/launch_mcp.py --transport stdio` | Launcher: Rust release binary if present, else cargo build when available, else Python. Logs go strictly to `stderr` so `stdout` carries clean JSON-RPC frames. |
+| **`stdio`** (Python only) | `uv run mathmind-mcp --transport stdio` | Bypasses the launcher and always runs the Python server. |
 | **`streamable-http`** | `uv run mathmind-mcp --transport streamable-http --host 127.0.0.1 --port 8001` | Endpoint at `http://127.0.0.1:8001/mcp`. |
 | **`sse`** | `uv run mathmind-mcp --transport sse --host 127.0.0.1 --port 8001` | Server-Sent Events transport. |
 
@@ -46,11 +54,28 @@ Optional CLI overrides:
 
 > **Implementation Note (`mcp==2.3.0`)**: `MCPServer("mathmind", ...)` does not accept `host`/`port` in `__init__`; `server.run(transport="stdio")` takes no host/port arguments, whereas HTTP/SSE transports pass `host` and `port` directly to `server.run(...)`. On the client side, `mcp==2.3.0` uses snake_case attributes (`init_res.server_info`, `tool_res.is_error`).
 
+The native Rust binary implements `stdio` only (`--transport` accepts just `stdio`); `streamable-http` and `sse` are served by the Python server.
+
+### Native Rust workspace (`rust/`)
+
+`rust/` is a Cargo workspace (`resolver = "2"`, edition 2024, `rust-version = "1.85"`) whose `mathmind-mcp` crate implements the MCP server natively:
+
+| Crate | Responsibility |
+| :--- | :--- |
+| `mathmind-core` | Domain enums, errors, DTOs and the sandboxed exact expression engine. |
+| `mathmind-engines` | Native ports of Modules A–H (structure, representations, invariants, analogy, recursion, counterexamples, abstraction, experiments). |
+| `mathmind-orchestrator` | Problem classifier, 11 operators, UCB1 learning layer and adaptive orchestration. |
+| `mathmind-knowledge` | SQLite tiered knowledge memory, hybrid similarity search and dependency DAG. |
+| `mathmind-lean` | 4-stage Lean 4 audit: scanner, statement matching and bounded process execution. |
+| `mathmind-mcp` | MCP stdio JSON-RPC server, tool/prompt/resource registries, jobs and CLI. |
+
+Build with `cargo build --release -p mathmind-mcp` from `rust/` (or let the launcher do it). CI runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` in the `rust-checks` job.
+
 ---
 
 ## 3. Exposed MCP Surface
 
-### 18 Tools
+### Tools: 22 on the Rust server, 18 on the Python server
 
 **11 Reasoning Operators** (each also accepts `budget`, `async_mode`, `seed`):
 
@@ -68,17 +93,23 @@ Optional CLI overrides:
 | `generate_intermediate_lemmas` | Topologically ordered sub-lemmas with Lean-4-exportable skeletons. |
 | `rank_reasoning_paths` | Deterministic 1-3 step path ranking by accuracy, verification yield, cost or balance. |
 
-**Orchestrator, Knowledge, Verification & Jobs (7):**
+**Orchestrator, Knowledge, Verification, Jobs & Composites (11 on Rust / 7 on Python):**
 
 | Tool | Purpose |
 | :--- | :--- |
 | `orchestrate_reasoning` | Adaptive multi-step orchestrator with UCB1 learning telemetry. |
-| `knowledge_search` | Hybrid fingerprint + feature cosine + AST Jaccard + text retrieval. |
-| `knowledge_store` | Persist an item with strict anti-conflation tiers, dedupe and dependency edges. |
-| `knowledge_dependencies` | Ancestor/descendant dependency DAG for an item. |
 | `verify_lean` | 4-stage Lean 4 audit (comment scan, kernel, axioms, elaborated statement match). |
+| `knowledge_query` | *Rust only:* hybrid retrieval, or one item plus its dependency DAG when `item_id` is set. |
+| `knowledge_search` | Hybrid fingerprint + feature cosine + AST Jaccard + text retrieval (Python server; Python-era alias on Rust). |
+| `knowledge_dependencies` | Ancestor/descendant dependency DAG for an item (Python server; alias on Rust). |
+| `knowledge_store` | Persist an item with strict anti-conflation tiers, dedupe and dependency edges. |
+| `system_health` | *Rust only:* version, transport, tool/job/knowledge counts and Lean availability. |
+| `batch_investigate` | *Rust only:* bounded structure -> representations -> knowledge -> invariants -> conjecture -> lemmas pipeline. |
+| `verify_and_store` | *Rust only:* 4-stage Lean audit, then verified-only storage tied to the artifact id. |
 | `get_job_status` | Status, progress, result or error of an async job. |
 | `cancel_job` | Cancel a pending/running job and terminate its worker subprocess. |
+
+The Python server exposes the 11 operators plus 7 service tools (`orchestrate_reasoning`, `verify_lean`, `knowledge_search`, `knowledge_dependencies`, `knowledge_store`, `get_job_status`, `cancel_job`) = **18 tools**. The Rust server adds `knowledge_query`, `system_health`, `batch_investigate` and `verify_and_store` (9 service tools + 2 composites) = **22 tools**. Both publish the same 4 prompts and 2 resources.
 
 ### 4 Guided Prompts
 
@@ -105,8 +136,8 @@ The repository is itself a Claude Code plugin:
 | Path | Role |
 | :--- | :--- |
 | `.claude-plugin/plugin.json` | Plugin manifest (`name: mathmind`, metadata, `mcpServers: ./.mcp.json`). |
-| `.claude-plugin/skills/mathmind/SKILL.md` | Skill teaching Claude Code agents the 18 tools, 4 prompts, 2 resources, tier rules and reporting contract. |
-| `.mcp.json` | Zero-key stdio MCP server declaration. |
+| `.claude-plugin/skills/mathmind/SKILL.md` | Skill teaching Claude Code agents the MCP tool surface (22 on the Rust server, 18 on the Python fallback), 4 prompts, 2 resources, tier rules and reporting contract. |
+| `.mcp.json` | Zero-key stdio MCP server declaration (launches `scripts/launch_mcp.py`). |
 | `examples/claude_code/` | Example config, README and live verification script. |
 
 Setup:
@@ -125,7 +156,7 @@ claude --plugin-dir .
 uv run python examples/claude_code/verify_claude_code.py
 ```
 
-The verifier reads `.mcp.json`, rejects credential-shaped environment variables, spawns `mathmind.mcp.server` over stdio with a temporary database, asserts all 18 tools, 2 resources and 4 prompts, invokes every prompt template, runs operators, round-trips a knowledge item, and confirms the anti-conflation guard rejects an invalid `VERIFIED_KNOWLEDGE` promotion.
+The verifier reads `.mcp.json`, rejects credential-shaped environment variables, spawns the configured `scripts/launch_mcp.py` over stdio (Rust binary when available, otherwise the Python server) with a temporary database, requires the shared core tool surface (accepting 18 to 22 tools as the Rust surface lands), asserts 2 resources and 4 prompts, invokes every prompt template, runs operators, round-trips a knowledge item, and confirms the anti-conflation guard rejects an invalid `VERIFIED_KNOWLEDGE` promotion.
 
 ---
 
@@ -140,7 +171,7 @@ OpenCode uses the same stdio server plus a project skill at `.opencode/skills/ma
   "mcp": {
     "mathmind": {
       "type": "local",
-      "command": ["uv", "run", "python", "-m", "mathmind.mcp.server", "--transport", "stdio"],
+      "command": ["uv", "run", "python", "scripts/launch_mcp.py", "--transport", "stdio"],
       "enabled": true,
       "environment": { "MATHMIND_LOG_LEVEL": "WARNING" }
     }
@@ -188,7 +219,7 @@ uv run python examples/antigravity/verify_antigravity.py
 Two patterns are available:
 
 - **REST agent** (`examples/python_agent/agent_workflow.py`): uses `httpx`/`FastAPI TestClient` against the API for structure analysis, invariants, conjecture attack, Lean verification and knowledge storage.
-- **MCP agent** (`examples/generic_mcp_client/mcp_client_demo.py`): a standalone `mcp.ClientSession` + `stdio_client` demo that lists all 18 tools and 2 resources, reads both resources, and invokes operators plus Lean verification.
+- **MCP agent** (`examples/generic_mcp_client/mcp_client_demo.py`): a standalone `mcp.ClientSession` + `stdio_client` demo that lists the tools (18 on the Python surface, up to 22 on Rust) and 2 resources, reads both resources, and invokes operators plus Lean verification.
 
 ```powershell
 uv run python examples/python_agent/agent_workflow.py
@@ -217,7 +248,7 @@ async def main() -> None:
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
 
-            tools = await session.list_tools()          # 18 tools
+            tools = await session.list_tools()          # 18 (Python) / up to 22 (Rust)
             prompts = await session.list_prompts()      # 4 guided prompts
             resources = await session.list_resources()  # 2 read-only resources
 
