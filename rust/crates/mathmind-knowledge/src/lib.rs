@@ -1,0 +1,45 @@
+//! MathMind knowledge layer.
+//!
+//! Persistent, tiered knowledge memory backed by SQLite (`rusqlite`, bundled
+//! engine) with strict anti-conflation between the four epistemic tiers,
+//! race-safe deduplication/versioning, cycle-guarded dependency DAG traversal,
+//! hybrid structural/feature/token/text search, checksummed export/import, and
+//! CRUD for verification artifacts, experiments, operator executions, and
+//! asynchronous jobs.
+//!
+//! This crate is the Rust port of `backend/mathmind/knowledge/`:
+//!
+//! - [`db`] mirrors `db.py` (pragmas, migrations, dedup index, orphan recovery);
+//! - [`similarity`] mirrors `similarity.py`;
+//! - [`repository`] mirrors `repository.py`;
+//! - [`dto`] adds the knowledge-local DTOs from `mathmind.core.schemas`.
+
+mod ids;
+
+pub mod canonical;
+pub mod db;
+pub mod dto;
+pub mod error;
+pub mod repository;
+pub mod similarity;
+pub mod time;
+
+pub use db::{
+    ReconcileReport, apply_migrations, configure_connection, ensure_job_owner_columns,
+    ensure_knowledge_dedup_index, init_db, init_in_memory_db, open_database, open_in_memory,
+    reconcile_orphaned_jobs, reconcile_orphaned_jobs_report,
+};
+pub use dto::{
+    ExperimentRecordDTO, FeatureMap, JobStatus, JobStatusResponse, KnowledgeDependencyEdge,
+    KnowledgeExportBundle, KnowledgeGraphResponse, KnowledgeImportResponse, KnowledgeSearchMatch,
+    KnowledgeSearchRequest, KnowledgeSearchResponse, NewExperiment, NewOperatorExecution,
+    OperatorExecutionDTO,
+};
+pub use error::{KnowledgeError, Result};
+pub use repository::{
+    KnowledgeRepository, LeanVerifier, compute_bundle_checksum, statement_matches_claim,
+};
+pub use similarity::{
+    HybridScoreInput, compute_hybrid_score, compute_structural_fingerprint, cosine_similarity,
+    extract_ast_tokens, extract_feature_vector, jaccard_similarity, text_similarity,
+};
