@@ -212,3 +212,15 @@ Per-configuration failure totals: A = 37, B = 25, C = 0, `C_no_module_b` = 0,
 uv run python -m benchmarks.runner --datasets public_core synthetic_heldout --configs A B C --include-ablations --seed 20261215 --output benchmarks/results/latest_report.json
 uv run pytest tests/e2e/test_demos_and_benchmarks_e2e.py -v
 ```
+
+---
+
+## 7. Native Rust MCP Server Benchmarks
+
+The suite above measures mathematical reasoning quality. The native Rust MCP server is measured separately in [`benchmarks/RUST_BENCHMARK_REPORT.md`](benchmarks/RUST_BENCHMARK_REPORT.md), rendered by `benchmarks/run_rust_comparison.py` from the raw samples in `benchmarks/results/rust_vs_python_benchmark.json`. Headline measured figures (single host, Windows 11, i5-11260H):
+
+- **Cold-start handshake** (20 fresh process+DB runs per stack): Rust median `initialize` 36.01 ms vs Python 2343.42 ms - a 65.08x median speed-up (tools/list: 62.93x).
+- **Per-operator latency**: Rust median 1.53 ms vs Python 67.26 ms - a 43.87x aggregate median speed-up (p95: 48.70x), 271.03 vs 3.91 successful calls/s.
+- **Capability isolation**: Rust 31/32 checks, Python 32/32; negative controls 8/8 and service checks 5/5 on both. The one Rust miss is `experiment.predicate` (5 tool errors), documented in the report rather than hidden.
+
+These are single-host wall-clock samples and will move between runs; the linked report is the source of truth and keeps the raw JSON samples.

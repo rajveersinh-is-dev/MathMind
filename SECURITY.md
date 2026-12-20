@@ -84,6 +84,14 @@ Lean source is **untrusted code, not data**. The verifier applies:
 
 **Residual limits**: statement matching still compares normalized pretty-printed text (core syntax first, with a notation-enabled fallback) rather than elaborated `Expr` equality; the lexical filter is a deny-list over Lean syntax and is defence-in-depth, not a proof that a source cannot execute code. Mathlib is installed, and only the pure mathematical roots `Mathlib.Data`/`Algebra`/`NumberTheory`/`Logic` are accepted as direct imports (`Mathlib.Tactic`/`Meta` remain rejected). That import policy is a **lexical filter over the source's `import` lines, not a tactic-closure boundary**: permitted Mathlib modules can transitively provide tactics (`omega`, `decide +native`, `native_decide`), so blocking `Mathlib.Tactic` does not by itself prevent tactic use. The named enforcement boundary is the Stage-1 deny-list (which rejects `native_decide`, `set_option`, `Lean.ofReduceBool` and the other listed constructs) together with the axiom audit against `{propext, Classical.choice, Quot.sound}`; the import filter only limits which modules the source may name directly.
 
+### 4.1 Native Rust Lean backend (`rust/crates/mathmind-lean`) - memory containment gap
+
+The native Rust MCP server runs the same 4-stage Lean audit, but its containment is **weaker than the Python backend described above**, and this is deliberate to document rather than hide:
+
+- **Implemented:** a request-level wall timeout, process-tree termination (`taskkill /T /F` on Windows, `SIGKILL` to the process group on Unix), concurrent pipe draining with a byte cap on captured output, bounded concurrency (`MATHMIND_MAX_CONCURRENT_LEAN`, default 4) and cooperative cancellation polled during the run.
+- **Not implemented:** memory containment. The `max_memory_mb` budget field is never read by `mathmind-lean`, and no Win32 Job Object, cgroup or `rlimit` is applied to the Lean child process. A runaway Lean elaboration can therefore consume host memory until the wall timeout fires. This is tracked as **W22-L-03** in `docs/reviews/wave22_s_plus_audit.md`.
+- **Why:** the Rust workspace forbids `unsafe`, so a Win32 Job Object cannot be created directly from Rust; closing the gap needs a helper crate or an external supervisor. Until that lands, run the Rust server under an OS-level memory limit (container/cgroup, or a Job Object wrapper) when processing untrusted Lean source, and prefer the Python backend where the 2048 MB Job Object containment is required.
+
 ---
 
 ## 5. Epistemic Integrity & Knowledge Import (`knowledge/repository.py`)
