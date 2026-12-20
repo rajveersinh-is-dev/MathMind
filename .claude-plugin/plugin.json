@@ -1,12 +1,13 @@
 {
   "name": "mathmind",
   "version": "0.1.0",
-  "description": "Zero-API-key mathematical reasoning, Lean 4 verification, and persistent knowledge memory for AI agents. Bundles the MathMind MCP server (18 tools, 4 guided prompts, 2 resources) and a companion skill.",
+  "description": "Zero-API-key mathematical reasoning, Lean 4 verification, and persistent knowledge memory for AI agents. Bundles the MathMind MCP server (23 tools on the native Rust server, 18 on the Python fallback; 4 guided prompts, 2 resources) and a companion skill.",
   "author": {
     "name": "MathMind contributors"
   },
   "repository": "https://github.com/rajveersinh-is-dev/MathMind",
   "license": "MIT",
+  "icon": "./.claude-plugin/icon.svg",
   "keywords": [
     "mathematics",
     "mcp",

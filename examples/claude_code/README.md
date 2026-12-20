@@ -19,9 +19,13 @@ script for MathMind's **zero-API-key** MCP server.
 ### Option A - project MCP config (simplest)
 
 1. Keep `.mcp.json` in the project root (it already ships there). It launches
-   `uv run python scripts/launch_mcp.py --transport stdio`, which prefers the
-   Rust release binary (22 tools, built from the `rust/` workspace), builds it
-   when cargo is available, and otherwise uses the Python server (18 tools).
+   `uv run python scripts/launch_mcp.py --no-build --transport stdio`: the
+   launcher uses `rust/target/release/mathmind-mcp[.exe]` (23 tools) when a
+   prebuilt release binary exists and otherwise falls back to the Python server
+   (18 tools) - it never starts a cold cargo build during the MCP handshake.
+   To use the Rust backend, build it explicitly once first:
+   `cargo build --release -p mathmind-mcp` from `rust/` (or install a release
+   binary with `scripts/install.ps1` / `scripts/install.sh`).
 2. Start Claude Code in the MathMind repository root so `uv run` can find
    `pyproject.toml`.
 3. Approve the `mathmind` server when Claude Code prompts, or run `/mcp` and
@@ -61,6 +65,7 @@ can still find its repository root:
         "C:/path/to/MathMind",
         "python",
         "C:/path/to/MathMind/scripts/launch_mcp.py",
+        "--no-build",
         "--transport",
         "stdio"
       ]
@@ -71,8 +76,8 @@ can still find its repository root:
 
 ## What the agent gets
 
-- **The MCP tool surface**: 22 tools on the native Rust server (11 reasoning
-  operators, 9 service tools and 2 composites) or 18 on the Python fallback
+- **The MCP tool surface**: 23 tools on the native Rust server (11 reasoning
+  operators, 9 service tools and 3 composites, including `batch_verify_lean`) or 18 on the Python fallback
   (11 reasoning operators, orchestrator, knowledge search/store/dependencies,
   Lean 4 verification and async job control).
 - **2 MCP resources**: `mathmind://operators/catalog` and
@@ -91,7 +96,8 @@ uv run python examples/claude_code/verify_claude_code.py
 
 The script checks the root `.mcp.json` (stdio transport, launcher entry, no
 credential-shaped environment variables), spawns `scripts/launch_mcp.py` over
-stdio, requires the shared core tool surface (accepting 18 to 22 tools), asserts
+stdio, requires the shared core tool surface (exactly 23 tools on Rust or 18 on
+the Python fallback), asserts
 2 resources and 4 prompts, invokes every prompt template, runs operators,
 round-trips a knowledge item, and confirms the anti-conflation guard rejects an
 invalid `VERIFIED_KNOWLEDGE` promotion.

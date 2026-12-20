@@ -7,8 +7,7 @@
         "run",
         "python",
         "scripts/launch_mcp.py",
-        "--build-timeout",
-        "20",
+        "--no-build",
         "--transport",
         "stdio"
       ],

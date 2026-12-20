@@ -1,6 +1,6 @@
 ---
 name: mathmind
-description: Use when a task needs rigorous computation instead of prose guessing - symbolic structure analysis, representation search, invariant discovery, conjecture testing, abstraction refinement, Lean 4 verification, reasoning-path ranking, or persistent mathematical knowledge memory. Connects to the zero-API-key MathMind MCP server (22 tools on the native Rust server, 18 on the Python fallback; 4 guided prompts, 2 resources).
+description: Use when a task needs rigorous computation instead of prose guessing - symbolic structure analysis, representation search, invariant discovery, conjecture testing, abstraction refinement, Lean 4 verification, reasoning-path ranking, or persistent mathematical knowledge memory. Connects to the zero-API-key MathMind MCP server (23 tools on the native Rust server, 18 on the Python fallback; 4 guided prompts, 2 resources).
 version: 0.1.0
 ---
 
@@ -15,11 +15,14 @@ tool and quote its JSON.
 ## Connection
 
 - MCP server name: `mathmind` (stdio, configured by the plugin's `.mcp.json`).
-- Launch command: `uv run python scripts/launch_mcp.py --transport stdio` from
-  the MathMind repository root. The launcher prefers
-  `rust/target/release/mathmind-mcp[.exe]` (the 22-tool Rust server), builds it
-  with cargo when available, and otherwise falls back to
-  `python -m mathmind.mcp.server` (the 18-tool Python server).
+- Launch command: `uv run python scripts/launch_mcp.py --no-build --transport stdio` from
+  the MathMind repository root. The launcher uses
+  `rust/target/release/mathmind-mcp[.exe]` (the 23-tool Rust server) when it already
+  exists and otherwise falls back to `python -m mathmind.mcp.server` (the 18-tool
+  Python server). The shipped configs pass `--no-build`, which guarantees no
+  cold cargo build during the handshake, so build the Rust server explicitly first with
+  `cargo build --release -p mathmind-mcp` from `rust/` (or install a release binary
+  with `scripts/install.ps1` / `scripts/install.sh`).
   `uv run mathmind-mcp --transport stdio` starts the Python server directly.
   The Rust binary implements `stdio` only; use the Python server for
   `streamable-http` or `sse`.
@@ -56,12 +59,19 @@ tool and quote its JSON.
 
 The surface depends on which backend the launcher starts:
 
-- **Native Rust server** (`rust/crates/mathmind-mcp`, preferred): **22 MCP tools** - 11 reasoning operators, 9 service tools and 2 composites (`batch_investigate`, `verify_and_store`).
-- **Python fallback** (`python -m mathmind.mcp.server`): **18 MCP tools** - 11 reasoning operators and 7 service tools. It has no `knowledge_query`, `system_health`, `batch_investigate` or `verify_and_store`; use `knowledge_search` and `knowledge_dependencies` for knowledge retrieval.
+- **Native Rust server** (`rust/crates/mathmind-mcp`, preferred): **23 MCP tools** - 11 reasoning operators, 9 service tools and 3 composites (`batch_investigate`, `verify_and_store`, `batch_verify_lean`).
+- **Python fallback** (`python -m mathmind.mcp.server`): **18 MCP tools** - 11 reasoning operators and 7 service tools. It has no `knowledge_query`, `system_health`, `batch_investigate`, `verify_and_store` or `batch_verify_lean`; use `knowledge_search` and `knowledge_dependencies` for knowledge retrieval.
 
 Both expose the same 4 guided prompts and 2 read-only resources. All 11
 operator tools accept optional `budget` (`ResourceBudget`), `async_mode`
 (`bool`) and `seed` (`int`, default `20261215`).
+
+Every tool also accepts an optional `verbosity` field: `full` (default) keeps
+the complete JSON payload, while `verbosity: "minimal"` trims it to the
+decision-relevant fields (status, ids, evidence/witness, suggested next
+operations). Start the server with `--compact` to make `minimal` the default
+for the session - useful in long agent loops where explanation arrays dominate
+the context.
 
 | Tool | Use it for | Important inputs |
 | :--- | :--- | :--- |
@@ -85,6 +95,7 @@ operator tools accept optional `budget` (`ResourceBudget`), `async_mode`
 | `system_health` | Rust server: version, transport, tool/job/knowledge counts and Lean availability | none |
 | `batch_investigate` | Rust server: bounded structure -> representations -> knowledge -> invariants -> conjecture -> lemmas pipeline | `problem`, `depth`, `include_knowledge`, `budget`, `seed` |
 | `verify_and_store` | Rust server: 4-stage Lean audit, then store only when it fully passes | `lean_source`, `theorem_name`, `expected_statement`, `title`, `domain`, `knowledge_item_id`, `timeout_s` |
+| `batch_verify_lean` | Rust server: verify several Lean 4 snippets in one bounded call, returning one 4-stage artifact per item | Lean verify requests (see `mathmind-mcp schema`), `timeout_s` |
 | `get_job_status` | Status, progress, result or error of an async job | `job_id` |
 | `cancel_job` | Cancel a pending/running job and terminate its worker | `job_id` |
 
@@ -146,9 +157,9 @@ When you summarize a MathMind call for the user, include:
 
 - **Tool missing**: confirm the `mathmind` MCP server is approved and running;
   it is stdio, so there is no URL or port to configure. The Python fallback has
-  no `knowledge_query`, `system_health`, `batch_investigate` or
-  `verify_and_store`; use `knowledge_search`/`knowledge_dependencies`, or build
-  the Rust server.
+  no `knowledge_query`, `system_health`, `batch_investigate`, `verify_and_store`
+  or `batch_verify_lean`; use `knowledge_search`/`knowledge_dependencies`, or
+  build the Rust server.
 - **Structured `ToolError`**: the JSON payload contains `error_type`,
   `error_code`, `http_status`, `detail` and `details`. Fix the input rather
   than retrying unchanged.

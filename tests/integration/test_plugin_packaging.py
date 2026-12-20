@@ -20,6 +20,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER_PATH = REPO_ROOT / "scripts" / "launch_mcp.py"
 CLAUDE_SKILL = REPO_ROOT / ".claude-plugin" / "skills" / "mathmind" / "SKILL.md"
+CLAUDE_PLUGIN_ICON = REPO_ROOT / ".claude-plugin" / "icon.svg"
 OPENCODE_SKILL = REPO_ROOT / ".opencode" / "skills" / "mathmind" / "SKILL.md"
 PROMPT_NAMES = (
     "discover_and_verify_invariant",
@@ -42,6 +43,10 @@ def _assert_launcher_entry(entry: dict) -> None:
     assert entry["command"] == "uv", entry
     assert entry["args"][:1] == ["run"], entry
     assert any(arg.endswith("launch_mcp.py") for arg in entry["args"]), entry
+    # Shipped configs must never trigger a cold cargo build during the MCP
+    # handshake: the launcher uses a prebuilt release binary if present and
+    # otherwise falls back to the Python server.
+    assert "--no-build" in entry["args"], entry
     transport_idx = entry["args"].index("--transport")
     assert entry["args"][transport_idx + 1] == "stdio", entry
     env = entry.get("env") or {}
@@ -70,6 +75,9 @@ def test_claude_plugin_manifest_points_at_config_and_skills() -> None:
     plugin = _load_json(REPO_ROOT / ".claude-plugin" / "plugin.json")
     assert plugin["name"] == "mathmind"
     assert plugin["mcpServers"] == "./.mcp.json"
+    assert plugin["icon"] == "./.claude-plugin/icon.svg"
+    assert CLAUDE_PLUGIN_ICON.is_file()
+    assert CLAUDE_PLUGIN_ICON.read_text(encoding="utf-8").lstrip().startswith("<svg")
     assert "./.claude-plugin/skills" in plugin["skills"]
     for relative in plugin["skills"]:
         assert (REPO_ROOT / relative).is_dir(), relative
@@ -82,9 +90,13 @@ def test_skills_document_the_launcher_and_full_mcp_surface() -> None:
         assert "launch_mcp.py" in text, skill
         assert "mathmind.mcp.server" in text, skill
         assert "mathmind-mcp" in text, skill
-        # 22 tools on the native Rust server, 18 on the Python fallback.
+        # 23 tools on the native Rust server, 18 on the Python fallback.
         counts = set(re.findall(r"(\d+) MCP tools", text))
-        assert counts == {"18", "22"}, (skill, counts)
+        assert counts == {"18", "23"}, (skill, counts)
+        # The Rust-only batch verifier and the output-verbosity knob must stay
+        # documented in both skills.
+        assert "batch_verify_lean" in text, skill
+        assert "verbosity" in text, skill
         for prompt in PROMPT_NAMES:
             assert f"`{prompt}`" in text, (skill, prompt)
 
