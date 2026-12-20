@@ -1,0 +1,15 @@
+[package]
+name = "mathmind-lean"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lean 4 verification backend for MathMind"
+
+[dependencies]
+mathmind-core = { path = "../mathmind-core" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

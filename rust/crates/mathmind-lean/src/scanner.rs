@@ -1,0 +1,982 @@
+//! Stage-1 lexical audit of untrusted Lean source.
+//!
+//! Port of the comment/raw-string/guillemet-aware scanner in
+//! `backend/mathmind/verification/lean_backend.py`. The submitted source is
+//! masked (comments removed, literal contents blanked) and then searched for
+//! execution-capable or unsound constructs, unauthorized imports and
+//! parser/pretty-printer attribute registrations.
+
+use std::collections::BTreeSet;
+
+/// Axioms that the Lean kernel itself is allowed to depend on.
+pub const ALLOWED_STANDARD_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
+
+/// Import roots always accepted in submitted source.
+pub const ALLOWED_IMPORT_ROOTS: &[&str] = &["Init", "Std", "MathMindLean"];
+
+/// Mathlib module prefixes accepted when Mathlib is available in the workspace.
+///
+/// `Mathlib.Tactic` and everything metaprogramming-related stays blocked: it
+/// would let submitted source install tactics, macros and elaborators.
+pub const ALLOWED_MATHLIB_MODULE_PREFIXES: &[&str] = &[
+    "Mathlib.Data",
+    "Mathlib.Algebra",
+    "Mathlib.NumberTheory",
+    "Mathlib.Logic",
+];
+
+/// Execution-capable, metaprogramming and unsound declaration keywords.
+pub const FORBIDDEN_KEYWORDS: &[&str] = &[
+    "#eval",
+    "#reduce",
+    "#check",
+    "#print",
+    "#compile",
+    "sorry",
+    "sorryAx",
+    "admit",
+    "axiom",
+    "constant",
+    "unsafe",
+    "unsafeCast",
+    "lcProof",
+    "set_option",
+    "debug.skipKernelTC",
+    "partial",
+    "opaque",
+    "native_decide",
+    "bv_decide",
+    "notation",
+    "notation3",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "macro",
+    "macro_rules",
+    "elab",
+    "elab_rules",
+    "syntax",
+    "declare_syntax_cat",
+    "local",
+    "scoped",
+    "run_cmd",
+    "run_tac",
+    "initialize",
+    "builtin_initialize",
+    "addDecl",
+];
+
+/// Fully-qualified identifiers that can bypass the kernel or the compiler.
+pub const FORBIDDEN_DOTTED_IDENTIFIERS: &[&str] =
+    &["Lean.ofReduceBool", "Lean.trustCompiler", "Lean.addDecl"];
+
+/// Result of the Stage-1 scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanResult {
+    /// Whether a `sorry`/`sorryAx`/`admit` construct was found.
+    pub has_sorry: bool,
+    /// Every forbidden construct or unauthorized import, in detection order.
+    pub forbidden: Vec<String>,
+}
+
+impl ScanResult {
+    /// Whether the source passed the Stage-1 audit.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.forbidden.is_empty()
+    }
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '\''
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Exclusive end of a raw string starting at `chars[i] == 'r'`, if any.
+///
+/// Lean raw strings are `r##...#"..."#...##` with matching hash counts; the `r`
+/// must start a token rather than continue an identifier.
+pub(crate) fn raw_string_end(chars: &[char], i: usize) -> Option<usize> {
+    if chars.get(i) != Some(&'r') {
+        return None;
+    }
+    if i > 0 && is_ident_char(chars[i - 1]) {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut hashes = 0;
+    while j < chars.len() && chars[j] == '#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= chars.len() || chars[j] != '"' {
+        return None;
+    }
+    let mut k = j + 1;
+    while k < chars.len() {
+        if chars[k] == '"' {
+            let closed = (1..=hashes).all(|h| chars.get(k + h) == Some(&'#'));
+            if closed {
+                return Some(k + hashes + 1);
+            }
+        }
+        k += 1;
+    }
+    // Unterminated raw string: consume the rest, matching the Python scanner.
+    Some(chars.len())
+}
+
+/// Strip nested `/- ... -/` block comments and `-- ...` line comments.
+///
+/// Strings (plain and raw), character literals and quoted identifiers
+/// (`«...»`) are respected: comment markers inside them never open or close a
+/// comment.
+#[must_use]
+pub fn strip_lean_comments(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    let mut in_string = false;
+    let mut in_guillemet = false;
+
+    while i < n {
+        let ch = chars[i];
+        let nxt = chars.get(i + 1).copied();
+
+        if block_depth > 0 {
+            if ch == '/' && nxt == Some('-') {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if ch == '-' && nxt == Some('/') {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 {
+                    out.push(' ');
+                }
+                continue;
+            }
+            if ch == '\n' {
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_string {
+            out.push(ch);
+            if ch == '\\' && i + 1 < n {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_guillemet {
+            out.push(ch);
+            if ch == '»' {
+                in_guillemet = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(end) = raw_string_end(&chars, i) {
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+            }
+            '«' => {
+                in_guillemet = true;
+                out.push(ch);
+            }
+            '\'' => {
+                // Character literal, but not an identifier prime such as `foo'`.
+                if nxt == Some('\\') {
+                    let mut j = i + 2;
+                    while j < n && chars[j] != '\'' {
+                        j += 1;
+                    }
+                    if j < n {
+                        out.extend(&chars[i..=j]);
+                        i = j + 1;
+                        continue;
+                    }
+                } else if nxt.is_some() && i + 2 < n && chars[i + 2] == '\'' {
+                    out.extend(&chars[i..i + 3]);
+                    i += 3;
+                    continue;
+                }
+                out.push(ch);
+            }
+            '/' if nxt == Some('-') => {
+                block_depth = 1;
+                i += 2;
+                continue;
+            }
+            '-' if nxt == Some('-') => {
+                while i < n && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            _ => out.push(ch),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Blank the contents of strings, raw strings and quoted identifiers.
+///
+/// Structure (quotes, newlines) is preserved so line-oriented checks still
+/// work, while text inside literals can never trigger the deny-list.
+#[must_use]
+pub fn mask_lean_literals(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut in_guillemet = false;
+
+    while i < n {
+        let ch = chars[i];
+        let nxt = chars.get(i + 1).copied();
+
+        if in_string {
+            if ch == '\\' && i + 1 < n {
+                out.push_str("  ");
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+                out.push(ch);
+            } else {
+                out.push(if ch == '\n' { '\n' } else { ' ' });
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_guillemet {
+            if ch == '»' {
+                in_guillemet = false;
+                out.push(ch);
+            } else {
+                out.push(if ch == '\n' { '\n' } else { ' ' });
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(end) = raw_string_end(&chars, i) {
+            for &c in &chars[i..end] {
+                out.push(if c == '\n' { '\n' } else { ' ' });
+            }
+            i = end;
+            continue;
+        }
+
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+            }
+            '«' => {
+                in_guillemet = true;
+                out.push(ch);
+            }
+            '\'' => {
+                if nxt == Some('\\') {
+                    let mut j = i + 2;
+                    while j < n && chars[j] != '\'' {
+                        j += 1;
+                    }
+                    if j < n {
+                        out.extend(std::iter::repeat_n(' ', j + 1 - i));
+                        i = j + 1;
+                        continue;
+                    }
+                } else if nxt.is_some() && i + 2 < n && chars[i + 2] == '\'' {
+                    out.push_str("   ");
+                    i += 3;
+                    continue;
+                }
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Find a keyword with the boundary rules of the Python audit.
+///
+/// Left boundary: not `[A-Za-z0-9_]`; right boundary: not `[A-Za-z0-9_']`.
+fn contains_keyword(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack.get(start..).and_then(|s| s.find(needle)) {
+        let idx = start + pos;
+        let before_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word_char(c));
+        let after = idx + needle.len();
+        let after_ok = haystack[after..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+        if start >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Skip whitespace characters starting at `index`.
+fn skip_whitespace(chars: &[char], mut index: usize) -> usize {
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    index
+}
+
+/// Exclusive end of a whole-word occurrence of `word` at `index`, if any.
+///
+/// Left boundary: not `[A-Za-z0-9_]`; right boundary: not an identifier char
+/// (so `native` does not match inside `native_decide`).
+fn word_end_at(chars: &[char], index: usize, word: &str) -> Option<usize> {
+    let word: Vec<char> = word.chars().collect();
+    if chars.get(index..index + word.len()) != Some(word.as_slice()) {
+        return None;
+    }
+    let before_ok = index == 0 || !is_word_char(chars[index - 1]);
+    let end = index + word.len();
+    let after_ok = chars.get(end).is_none_or(|c| !is_ident_char(*c));
+    (before_ok && after_ok).then_some(end)
+}
+
+/// Whether `text` contains `first middle last` with arbitrary whitespace
+/// between the tokens and identifier boundaries around the word tokens.
+///
+/// Used for constructs that only bypass the kernel in combination, such as
+/// `decide +native` and `native := true`.
+fn contains_token_sequence(text: &str, first: &str, middle: &str, last: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let middle: Vec<char> = middle.chars().collect();
+    (0..chars.len()).any(|index| {
+        let Some(after_first) = word_end_at(&chars, index, first) else {
+            return false;
+        };
+        let middle_start = skip_whitespace(&chars, after_first);
+        if chars.get(middle_start..middle_start + middle.len()) != Some(middle.as_slice()) {
+            return false;
+        }
+        let last_start = skip_whitespace(&chars, middle_start + middle.len());
+        word_end_at(&chars, last_start, last).is_some()
+    })
+}
+
+/// Hash commands, tolerating arbitrary whitespace between `#` and the name.
+fn hash_command_tags(text: &str) -> Vec<String> {
+    const COMMANDS: &[&str] = &["eval", "reduce", "check", "print", "compile"];
+    let mut tags = Vec::new();
+    for (idx, _) in text.match_indices('#') {
+        let before_ok = text[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word_char(c));
+        if !before_ok {
+            continue;
+        }
+        let rest = &text[idx + 1..];
+        let trimmed = rest.trim_start();
+        for command in COMMANDS {
+            if let Some(after) = trimmed.strip_prefix(command) {
+                let after_ok = after.chars().next().is_none_or(|c| !is_ident_char(c));
+                if after_ok {
+                    tags.push(format!("#{command}"));
+                }
+                break;
+            }
+        }
+    }
+    tags
+}
+
+fn tokenize_word(content: &str) -> Vec<&str> {
+    content
+        .split(|c: char| !is_word_char(c))
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// Attribute tags that could install parsers, pretty-printers or elaborators.
+fn attribute_tags(text: &str) -> Vec<&'static str> {
+    let mut tags = Vec::new();
+    let mut open = 0;
+    while let Some(start) = text[open..].find('[') {
+        let start = open + start;
+        let Some(end_rel) = text[start + 1..].find(']') else {
+            break;
+        };
+        let content = &text[start + 1..start + 1 + end_rel];
+        for token in tokenize_word(content) {
+            if token == "app_unexpander" && !tags.contains(&"app_unexpander") {
+                tags.push("app_unexpander");
+            }
+            if token == "delab" && !tags.contains(&"delab") {
+                tags.push("delab");
+            }
+            if token.starts_with("pp_") && !tags.contains(&"pp_attribute") {
+                tags.push("pp_attribute");
+            }
+            if matches!(
+                token,
+                "command_elab" | "term_elab" | "tactic_elab" | "macro_elab"
+            ) && !tags.contains(&"elab_attribute")
+            {
+                tags.push("elab_attribute");
+            }
+            if token.ends_with("parser") && !tags.contains(&"parser_attribute") {
+                tags.push("parser_attribute");
+            }
+            if token.ends_with("formatter") && !tags.contains(&"formatter_attribute") {
+                tags.push("formatter_attribute");
+            }
+            if token.ends_with("parenthesizer") && !tags.contains(&"parenthesizer_attribute") {
+                tags.push("parenthesizer_attribute");
+            }
+        }
+        open = start + 1 + end_rel + 1;
+    }
+    tags
+}
+
+/// Collect every imported module name, across newlines, in source order.
+///
+/// Runs on comment-stripped but *unmasked* text so it can only over-approximate
+/// the import set, never miss a real import.
+#[must_use]
+pub fn extract_import_modules(lean_source: &str) -> Vec<String> {
+    let stripped = strip_lean_comments(lean_source);
+    let flattened = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut modules = Vec::new();
+    for (idx, _) in flattened.match_indices("import") {
+        let before_ok = flattened[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '.')));
+        if !before_ok {
+            continue;
+        }
+        let after = &flattened[idx + "import".len()..];
+        if after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '\''))
+        {
+            continue; // `important` or similar: `import` is not a whole keyword
+        }
+        let rest = after.trim_start();
+        let module: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '.'))
+            .collect();
+        let module = module.trim_end_matches('.').to_owned();
+        let module = if module.is_empty() {
+            "<unparseable>".to_owned()
+        } else {
+            module
+        };
+        if !modules.contains(&module) {
+            modules.push(module);
+        }
+    }
+    modules
+}
+
+/// Whether `module_name` is an accepted import for submitted source.
+///
+/// `Init`/`Std`/`MathMindLean` are always accepted. A small allowlist of purely
+/// mathematical Mathlib modules is accepted only when Mathlib is really
+/// available in the Lean workspace.
+#[must_use]
+pub fn is_allowed_import(module_name: &str, mathlib_available: bool) -> bool {
+    if module_name == "<unparseable>" {
+        return false;
+    }
+    let root = module_name.split('.').next().unwrap_or(module_name);
+    if ALLOWED_IMPORT_ROOTS.contains(&root) {
+        return true;
+    }
+    if root != "Mathlib" || !mathlib_available {
+        return false;
+    }
+    ALLOWED_MATHLIB_MODULE_PREFIXES
+        .iter()
+        .any(|prefix| module_name == *prefix || module_name.starts_with(&format!("{prefix}.")))
+}
+
+/// Stage-1 scan using Mathlib availability probed from the environment.
+#[must_use]
+pub fn scan_forbidden_constructs(lean_source: &str) -> ScanResult {
+    let mathlib_available = crate::verify::env_workspace_has_mathlib();
+    scan_forbidden_constructs_with_mathlib(lean_source, mathlib_available)
+}
+
+/// Stage-1 scan with an explicit Mathlib-availability fact.
+#[must_use]
+pub fn scan_forbidden_constructs_with_mathlib(
+    lean_source: &str,
+    mathlib_available: bool,
+) -> ScanResult {
+    let masked = mask_lean_literals(&strip_lean_comments(lean_source));
+    let mut forbidden: Vec<String> = Vec::new();
+
+    for keyword in FORBIDDEN_KEYWORDS {
+        if contains_keyword(&masked, keyword) && !forbidden.iter().any(|f| f == keyword) {
+            forbidden.push((*keyword).to_owned());
+        }
+    }
+
+    for tag in hash_command_tags(&masked) {
+        if !forbidden.contains(&tag) {
+            forbidden.push(tag);
+        }
+    }
+
+    // Native-code evaluation flags that bypass kernel checking even when the
+    // `native_decide` keyword itself is absent.
+    for (first, middle, last, tag) in [
+        ("decide", "+", "native", "decide +native"),
+        ("native", ":=", "true", "native := true"),
+    ] {
+        if contains_token_sequence(&masked, first, middle, last)
+            && !forbidden.iter().any(|f| f == tag)
+        {
+            forbidden.push(tag.to_owned());
+        }
+    }
+
+    for dotted in FORBIDDEN_DOTTED_IDENTIFIERS {
+        if masked.contains(dotted) && !forbidden.iter().any(|f| f == dotted) {
+            forbidden.push((*dotted).to_owned());
+        }
+    }
+
+    for tag in attribute_tags(&masked) {
+        if !forbidden.iter().any(|f| f == tag) {
+            forbidden.push(tag.to_owned());
+        }
+    }
+
+    for module_name in extract_import_modules(lean_source) {
+        if !is_allowed_import(&module_name, mathlib_available) {
+            let tag = format!("unauthorized_import:{module_name}");
+            if !forbidden.contains(&tag) {
+                forbidden.push(tag);
+            }
+        }
+    }
+
+    let has_sorry = forbidden
+        .iter()
+        .any(|f| matches!(f.as_str(), "sorry" | "sorryAx" | "admit"));
+    ScanResult {
+        has_sorry,
+        forbidden,
+    }
+}
+
+/// Whether `name` is a strict ASCII Lean identifier.
+fn is_strict_lean_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    name.split('.').all(|segment| {
+        let mut chars = segment.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\''))
+    })
+}
+
+/// Validate a caller-supplied theorem name before it is interpolated into
+/// generated Lean source.
+///
+/// Rejects blank names, the anonymous `example` pseudo-name and anything that
+/// is not a strict dotted Lean identifier (max 512 bytes). A leading
+/// `_root_.` qualifier is stripped and the normalized name is returned.
+pub fn validate_theorem_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Mandatory non-empty theorem_name is required (anonymous 'example' is rejected)."
+                .to_owned(),
+        );
+    }
+    if trimmed == "example" {
+        return Err(
+            "Mandatory non-empty theorem_name is required (anonymous 'example' is rejected)."
+                .to_owned(),
+        );
+    }
+    let name = trimmed.strip_prefix("_root_.").unwrap_or(trimmed);
+    if name.len() > 512 || !is_strict_lean_name(name) {
+        return Err(
+            "Invalid theorem_name: expected a strict Lean identifier (letters, digits, '_', primes and '.' separators)."
+                .to_owned(),
+        );
+    }
+    Ok(name.to_owned())
+}
+
+/// Token pattern used for declaration discovery: `[A-Za-z_][A-Za-z0-9_'.]*`.
+fn lean_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, c) in text.char_indices() {
+        match start {
+            None => {
+                if c.is_ascii_alphabetic() || c == '_' {
+                    start = Some(idx);
+                }
+            }
+            Some(s) => {
+                if !(c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '.')) {
+                    tokens.push(&text[s..idx]);
+                    start = None;
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        tokens.push(&text[s..]);
+    }
+    tokens
+}
+
+/// Collect fully-qualified `theorem`/`lemma`/`def`/`abbrev` names declared by
+/// `lean_source`, tracking `namespace`/`section`/`mutual`/`end` scoping.
+///
+/// This is a fast pre-check only; the Lean provenance probe is authoritative.
+#[must_use]
+pub fn declared_names(lean_source: &str) -> BTreeSet<String> {
+    const DECLARATION_KEYWORDS: &[&str] = &["theorem", "lemma", "def", "abbrev"];
+
+    let text = mask_lean_literals(&strip_lean_comments(lean_source));
+    let tokens = lean_tokens(&text);
+    let mut declared = BTreeSet::new();
+    let mut prefix: Vec<String> = Vec::new();
+    let mut scopes: Vec<&str> = Vec::new();
+
+    let qualify = |name: &str, prefix: &[String]| -> String {
+        if let Some(rooted) = name.strip_prefix("_root_.") {
+            return rooted.to_owned();
+        }
+        if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}.{}", prefix.join("."), name)
+        }
+    };
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "namespace" && i + 1 < tokens.len() {
+            let mut ns_name = tokens[i + 1];
+            if let Some(rooted) = ns_name.strip_prefix("_root_.") {
+                prefix.clear();
+                ns_name = rooted;
+            }
+            scopes.push("namespace");
+            prefix.push(ns_name.to_owned());
+            i += 2;
+            continue;
+        }
+        if tok == "section" || tok == "mutual" {
+            scopes.push(if tok == "section" {
+                "section"
+            } else {
+                "mutual"
+            });
+            i += 1;
+            continue;
+        }
+        if tok == "end" {
+            if let Some(scope) = scopes.pop() {
+                if scope == "namespace" {
+                    prefix.pop();
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if DECLARATION_KEYWORDS.contains(&tok) && i + 1 < tokens.len() {
+            let name_tok = tokens[i + 1];
+            if is_strict_lean_name(name_tok) {
+                declared.insert(qualify(name_tok, &prefix));
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    declared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_comments_handles_nesting_line_comments_and_strings() {
+        let src = "-- sorry in line comment\n\
+                   def msg : String := \"sorry inside string\"\n\
+                   /- outer comment /- nested sorry -/ still inside comment axiom foo -/\n\
+                   theorem ok (n : Nat) : n = n := rfl\n";
+        let stripped = strip_lean_comments(src);
+        assert!(!stripped.contains("axiom foo"));
+        assert!(!stripped.contains("nested sorry"));
+        assert!(stripped.contains("\"sorry inside string\""));
+        assert!(stripped.contains("theorem ok"));
+    }
+
+    #[test]
+    fn raw_strings_and_guillemets_are_not_scanned() {
+        let src = "def a := r#\"sorry axiom #eval\"#\n\
+                   def «weird sorry» := 1\n\
+                   def b := \"#print axioms\"\n\
+                   theorem ok : True := trivial\n";
+        let result = scan_forbidden_constructs_with_mathlib(src, false);
+        assert!(result.forbidden.is_empty(), "{:?}", result.forbidden);
+        assert!(!result.has_sorry);
+    }
+
+    #[test]
+    fn detects_every_bypass_construct() {
+        let cases: &[(&str, &str)] = &[
+            ("sorry", "theorem t : 1 = 1 := by sorry"),
+            ("admit", "theorem t : 1 = 1 := by admit"),
+            (
+                "axiom",
+                "axiom fake_ax : 1 = 2\ntheorem t : 1 = 2 := fake_ax",
+            ),
+            (
+                "unsafe",
+                "unsafe def f : Nat := 0\ntheorem t : 1 = 1 := rfl",
+            ),
+            (
+                "partial",
+                "partial def loop : Nat := loop\ntheorem t : 1 = 1 := rfl",
+            ),
+            ("opaque", "opaque x : Nat\ntheorem t : 1 = 1 := rfl"),
+            ("native_decide", "theorem t : 1 + 1 = 2 := by native_decide"),
+            (
+                "Lean.ofReduceBool",
+                "theorem t : True := by exact Lean.ofReduceBool true",
+            ),
+            (
+                "Lean.trustCompiler",
+                "theorem t : True := by exact Lean.trustCompiler",
+            ),
+            (
+                "unauthorized_import:Mathlib.Tactic",
+                "import Mathlib.Tactic\ntheorem t : 1 = 1 := rfl",
+            ),
+            ("#eval", "#eval 1 + 1\ntheorem t : 1 = 1 := rfl"),
+            ("#print", "# print axioms Nat.add\ntheorem t : 1 = 1 := rfl"),
+            (
+                "set_option",
+                "set_option maxHeartbeats 0 in\ntheorem t : 1 = 1 := rfl",
+            ),
+            (
+                "debug.skipKernelTC",
+                "set_option debug.skipKernelTC true\ntheorem t : 1 = 1 := rfl",
+            ),
+            ("app_unexpander", "@[app_unexpander foo] def bar : Nat := 0"),
+            ("delab", "@[delab foo] def bar : Nat := 0"),
+            ("pp_attribute", "@[pp_foo] def bar : Nat := 0"),
+            ("elab_attribute", "@[command_elab foo] def bar : Nat := 0"),
+            ("parser_attribute", "@[term_parser] def bar : Nat := 0"),
+            ("formatter_attribute", "@[formatter foo] def bar : Nat := 0"),
+            (
+                "parenthesizer_attribute",
+                "@[parenthesizer foo] def bar : Nat := 0",
+            ),
+            (
+                "parenthesizer_attribute",
+                "@[category_parenthesizer foo] def bar : Nat := 0",
+            ),
+            (
+                "formatter_attribute",
+                "@[combinator_formatter foo] def bar : Nat := 0",
+            ),
+            ("bv_decide", "theorem t : 1 + 1 = 2 := by bv_decide"),
+            (
+                "decide +native",
+                "theorem t : 1 + 1 = 2 := by decide +native",
+            ),
+            (
+                "decide +native",
+                "theorem t : 1 + 1 = 2 := by decide  +  native",
+            ),
+            (
+                "native := true",
+                "def opts := (native := true)\ntheorem t : 1 = 1 := rfl",
+            ),
+        ];
+        for (expected, snippet) in cases {
+            let result = scan_forbidden_constructs_with_mathlib(snippet, true);
+            assert!(
+                result.forbidden.iter().any(|f| f == expected),
+                "expected {expected} in {:?} for {snippet}",
+                result.forbidden
+            );
+            if matches!(*expected, "sorry" | "admit") {
+                assert!(result.has_sorry, "{expected} should set has_sorry");
+            }
+        }
+    }
+
+    #[test]
+    fn safe_imports_and_comment_only_sorry_are_allowed() {
+        let src = "import Init.Data.Nat.Basic\n\
+                   /- /- sorry -/ safe nested comment -/\n\
+                   -- admit in line comment\n\
+                   theorem safe_thm (n : Nat) : n + 0 = n := Nat.add_zero n\n";
+        let result = scan_forbidden_constructs_with_mathlib(src, false);
+        assert!(!result.has_sorry);
+        assert!(result.forbidden.is_empty(), "{:?}", result.forbidden);
+    }
+
+    #[test]
+    fn mathlib_allowlist_requires_availability() {
+        let blocked = scan_forbidden_constructs_with_mathlib(
+            "import Mathlib.Data.Nat.Basic\ntheorem t : 1 = 1 := rfl",
+            false,
+        );
+        assert!(
+            blocked
+                .forbidden
+                .iter()
+                .any(|f| f == "unauthorized_import:Mathlib.Data.Nat.Basic")
+        );
+        let allowed = scan_forbidden_constructs_with_mathlib(
+            "import Mathlib.Data.Nat.Basic\ntheorem t : 1 = 1 := rfl",
+            true,
+        );
+        assert!(allowed.forbidden.is_empty(), "{:?}", allowed.forbidden);
+        assert!(is_allowed_import("Mathlib.Data.Nat.Basic", true));
+        assert!(is_allowed_import("Mathlib.Algebra.Group.Defs", true));
+        assert!(is_allowed_import("Mathlib.NumberTheory.Primes", true));
+        assert!(is_allowed_import("Mathlib.Logic.Basic", true));
+        assert!(is_allowed_import("Mathlib.Data", true));
+        assert!(!is_allowed_import("Mathlib.Data.Nat.Basic", false));
+        assert!(!is_allowed_import("Mathlib.Tactic", true));
+        assert!(!is_allowed_import("Mathlib", true));
+        assert!(!is_allowed_import("Mathlib.Meta.Foo", true));
+        assert!(is_allowed_import("Init.Prelude", false));
+        assert!(is_allowed_import("Std.Tactic.Basic", false));
+        assert!(is_allowed_import("MathMindLean.Basic", false));
+        assert!(!is_allowed_import("Evil.Module", false));
+    }
+
+    #[test]
+    fn detects_active_sorry_after_nested_comment() {
+        let src = "/- /- inner -/ -/\ntheorem sneak : 1 = 2 := by sorry\n";
+        let result = scan_forbidden_constructs_with_mathlib(src, false);
+        assert!(result.has_sorry);
+        assert!(result.forbidden.iter().any(|f| f == "sorry"));
+    }
+
+    #[test]
+    fn keyword_boundaries_respect_identifiers() {
+        let src = "theorem notation_ok : True := trivial\n\
+                   def locals : Nat := 0\n\
+                   theorem t : True := trivial\n";
+        let result = scan_forbidden_constructs_with_mathlib(src, false);
+        assert!(result.forbidden.is_empty(), "{:?}", result.forbidden);
+    }
+
+    #[test]
+    fn extracts_imports_across_newlines() {
+        let src = "import Init.Data.Nat.Basic\nimport\n  Mathlib.Data.Nat.Basic\n\
+                   /- import Evil.X -/\nimport MathMindLean\n";
+        assert_eq!(
+            extract_import_modules(src),
+            vec![
+                "Init.Data.Nat.Basic",
+                "Mathlib.Data.Nat.Basic",
+                "MathMindLean"
+            ]
+        );
+    }
+
+    #[test]
+    fn validates_theorem_names_strictly() {
+        assert_eq!(validate_theorem_name(" Foo.bar' ").unwrap(), "Foo.bar'");
+        assert_eq!(
+            validate_theorem_name("_root_.Nat.add_comm").unwrap(),
+            "Nat.add_comm"
+        );
+        assert!(validate_theorem_name("").is_err());
+        assert!(validate_theorem_name("example").is_err());
+        assert!(validate_theorem_name("  example ").is_err());
+        assert!(validate_theorem_name("t\n#eval 1").is_err());
+        assert!(validate_theorem_name("t #eval").is_err());
+        assert!(validate_theorem_name("1abc").is_err());
+        assert!(validate_theorem_name("a..b").is_err());
+        assert!(validate_theorem_name(&"a".repeat(513)).is_err());
+        assert!(validate_theorem_name(&"a".repeat(512)).is_ok());
+    }
+
+    #[test]
+    fn declared_names_track_namespaces_and_scopes() {
+        let src = "namespace Foo\n\
+                   section\n\
+                   theorem bar : True := trivial\n\
+                   end\n\
+                   namespace Baz\n\
+                   lemma qux : True := trivial\n\
+                   end Baz\n\
+                   def plain : Nat := 0\n\
+                   end Foo\n\
+                   theorem rooted : True := trivial\n";
+        let names = declared_names(src);
+        for expected in ["Foo.bar", "Foo.Baz.qux", "Foo.plain", "rooted"] {
+            assert!(names.contains(expected), "missing {expected}: {names:?}");
+        }
+        assert!(!names.contains("bar"));
+    }
+}
