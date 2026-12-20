@@ -36,6 +36,7 @@ pub fn health_json(runtime: &ServerRuntime) -> Value {
             "started_at": runtime.started_iso(),
             "uptime_s": runtime.uptime_s(),
             "tool_calls": runtime.tool_call_count(),
+            "compact": runtime.compact_responses(),
         },
         "security": {
             "llm_api_keys_required": false,
@@ -199,14 +200,16 @@ mod tests {
         let health = health_json(&runtime);
         assert_eq!(health["status"], json!("ok"));
         assert_eq!(health["security"]["llm_api_keys_required"], json!(false));
-        assert_eq!(health["tools"]["count"], json!(22));
+        assert_eq!(health["tools"]["count"], json!(23));
         assert_eq!(health["tools"]["operators"], json!(11));
+        assert_eq!(health["tools"]["composites"], json!(3));
         assert_eq!(health["prompts"]["count"], json!(4));
         assert_eq!(health["resources"]["count"], json!(2));
         assert_eq!(health["jobs"]["max_active"], json!(4));
         assert_eq!(health["jobs"]["max_retained"], json!(64));
         assert_eq!(health["knowledge"]["available"], json!(true));
         assert_eq!(health["server"]["transport"], json!("stdio"));
+        assert_eq!(health["server"]["compact"], json!(false));
     }
 
     #[test]

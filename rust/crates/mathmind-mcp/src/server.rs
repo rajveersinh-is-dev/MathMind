@@ -667,7 +667,7 @@ mod tests {
         assert_eq!(responses.len(), 4);
         assert_eq!(
             responses[0]["result"]["tools"].as_array().unwrap().len(),
-            22
+            23
         );
         assert_eq!(
             responses[1]["result"]["prompts"].as_array().unwrap().len(),
@@ -757,6 +757,7 @@ mod tests {
         let server = McpServer::new(Arc::new(ServerRuntime::new(RuntimeConfig {
             db_path: None,
             max_frame_bytes: 64,
+            compact: false,
         })));
         let input = format!(
             "{}\n{}\n",

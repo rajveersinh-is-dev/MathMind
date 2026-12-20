@@ -162,7 +162,7 @@ fn initialize_lists_the_full_mcp_surface() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 22);
+    assert_eq!(names.len(), 23);
     for expected in [
         "analyze_structure",
         "search_representations",
@@ -186,6 +186,7 @@ fn initialize_lists_the_full_mcp_surface() {
         "system_health",
         "batch_investigate",
         "verify_and_store",
+        "batch_verify_lean",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -324,7 +325,7 @@ fn tool_calls_round_trip_over_stdio() {
         health_payload["security"]["llm_api_keys_required"],
         json!(false)
     );
-    assert_eq!(health_payload["tools"]["count"], json!(22));
+    assert_eq!(health_payload["tools"]["count"], json!(23));
 
     session.finish();
 }
@@ -503,10 +504,10 @@ fn schema_subcommand_prints_compact_introspection_json() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(text.lines().count(), 1, "schema must be one compact line");
     let document: Value = serde_json::from_str(text.trim_end()).unwrap();
-    assert_eq!(document["counts"]["tools"], json!(22));
+    assert_eq!(document["counts"]["tools"], json!(23));
     assert_eq!(document["counts"]["prompts"], json!(4));
     assert_eq!(document["counts"]["resources"], json!(2));
-    assert_eq!(document["tools"].as_array().unwrap().len(), 22);
+    assert_eq!(document["tools"].as_array().unwrap().len(), 23);
     assert_eq!(document["prompts"].as_array().unwrap().len(), 4);
     assert_eq!(document["resources"].as_array().unwrap().len(), 2);
     for tool in document["tools"].as_array().unwrap() {
@@ -593,4 +594,64 @@ fn verify_subcommand_rejects_malformed_json_with_exit_2() {
             .unwrap()
             .contains("invalid verify JSON")
     );
+}
+
+#[test]
+fn batch_verify_lean_rejects_cycles_over_stdio() {
+    let mut session = Session::start();
+    session.initialize();
+    let response = session.request(
+        1,
+        "tools/call",
+        json!({
+            "name": "batch_verify_lean",
+            "arguments": {
+                "items": [
+                    {
+                        "id": "a",
+                        "lean_source": "theorem a : True := trivial",
+                        "theorem_name": "a",
+                        "expected_statement": "True",
+                        "depends_on": ["b"],
+                    },
+                    {
+                        "id": "b",
+                        "lean_source": "theorem b : True := trivial",
+                        "theorem_name": "b",
+                        "expected_statement": "True",
+                        "depends_on": ["a"],
+                    },
+                ],
+            },
+        }),
+    );
+    assert_eq!(response["result"]["isError"], json!(true));
+    let error = &response["result"]["structuredContent"];
+    assert_eq!(error["error_code"], json!("VALIDATION_ERROR"));
+    assert!(error["detail"].as_str().unwrap().contains("cycle"));
+    session.finish();
+}
+
+#[test]
+fn compact_serve_flag_strips_verbose_metadata() {
+    let db_path = temp_db_path();
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"analyze_structure\",\"arguments\":{\"expression\":\"x^2 + 2*x + 1\"}}}\n";
+    let output = run_cli(
+        &["serve", "--compact", "--db-path", db_path.to_str().unwrap()],
+        input,
+    );
+    assert!(
+        output.status.success(),
+        "serve --compact failed: {output:?}"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let response: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    let payload = &response["result"]["structuredContent"];
+    assert!(payload["verification_status"].is_string());
+    assert!(payload["candidates"].is_array());
+    assert!(payload.get("reproducibility").is_none());
+    assert!(payload.get("mathematical_explanations").is_none());
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+    }
 }

@@ -31,12 +31,13 @@ pub const HELP: &str = "\
 mathmind-mcp - native MathMind Model Context Protocol server
 
 Usage:
-  mathmind-mcp [serve] [--db-path <path>] [--transport stdio]
+  mathmind-mcp [serve] [--db-path <path>] [--transport stdio] [--compact]
   mathmind-mcp health  [--db-path <path>]
   mathmind-mcp bench   [--scale <n>]
   mathmind-mcp schema
   mathmind-mcp verify  [--file <path>] [--theorem <name> --expected <statement>]
                        [--workspace <path>] [--timeout-s <seconds>]
+                       [--max-memory-mb <n>]
 
 Commands:
   serve    Run the MCP stdio server (default)
@@ -49,12 +50,14 @@ Commands:
 Options:
   --db-path <path>   SQLite path (default: $MATHMIND_DB_PATH or data/mathmind.db)
   --transport <t>    Transport; only 'stdio' is implemented
+  --compact          serve: default tool responses to the minimal-token form
   --scale <n>        Benchmark iteration scale (1..=100, default 1)
   --file <path>      verify: Lean source (with --theorem/--expected) or request JSON
   --theorem <name>   verify: theorem name declared in the Lean source
   --expected <type>  verify: expected Lean type of the theorem
   --workspace <path> verify: Lean workspace (default $MATHMIND_LEAN_WORKSPACE)
   --timeout-s <n>    verify: Lean timeout seconds (0.5 < n <= 120, default 30)
+  --max-memory-mb <n> verify: Lean memory cap in MiB (32..=8192, default 2048)
   -h, --help         Show this help
   -V, --version      Show the crate version
 ";
@@ -88,6 +91,8 @@ pub struct VerifyOptions {
     pub workspace: Option<PathBuf>,
     /// Lean timeout in seconds.
     pub timeout_s: Option<f64>,
+    /// Lean memory cap in MiB (`LeanConfig::max_memory_mb`).
+    pub max_memory_mb: Option<u64>,
 }
 
 /// Parsed command-line options.
@@ -99,6 +104,8 @@ pub struct CliOptions {
     pub db_path: Option<PathBuf>,
     /// Benchmark iteration scale.
     pub bench_scale: u32,
+    /// `serve`: default tool responses to the minimal-token form.
+    pub compact: bool,
     /// `verify` options.
     pub verify: VerifyOptions,
 }
@@ -199,6 +206,18 @@ pub fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                         .map_err(|_| format!("invalid --timeout-s value: {value}"))?,
                 );
             }
+            "--max-memory-mb" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "--max-memory-mb requires a value".to_owned())?;
+                let parsed = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-memory-mb value: {value}"))?;
+                crate::tools::validate_memory_mb(Some(parsed)).map_err(|error| error.detail)?;
+                options.verify.max_memory_mb = Some(parsed);
+            }
+            "--compact" => options.compact = true,
             "--transport" => {
                 index += 1;
                 let value = args
@@ -220,9 +239,10 @@ pub fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     Ok(ParseOutcome::Run(options))
 }
 
-fn build_runtime(db_path: Option<PathBuf>) -> ServerRuntime {
+fn build_runtime(db_path: Option<PathBuf>, compact: bool) -> ServerRuntime {
     ServerRuntime::new(RuntimeConfig {
         db_path: Some(resolve_db_path(db_path)),
+        compact,
         ..RuntimeConfig::default()
     })
 }
@@ -294,7 +314,10 @@ fn run_verify(options: &VerifyOptions) -> Result<ExitCode, String> {
     let request = verify_request(options)?;
     request.validate().map_err(|error| error.to_string())?;
     let workspace = verify_workspace(options)?;
-    let config = LeanConfig::new(workspace);
+    let mut config = LeanConfig::new(workspace);
+    if let Some(max_memory_mb) = options.max_memory_mb {
+        config.max_memory_mb = max_memory_mb;
+    }
     let artifact = verify_lean_code(&request, &config)
         .map_err(|error| format!("Lean verification failed: {error}"))?;
     println!(
@@ -322,14 +345,14 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         }
         ParseOutcome::Run(options) => match options.command {
             Command::Serve => {
-                let runtime = Arc::new(build_runtime(options.db_path));
+                let runtime = Arc::new(build_runtime(options.db_path, options.compact));
                 let server = McpServer::new(runtime);
                 serve_stdio(&server, io::stdin().lock(), io::stdout())
                     .map_err(|error| format!("stdio transport failed: {error}"))?;
                 Ok(ExitCode::SUCCESS)
             }
             Command::Health => {
-                let runtime = build_runtime(options.db_path);
+                let runtime = build_runtime(options.db_path, options.compact);
                 let health = health_json(&runtime);
                 println!(
                     "{}",
@@ -411,6 +434,10 @@ mod tests {
             parse_args(&args(&["serve", "--transport", "stdio"])).unwrap(),
             ParseOutcome::Run(_)
         ));
+        assert!(matches!(
+            parse_args(&args(&["serve", "--compact"])).unwrap(),
+            ParseOutcome::Run(options) if options.compact
+        ));
     }
 
     #[test]
@@ -427,6 +454,8 @@ mod tests {
             "ws",
             "--timeout-s",
             "12.5",
+            "--max-memory-mb",
+            "512",
         ]))
         .unwrap()
         {
@@ -437,6 +466,7 @@ mod tests {
                 assert_eq!(options.verify.expected.as_deref(), Some("1 = 1"));
                 assert_eq!(options.verify.workspace, Some(PathBuf::from("ws")));
                 assert_eq!(options.verify.timeout_s, Some(12.5));
+                assert_eq!(options.verify.max_memory_mb, Some(512));
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
@@ -466,6 +496,9 @@ mod tests {
         assert!(parse_args(&args(&["health", "bench"])).is_err());
         assert!(parse_args(&args(&["verify", "--timeout-s", "soon"])).is_err());
         assert!(parse_args(&args(&["verify", "--file"])).is_err());
+        assert!(parse_args(&args(&["verify", "--max-memory-mb", "soon"])).is_err());
+        assert!(parse_args(&args(&["verify", "--max-memory-mb", "0"])).is_err());
+        assert!(parse_args(&args(&["verify", "--max-memory-mb", "9000"])).is_err());
     }
 
     #[test]

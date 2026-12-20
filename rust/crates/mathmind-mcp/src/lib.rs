@@ -5,11 +5,11 @@
 //! - a zero-external-LLM-key **MCP stdio JSON-RPC 2.0 server** with a 2 MiB
 //!   frame cap, concurrent bounded dispatch, cooperative cancellation, clean
 //!   EOF handling, and bounded background-job tracking;
-//! - **22 tools**: the 11 standardized reasoning operators, 9 service tools
+//! - **23 tools**: the 11 standardized reasoning operators, 9 service tools
 //!   (`orchestrate_reasoning`, `verify_lean`, `knowledge_query`,
 //!   `knowledge_search`, `knowledge_dependencies`, `knowledge_store`,
-//!   `get_job_status`, `cancel_job`, `system_health`) and 2 machine-oriented
-//!   composites (`batch_investigate`, `verify_and_store`);
+//!   `get_job_status`, `cancel_job`, `system_health`) and 3 machine-oriented
+//!   composites (`batch_investigate`, `verify_and_store`, `batch_verify_lean`);
 //! - the **4 guided prompts** and **2 read-only resources** of the MathMind
 //!   MCP surface;
 //! - a CLI with `serve` (default), `health`, `bench`, `schema`, and `verify`

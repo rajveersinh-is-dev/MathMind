@@ -1,32 +1,40 @@
 //! MCP tool registry and implementations.
 //!
-//! Twenty-two tools are exposed for backward compatibility: the eleven
+//! Twenty-three tools are exposed for backward compatibility: the eleven
 //! standardized reasoning operators, nine service tools (orchestration, Lean
 //! verification, knowledge query/search/dependencies/store, job status/cancel,
-//! health), and two machine-oriented composites (`batch_investigate`,
-//! `verify_and_store`). `knowledge_query` remains as the combined
-//! search-or-fetch entry point, while `knowledge_search` and
+//! health), and three machine-oriented composites (`batch_investigate`,
+//! `verify_and_store`, `batch_verify_lean`). `knowledge_query` remains as the
+//! combined search-or-fetch entry point, while `knowledge_search` and
 //! `knowledge_dependencies` preserve the Python-era 18-tool surface.
 //!
 //! Every tool answers with compact JSON. Reasoning operators are executed by
 //! the native Rust engines in `mathmind-orchestrator`; nothing here calls an
-//! external model or requires an API key.
+//! external model or requires an API key. Tool calls accept an optional
+//! `verbosity` argument (`full` or `minimal`): the minimal form strips verbose
+//! explanations and duplicate metadata while keeping verification status,
+//! witnesses, canonical forms, structural fingerprints and Lean artifacts.
+//! The `serve --compact` CLI flag makes the minimal form the default.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use mathmind_core::schemas::{
     DependencyEdgeInput, DuplicatePolicy, ExecutionEnvironment, JsonMap, KnowledgeCreateRequest,
     LeanVerifyRequest, OperatorInput, OperatorOutput, ReproducibilityMetadata, ResourceBudget,
+    VerificationArtifactDTO,
 };
 use mathmind_core::{KnowledgeTier, VerificationStatus};
 use mathmind_knowledge::dto::KnowledgeSearchRequest;
 use mathmind_knowledge::time::now_iso;
-use mathmind_lean::{CancellationToken, verify_lean_code_with_cancellation};
+use mathmind_lean::{
+    CancellationToken, LeanConfig, diagnose_lean_error, verify_lean_code_with_cancellation,
+};
 use mathmind_orchestrator::combine_verification_status;
 use mathmind_orchestrator::engine::{OrchestrateRequest, ReasoningOrchestrator};
 use mathmind_orchestrator::operators::{
     DEFAULT_SEED, OperatorCall, OperatorContext, OperatorKind, OperatorResult, execute_operator,
 };
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
@@ -75,6 +83,8 @@ pub enum ToolHandler {
     BatchInvestigate,
     /// Composite: Lean verification followed by tiered storage.
     VerifyAndStore,
+    /// Composite: dependency-ordered Lean verification of a lemma DAG.
+    BatchVerifyLean,
 }
 
 // ---------------------------------------------------------------------------
@@ -86,6 +96,8 @@ fn object_schema(properties: Vec<(&str, Value)>, required: &[&str]) -> Value {
     for (name, schema) in properties {
         map.insert(name.to_owned(), schema);
     }
+    map.entry("verbosity".to_owned())
+        .or_insert_with(verbosity_prop);
     json!({
         "type": "object",
         "properties": map,
@@ -123,6 +135,18 @@ fn enum_prop(values: &[&str], default: Option<&str>, description: &str) -> Value
         }
         None => json!({"type": "string", "enum": values, "description": description}),
     }
+}
+
+/// Optional response-verbosity control accepted by every tool call.
+fn verbosity_prop() -> Value {
+    enum_prop(
+        &["full", "minimal"],
+        Some("full"),
+        "Response verbosity: 'minimal' strips verbose explanations and duplicate metadata \
+         while keeping verification status, witnesses, canonical forms, structural \
+         fingerprints and Lean artifacts. Defaults to 'minimal' when the server runs \
+         with --compact.",
+    )
 }
 
 fn array_prop(items: Value, description: &str) -> Value {
@@ -412,6 +436,33 @@ fn batch_investigate_output_schema() -> Value {
     )
 }
 
+fn batch_verify_lean_output_schema() -> Value {
+    object_output(
+        vec![
+            ("items", array_output(open_object_output())),
+            ("order", array_output(string_output())),
+            ("total", integer_output()),
+            ("passed", integer_output()),
+            ("failed", integer_output()),
+            ("skipped", integer_output()),
+            ("errors", integer_output()),
+            ("cache_hits", integer_output()),
+            ("stored", integer_output()),
+            ("all_verified", boolean_output()),
+        ],
+        &[
+            "items",
+            "order",
+            "total",
+            "passed",
+            "failed",
+            "skipped",
+            "errors",
+            "all_verified",
+        ],
+    )
+}
+
 impl ToolSpec {
     /// MCP `outputSchema` for the tool's `structuredContent` (success and
     /// `isError` payloads both validate). Composite/open-ended results stay
@@ -424,6 +475,18 @@ impl ToolSpec {
                 vec![
                     ("persisted", boolean_output()),
                     ("persist_error", string_output()),
+                    (
+                        "diagnostics",
+                        array_output(object_output(
+                            vec![
+                                ("category", string_output()),
+                                ("summary", string_output()),
+                                ("hint", string_output()),
+                                ("evidence", array_output(string_output())),
+                            ],
+                            &["category", "hint"],
+                        )),
+                    ),
                 ],
                 &[],
             ),
@@ -452,9 +515,22 @@ impl ToolSpec {
                     ("artifact_persisted", boolean_output()),
                     ("artifact_persist_error", string_output()),
                     ("knowledge", open_object_output()),
+                    (
+                        "diagnostics",
+                        array_output(object_output(
+                            vec![
+                                ("category", string_output()),
+                                ("summary", string_output()),
+                                ("hint", string_output()),
+                                ("evidence", array_output(string_output())),
+                            ],
+                            &["category", "hint"],
+                        )),
+                    ),
                 ],
                 &["verified", "stored"],
             ),
+            ToolHandler::BatchVerifyLean => batch_verify_lean_output_schema(),
         };
         Some(with_error_output(success))
     }
@@ -954,6 +1030,13 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                         "timeout_s",
                         number_prop("Lean process timeout in seconds (0.5<..<=120).", Some(30.0)),
                     ),
+                    (
+                        "max_memory_mb",
+                        integer_prop(
+                            "Lean memory cap in MiB (32..=8192; default 2048), forwarded to Lean's -M flag.",
+                            None,
+                        ),
+                    ),
                 ],
                 &["lean_source", "theorem_name", "expected_statement"],
             ),
@@ -1181,10 +1264,72 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                         "timeout_s",
                         number_prop("Lean process timeout in seconds (0.5<..<=120).", Some(30.0)),
                     ),
+                    (
+                        "max_memory_mb",
+                        integer_prop(
+                            "Lean memory cap in MiB (32..=8192; default 2048), forwarded to Lean's -M flag.",
+                            None,
+                        ),
+                    ),
                 ],
                 &["lean_source", "theorem_name", "expected_statement"],
             ),
             handler: ToolHandler::VerifyAndStore,
+        },
+        ToolSpec {
+            name: "batch_verify_lean",
+            title: "Batch verify Lean",
+            description: "Composite: verify a DAG of Lean lemmas plus a theorem in topological order, reusing cached passing artifacts, skipping dependents of failed prerequisites, and optionally persisting passing results as VERIFIED_KNOWLEDGE.",
+            input_schema: object_schema(
+                vec![
+                    (
+                        "items",
+                        array_prop(
+                            json!({
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string", "description": "Unique item id inside this batch."},
+                                    "lean_source": {"type": "string", "description": "Complete Lean source containing the theorem."},
+                                    "theorem_name": {"type": "string", "description": "Fully qualified theorem name to verify."},
+                                    "expected_statement": {"type": "string", "description": "Expected Lean type of the theorem."},
+                                    "depends_on": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                        "default": [],
+                                        "description": "Ids of items that must pass before this one runs.",
+                                    },
+                                },
+                                "required": ["id", "lean_source", "theorem_name", "expected_statement"],
+                                "additionalProperties": true,
+                            }),
+                            "Dependency DAG of lemmas and the final theorem (verified in topological order).",
+                        ),
+                    ),
+                    (
+                        "timeout_s",
+                        number_prop(
+                            "Per-item Lean process timeout in seconds (0.5<..<=120).",
+                            Some(30.0),
+                        ),
+                    ),
+                    (
+                        "max_memory_mb",
+                        integer_prop(
+                            "Lean memory cap in MiB (32..=8192; default 2048), forwarded to Lean's -M flag.",
+                            None,
+                        ),
+                    ),
+                    (
+                        "store_verified",
+                        boolean_prop(
+                            "Persist passing artifacts and their statements as VERIFIED_KNOWLEDGE.",
+                            false,
+                        ),
+                    ),
+                ],
+                &["items"],
+            ),
+            handler: ToolHandler::BatchVerifyLean,
         },
     ]
 }
@@ -1226,7 +1371,9 @@ pub fn tool_summary() -> Value {
         .filter(|spec| {
             matches!(
                 spec.handler,
-                ToolHandler::BatchInvestigate | ToolHandler::VerifyAndStore
+                ToolHandler::BatchInvestigate
+                    | ToolHandler::VerifyAndStore
+                    | ToolHandler::BatchVerifyLean
             )
         })
         .count();
@@ -1289,14 +1436,18 @@ pub fn call_tool_cancellable(
     }
     let spec =
         find_tool(name).ok_or_else(|| ToolError::not_found(format!("Tool {name:?} not found")))?;
-    let args = match arguments {
+    let mut args = match arguments {
         Value::Object(map) => map,
         Value::Null => Map::new(),
         _ => return Err(ToolError::validation("arguments must be a JSON object")),
     };
     enforce_argument_size(&args)?;
+    let verbosity = requested_verbosity(&args, runtime)?;
+    // `verbosity` is a transport-level control: never forward it to a tool.
+    args.remove("verbosity");
     runtime.record_tool_call();
-    dispatch(runtime, spec.handler, &args, cancellation)
+    let value = dispatch(runtime, spec.handler, &args, cancellation)?;
+    Ok(apply_verbosity(value, verbosity))
 }
 
 fn cancellation_error(error: mathmind_lean::LeanError) -> ToolError {
@@ -1340,7 +1491,83 @@ fn dispatch(
         ToolHandler::SystemHealth => Ok(crate::health::health_json(runtime)),
         ToolHandler::BatchInvestigate => batch_investigate_tool(runtime, args, cancellation),
         ToolHandler::VerifyAndStore => verify_and_store_tool(runtime, args, cancellation),
+        ToolHandler::BatchVerifyLean => batch_verify_lean_tool(runtime, args, cancellation),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Response verbosity (minimal-token mode)
+// ---------------------------------------------------------------------------
+
+/// Response verbosity of one tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verbosity {
+    /// Every field the tool produced.
+    Full,
+    /// Verbose explanations and duplicate metadata stripped.
+    Minimal,
+}
+
+/// Keys carrying verbose explanations or metadata duplicated elsewhere.
+///
+/// Nothing listed here is part of the preserved minimal contract:
+/// `verification_status`, `witnesses`, `canonical_form`,
+/// `structural_fingerprint` and every Lean artifact field survive untouched.
+const MINIMAL_DROP_KEYS: &[&str] = &[
+    "mathematical_explanations",
+    "input_summary",
+    "known_limitations",
+    "suggested_next_operations",
+    "reproducibility",
+];
+
+/// Explicit `verbosity` argument, else the server-wide `--compact` default.
+fn requested_verbosity(
+    args: &Map<String, Value>,
+    runtime: &ServerRuntime,
+) -> Result<Verbosity, ToolError> {
+    match args.get("verbosity") {
+        None | Some(Value::Null) => Ok(if runtime.compact_responses() {
+            Verbosity::Minimal
+        } else {
+            Verbosity::Full
+        }),
+        Some(value) => match value.as_str() {
+            Some("full") => Ok(Verbosity::Full),
+            Some("minimal") => Ok(Verbosity::Minimal),
+            _ => Err(ToolError::validation(format!(
+                "verbosity must be 'full' or 'minimal', got {value}"
+            ))),
+        },
+    }
+}
+
+/// Recursively drop [`MINIMAL_DROP_KEYS`] from an object tree.
+fn strip_verbose_metadata(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for key in MINIMAL_DROP_KEYS {
+                map.remove(*key);
+            }
+            for child in map.values_mut() {
+                strip_verbose_metadata(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_verbose_metadata(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Apply the requested verbosity to a successful tool result.
+fn apply_verbosity(mut value: Value, verbosity: Verbosity) -> Value {
+    if verbosity == Verbosity::Minimal {
+        strip_verbose_metadata(&mut value);
+    }
+    value
 }
 
 // ---------------------------------------------------------------------------
@@ -1558,6 +1785,84 @@ fn lean_request(args: &Map<String, Value>) -> Result<LeanVerifyRequest, ToolErro
     })
 }
 
+/// Bounds of the optional per-call Lean memory cap (MiB).
+const MIN_LEAN_MEMORY_MB: u64 = 32;
+/// Upper bound of the optional per-call Lean memory cap (MiB).
+const MAX_LEAN_MEMORY_MB: u64 = 8192;
+
+/// Reject a Lean memory cap outside the supported bounds.
+pub(crate) fn validate_memory_mb(max_memory_mb: Option<u64>) -> Result<(), ToolError> {
+    if let Some(mb) = max_memory_mb {
+        if !(MIN_LEAN_MEMORY_MB..=MAX_LEAN_MEMORY_MB).contains(&mb) {
+            return Err(ToolError::validation(format!(
+                "max_memory_mb must be in {MIN_LEAN_MEMORY_MB}..={MAX_LEAN_MEMORY_MB}, got {mb}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Runtime Lean configuration with the call's optional memory cap applied.
+fn lean_config_for(
+    runtime: &ServerRuntime,
+    args: &Map<String, Value>,
+) -> Result<LeanConfig, ToolError> {
+    let max_memory_mb = get_u64(args, "max_memory_mb")?;
+    validate_memory_mb(max_memory_mb)?;
+    let mut config = runtime.lean_config()?;
+    if let Some(mb) = max_memory_mb {
+        config.max_memory_mb = mb;
+    }
+    Ok(config)
+}
+
+/// Structured repair hints derived from a failed artifact's Lean output.
+fn artifact_diagnostics(artifact: &VerificationArtifactDTO) -> Value {
+    Value::Array(
+        diagnose_lean_error(&artifact.stderr, &artifact.stdout)
+            .into_iter()
+            .map(|diagnostic| {
+                json!({
+                    "category": diagnostic.category.as_str(),
+                    "summary": diagnostic.summary,
+                    "hint": diagnostic.hint,
+                    "evidence": diagnostic.evidence,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Human-readable reasons an artifact did not pass the audit.
+fn artifact_failures(artifact: &VerificationArtifactDTO) -> Vec<String> {
+    let mut failures: Vec<String> = Vec::new();
+    if artifact.exit_code != 0 {
+        failures.push(format!("lean exited with code {}", artifact.exit_code));
+    }
+    if artifact.has_sorry {
+        failures.push("proof contains sorry".to_owned());
+    }
+    if !artifact.statement_matched {
+        failures.push("proved statement does not match expected_statement".to_owned());
+    }
+    if !artifact.unintended_axioms.is_empty() {
+        failures.push(format!(
+            "unintended axioms: {}",
+            artifact.unintended_axioms.join(", ")
+        ));
+    }
+    if !artifact.forbidden_constructs.is_empty() {
+        failures.push(format!(
+            "forbidden constructs: {}",
+            artifact.forbidden_constructs.join(", ")
+        ));
+    }
+    if !artifact.verified && failures.is_empty() {
+        failures.push("kernel verification failed".to_owned());
+    }
+    failures
+}
+
 fn persist_artifact(
     runtime: &ServerRuntime,
     artifact: &mathmind_core::VerificationArtifactDTO,
@@ -1573,6 +1878,30 @@ fn persist_artifact(
     }
 }
 
+/// Persist an artifact once: an already-stored artifact counts as success.
+fn persist_artifact_if_absent(
+    runtime: &ServerRuntime,
+    artifact: &VerificationArtifactDTO,
+) -> (bool, Option<String>) {
+    let outcome = runtime.with_repository(|repository| {
+        match repository.save_verification_artifact(artifact) {
+            Ok(_) => Ok((true, None)),
+            Err(error) => {
+                // A cached artifact may already be stored: that is success.
+                if repository.get_verification_artifact(&artifact.id).is_ok() {
+                    Ok((true, None))
+                } else {
+                    Ok((false, Some(error.to_string())))
+                }
+            }
+        }
+    });
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => (false, Some(error.detail)),
+    }
+}
+
 fn verify_lean_tool(
     runtime: &ServerRuntime,
     args: &Map<String, Value>,
@@ -1580,11 +1909,15 @@ fn verify_lean_tool(
 ) -> Result<Value, ToolError> {
     let request = lean_request(args)?;
     request.validate().map_err(ToolError::from)?;
-    let config = runtime.lean_config()?;
+    let config = lean_config_for(runtime, args)?;
     let artifact = verify_lean_code_with_cancellation(&request, &config, cancellation)
         .map_err(|error| ToolError::lean(error.to_string()))?;
+    let diagnostics = (!artifact.verified).then(|| artifact_diagnostics(&artifact));
     let (persisted, persist_error) = persist_artifact(runtime, &artifact);
     let mut value = json!(artifact);
+    if let Some(diagnostics) = diagnostics {
+        value["diagnostics"] = diagnostics;
+    }
     value["persisted"] = json!(persisted);
     if let Some(error) = persist_error {
         value["persist_error"] = json!(error);
@@ -2037,38 +2370,15 @@ fn verify_and_store_tool(
     let title = get_string(args, "title")?
         .unwrap_or_else(|| format!("Lean verification: {}", request.theorem_name));
     let domain = get_string(args, "domain")?.unwrap_or_else(|| "algebra".to_owned());
-    let config = runtime.lean_config()?;
+    let config = lean_config_for(runtime, args)?;
     let artifact = verify_lean_code_with_cancellation(&request, &config, cancellation)
         .map_err(|error| ToolError::lean(error.to_string()))?;
     let (artifact_persisted, artifact_persist_error) = persist_artifact(runtime, &artifact);
 
-    let mut failures: Vec<String> = Vec::new();
-    if artifact.exit_code != 0 {
-        failures.push(format!("lean exited with code {}", artifact.exit_code));
-    }
-    if artifact.has_sorry {
-        failures.push("proof contains sorry".to_owned());
-    }
-    if !artifact.statement_matched {
-        failures.push("proved statement does not match expected_statement".to_owned());
-    }
-    if !artifact.unintended_axioms.is_empty() {
-        failures.push(format!(
-            "unintended axioms: {}",
-            artifact.unintended_axioms.join(", ")
-        ));
-    }
-    if !artifact.forbidden_constructs.is_empty() {
-        failures.push(format!(
-            "forbidden constructs: {}",
-            artifact.forbidden_constructs.join(", ")
-        ));
-    }
-    if !artifact.verified && failures.is_empty() {
-        failures.push("kernel verification failed".to_owned());
-    }
+    let failures = artifact_failures(&artifact);
 
     if !failures.is_empty() || !artifact.verified {
+        let diagnostics = artifact_diagnostics(&artifact);
         let mut value = json!({
             "verified": false,
             "stored": false,
@@ -2076,6 +2386,7 @@ fn verify_and_store_tool(
             "artifact": artifact,
             "artifact_persisted": artifact_persisted,
         });
+        value["diagnostics"] = diagnostics;
         if let Some(error) = artifact_persist_error {
             value["artifact_persist_error"] = json!(error);
         }
@@ -2121,6 +2432,325 @@ fn verify_and_store_tool(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Batch Lean verification
+// ---------------------------------------------------------------------------
+
+/// One item of a `batch_verify_lean` dependency DAG.
+#[derive(Debug, Clone, Deserialize)]
+struct BatchVerifyItem {
+    id: String,
+    lean_source: String,
+    theorem_name: String,
+    expected_statement: String,
+    #[serde(default)]
+    depends_on: Vec<String>,
+}
+
+/// Terminal state of one batch item, used to skip dependents of failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchOutcome {
+    Passed,
+    Failed,
+    Skipped,
+    Error,
+}
+
+impl BatchOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Error => "error",
+        }
+    }
+
+    /// Whether a dependent item must be skipped.
+    const fn blocks_dependents(self) -> bool {
+        matches!(self, Self::Failed | Self::Skipped | Self::Error)
+    }
+}
+
+/// Cache key: theorem identity plus a hash of the exact submitted source.
+fn artifact_cache_key(theorem_name: &str, expected_statement: &str, source_hash: &str) -> String {
+    format!("{theorem_name}\u{1f}{expected_statement}\u{1f}{source_hash}")
+}
+
+/// Topological order of the DAG, rejecting duplicate/unknown ids and cycles.
+fn topological_order(items: &[BatchVerifyItem]) -> Result<Vec<usize>, ToolError> {
+    let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        if item.id.trim().is_empty() {
+            return Err(ToolError::validation("item 'id' must not be empty"));
+        }
+        if index_by_id.insert(item.id.as_str(), index).is_some() {
+            return Err(ToolError::validation(format!(
+                "duplicate item id '{}'",
+                item.id
+            )));
+        }
+    }
+    let mut indegree = vec![0_usize; items.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+    for (index, item) in items.iter().enumerate() {
+        let mut seen: HashSet<usize> = HashSet::new();
+        for dependency in &item.depends_on {
+            let Some(&dependency_index) = index_by_id.get(dependency.as_str()) else {
+                return Err(ToolError::validation(format!(
+                    "item '{}' depends on unknown id '{dependency}'",
+                    item.id
+                )));
+            };
+            if seen.insert(dependency_index) {
+                dependents[dependency_index].push(index);
+                indegree[index] += 1;
+            }
+        }
+    }
+    let mut ready: VecDeque<usize> = (0..items.len())
+        .filter(|&index| indegree[index] == 0)
+        .collect();
+    let mut order = Vec::with_capacity(items.len());
+    while let Some(index) = ready.pop_front() {
+        order.push(index);
+        for &dependent in &dependents[index] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 {
+                ready.push_back(dependent);
+            }
+        }
+    }
+    if order.len() != items.len() {
+        let cycle: Vec<&str> = (0..items.len())
+            .filter(|&index| indegree[index] > 0)
+            .map(|index| items[index].id.as_str())
+            .collect();
+        return Err(ToolError::validation(format!(
+            "dependency graph contains a cycle involving: {}",
+            cycle.join(", ")
+        )));
+    }
+    Ok(order)
+}
+
+/// Persist one passing batch item as VERIFIED_KNOWLEDGE.
+fn store_batch_knowledge(
+    runtime: &ServerRuntime,
+    item: &BatchVerifyItem,
+    artifact: &VerificationArtifactDTO,
+) -> Result<Value, ToolError> {
+    let source_hash = sha256_hex(item.lean_source.as_bytes());
+    let request = KnowledgeCreateRequest {
+        title: format!("Lean verification: {}", item.theorem_name),
+        domain: "algebra".to_owned(),
+        tier: KnowledgeTier::VerifiedKnowledge,
+        verification_status: VerificationStatus::Verified,
+        statement_text: item.expected_statement.clone(),
+        canonical_form: Some(item.expected_statement.clone()),
+        structural_fingerprint: None,
+        payload: JsonMap::from_iter([
+            ("theorem_name".to_owned(), json!(item.theorem_name)),
+            ("batch_item_id".to_owned(), json!(item.id)),
+            ("lean_source_sha256".to_owned(), json!(source_hash)),
+        ]),
+        reproducibility: build_reproducibility(
+            json!({
+                "lean_source_sha256": source_hash,
+                "theorem_name": item.theorem_name,
+                "expected_statement": item.expected_statement,
+            }),
+            "mcp_batch_verify_lean",
+            VerificationStatus::Verified,
+        ),
+        verification_artifact_id: Some(artifact.id.clone()),
+        dependencies: Vec::new(),
+        on_duplicate: DuplicatePolicy::ReturnExisting,
+    };
+    request.validate().map_err(ToolError::from)?;
+    runtime.with_repository(|repository| {
+        let (stored, created) = repository.create_item_with_status(&request)?;
+        Ok(json!({"item": stored, "created": created}))
+    })
+}
+
+fn batch_verify_lean_tool(
+    runtime: &ServerRuntime,
+    args: &Map<String, Value>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Value, ToolError> {
+    let items: Vec<BatchVerifyItem> = get_json(args, "items")?
+        .ok_or_else(|| ToolError::validation("missing required array argument 'items'"))?;
+    if items.is_empty() {
+        return Err(ToolError::validation(
+            "'items' must contain at least one item",
+        ));
+    }
+    let order = topological_order(&items)?;
+    let timeout_s = get_f64(args, "timeout_s")?.unwrap_or(30.0);
+    if !(timeout_s > 0.5 && timeout_s <= 120.0) {
+        return Err(ToolError::validation(
+            "timeout_s must be greater than 0.5 and at most 120",
+        ));
+    }
+    let max_memory_mb = get_u64(args, "max_memory_mb")?;
+    validate_memory_mb(max_memory_mb)?;
+    let store_verified = get_bool(args, "store_verified")?.unwrap_or(false);
+
+    // Resolved lazily: a batch served entirely from the cache needs no
+    // Lean workspace at all.
+    let mut config: Option<LeanConfig> = None;
+    let mut outcomes: HashMap<String, BatchOutcome> = HashMap::with_capacity(items.len());
+    let mut entries: Vec<Value> = Vec::with_capacity(items.len());
+    let mut order_ids: Vec<String> = Vec::with_capacity(items.len());
+    // passed, failed, skipped, errors
+    let mut counts = [0_usize; 4];
+    let mut cache_hits = 0_usize;
+    let mut stored = 0_usize;
+
+    for &index in &order {
+        if let Some(token) = cancellation {
+            token.raise_if_cancelled().map_err(cancellation_error)?;
+        }
+        let item = &items[index];
+        order_ids.push(item.id.clone());
+
+        let failed_dependencies: Vec<&str> = item
+            .depends_on
+            .iter()
+            .filter(|dependency| {
+                outcomes
+                    .get(dependency.as_str())
+                    .is_some_and(|outcome| outcome.blocks_dependents())
+            })
+            .map(String::as_str)
+            .collect();
+        if !failed_dependencies.is_empty() {
+            outcomes.insert(item.id.clone(), BatchOutcome::Skipped);
+            counts[2] += 1;
+            entries.push(json!({
+                "id": item.id,
+                "theorem_name": item.theorem_name,
+                "status": BatchOutcome::Skipped.as_str(),
+                "verified": false,
+                "reason": "prerequisite_failed",
+                "failed_dependencies": failed_dependencies,
+            }));
+            continue;
+        }
+
+        let source_hash = sha256_hex(item.lean_source.as_bytes());
+        let cache_key =
+            artifact_cache_key(&item.theorem_name, &item.expected_statement, &source_hash);
+        let cached = runtime.lean_cache().lookup(&cache_key);
+        let (artifact, from_cache) = match cached {
+            Some(artifact) => {
+                cache_hits += 1;
+                (artifact, true)
+            }
+            None => {
+                if config.is_none() {
+                    let mut resolved = runtime.lean_config()?;
+                    if let Some(mb) = max_memory_mb {
+                        resolved.max_memory_mb = mb;
+                    }
+                    config = Some(resolved);
+                }
+                let config = config.as_ref().expect("Lean config initialized above");
+                let request = LeanVerifyRequest {
+                    lean_source: item.lean_source.clone(),
+                    theorem_name: item.theorem_name.clone(),
+                    expected_statement: item.expected_statement.clone(),
+                    knowledge_item_id: None,
+                    timeout_s,
+                };
+                request.validate().map_err(ToolError::from)?;
+                match verify_lean_code_with_cancellation(&request, config, cancellation) {
+                    Ok(artifact) => (artifact, false),
+                    Err(error) => {
+                        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(cancellation_error(error));
+                        }
+                        outcomes.insert(item.id.clone(), BatchOutcome::Error);
+                        counts[3] += 1;
+                        entries.push(json!({
+                            "id": item.id,
+                            "theorem_name": item.theorem_name,
+                            "status": BatchOutcome::Error.as_str(),
+                            "verified": false,
+                            "error": error.to_string(),
+                        }));
+                        continue;
+                    }
+                }
+            }
+        };
+
+        if !artifact.verified {
+            let failures = artifact_failures(&artifact);
+            let diagnostics = artifact_diagnostics(&artifact);
+            outcomes.insert(item.id.clone(), BatchOutcome::Failed);
+            counts[1] += 1;
+            entries.push(json!({
+                "id": item.id,
+                "theorem_name": item.theorem_name,
+                "status": BatchOutcome::Failed.as_str(),
+                "verified": false,
+                "artifact": artifact,
+                "failures": failures,
+                "diagnostics": diagnostics,
+            }));
+            continue;
+        }
+
+        // Only passing artifacts are cached, keyed by the exact input triple.
+        runtime.lean_cache().insert(cache_key, artifact.clone());
+        outcomes.insert(item.id.clone(), BatchOutcome::Passed);
+        counts[0] += 1;
+        let mut entry = json!({
+            "id": item.id,
+            "theorem_name": item.theorem_name,
+            "status": BatchOutcome::Passed.as_str(),
+            "verified": true,
+            "cached": from_cache,
+        });
+        if store_verified {
+            let (artifact_persisted, artifact_error) =
+                persist_artifact_if_absent(runtime, &artifact);
+            entry["artifact_persisted"] = json!(artifact_persisted);
+            if let Some(error) = artifact_error {
+                entry["artifact_persist_error"] = json!(error);
+            }
+            match store_batch_knowledge(runtime, item, &artifact) {
+                Ok(knowledge) => {
+                    stored += 1;
+                    entry["stored"] = json!(true);
+                    entry["knowledge"] = knowledge;
+                }
+                Err(error) => {
+                    entry["stored"] = json!(false);
+                    entry["store_error"] = json!(error.detail);
+                }
+            }
+        }
+        entry["artifact"] = json!(artifact);
+        entries.push(entry);
+    }
+
+    Ok(json!({
+        "items": entries,
+        "order": order_ids,
+        "total": items.len(),
+        "passed": counts[0],
+        "failed": counts[1],
+        "skipped": counts[2],
+        "errors": counts[3],
+        "cache_hits": cache_hits,
+        "stored": stored,
+        "all_verified": counts[1] == 0 && counts[2] == 0 && counts[3] == 0,
+    }))
+}
+
 /// Hex SHA-256 of `data` (used for reproducibility inputs).
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -2130,31 +2760,84 @@ fn sha256_hex(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use crate::runtime::RuntimeConfig;
 
     use super::*;
 
+    fn temp_workspace(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "mathmind-mcp-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn batch_item(
+        id: &str,
+        source: &str,
+        theorem: &str,
+        statement: &str,
+        depends_on: &[&str],
+    ) -> Value {
+        json!({
+            "id": id,
+            "lean_source": source,
+            "theorem_name": theorem,
+            "expected_statement": statement,
+            "depends_on": depends_on,
+        })
+    }
+
+    fn test_artifact(id: &str) -> VerificationArtifactDTO {
+        VerificationArtifactDTO {
+            id: id.to_owned(),
+            knowledge_item_id: None,
+            backend: "lean4".to_owned(),
+            theorem_name: "cached".to_owned(),
+            expected_statement: "True".to_owned(),
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            has_sorry: false,
+            forbidden_constructs: Vec::new(),
+            axioms_used: Vec::new(),
+            unintended_axioms: Vec::new(),
+            statement_matched: true,
+            verified: true,
+            environment: JsonMap::new(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+        }
+    }
+
     #[test]
-    fn registry_exposes_twenty_two_unique_tools() {
+    fn registry_exposes_twenty_three_unique_tools() {
         let specs = tool_specs();
-        assert_eq!(specs.len(), 22);
+        assert_eq!(specs.len(), 23);
         let names: std::collections::BTreeSet<&str> = specs.iter().map(|spec| spec.name).collect();
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 23);
         assert_eq!(tool_summary()["operators"], json!(11));
-        assert_eq!(tool_summary()["composites"], json!(2));
+        assert_eq!(tool_summary()["composites"], json!(3));
         assert_eq!(tool_summary()["service"], json!(9));
         assert_eq!(
             operator_catalog()["operators"].as_array().unwrap().len(),
             11
         );
         let listed = tool_list_json();
-        assert_eq!(listed["tools"].as_array().unwrap().len(), 22);
+        assert_eq!(listed["tools"].as_array().unwrap().len(), 23);
         assert!(listed["tools"][0]["inputSchema"].is_object());
         // Python-era names and the combined Rust entry point all coexist.
         for name in [
             "knowledge_query",
             "knowledge_search",
             "knowledge_dependencies",
+            "batch_verify_lean",
         ] {
             assert!(find_tool(name).is_some(), "missing tool {name}");
         }
@@ -2423,7 +3106,7 @@ mod tests {
         let runtime = ServerRuntime::in_memory();
         let health = call_tool(&runtime, "system_health", json!({})).unwrap();
         assert_eq!(health["status"], json!("ok"));
-        assert_eq!(health["tools"]["count"], json!(22));
+        assert_eq!(health["tools"]["count"], json!(23));
         assert_eq!(health["jobs"]["max_active"], json!(4));
         assert_eq!(health["security"]["llm_api_keys_required"], json!(false));
     }
@@ -2485,7 +3168,7 @@ mod tests {
     fn tool_list_advertises_output_schemas_for_every_tool() {
         let listed = tool_list_json();
         let tools = listed["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         for tool in tools {
             let schema = &tool["outputSchema"];
             assert_eq!(schema["type"], json!("object"), "{tool}");
@@ -2534,5 +3217,325 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.error_code, "OPERATION_CANCELLED");
         assert_eq!(runtime.tool_call_count(), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Verbosity / minimal-token mode
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn every_tool_advertises_the_verbosity_control() {
+        for spec in tool_specs() {
+            assert_eq!(
+                spec.input_schema["properties"]["verbosity"]["enum"],
+                json!(["full", "minimal"]),
+                "{} does not advertise verbosity",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn verbosity_minimal_reduces_bytes_and_preserves_contract_fields() {
+        let runtime = ServerRuntime::in_memory();
+        let arguments = json!({"expression": "x^2 + 2*x + 1"});
+        let full = call_tool(&runtime, "analyze_structure", arguments.clone()).unwrap();
+        let mut minimal_arguments = arguments;
+        minimal_arguments["verbosity"] = json!("minimal");
+        let minimal = call_tool(&runtime, "analyze_structure", minimal_arguments).unwrap();
+
+        let full_bytes = serde_json::to_vec(&full).unwrap().len();
+        let minimal_bytes = serde_json::to_vec(&minimal).unwrap().len();
+        assert!(
+            minimal_bytes < full_bytes,
+            "minimal mode did not shrink the payload: {minimal_bytes} vs {full_bytes}"
+        );
+        assert!(
+            minimal_bytes * 10 <= full_bytes * 9,
+            "expected at least a 10% reduction: {minimal_bytes} vs {full_bytes}"
+        );
+        for key in ["verification_status", "candidates", "operator_name"] {
+            assert_eq!(minimal[key], full[key], "minimal mode changed {key}");
+        }
+        assert!(full["reproducibility"].is_object());
+        assert!(minimal.get("reproducibility").is_none());
+        assert!(minimal.get("mathematical_explanations").is_none());
+    }
+
+    #[test]
+    fn verbosity_argument_is_validated() {
+        let runtime = ServerRuntime::in_memory();
+        let error = call_tool(
+            &runtime,
+            "analyze_structure",
+            json!({"expression": "x + 1", "verbosity": "terse"}),
+        )
+        .unwrap_err();
+        assert_eq!(error.error_code, "VALIDATION_ERROR");
+        assert!(error.detail.contains("verbosity"), "{}", error.detail);
+    }
+
+    #[test]
+    fn compact_runtime_defaults_to_minimal_and_full_can_override() {
+        let runtime = ServerRuntime::new(RuntimeConfig {
+            compact: true,
+            ..RuntimeConfig::default()
+        });
+        let minimal = call_tool(
+            &runtime,
+            "analyze_structure",
+            json!({"expression": "x + 1"}),
+        )
+        .unwrap();
+        assert!(minimal.get("reproducibility").is_none());
+        let full = call_tool(
+            &runtime,
+            "analyze_structure",
+            json!({"expression": "x + 1", "verbosity": "full"}),
+        )
+        .unwrap();
+        assert!(full.get("reproducibility").is_some());
+    }
+
+    // -----------------------------------------------------------------------
+    // Batch Lean verification
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn batch_verify_lean_advertises_a_structured_output_schema() {
+        let spec = find_tool("batch_verify_lean").unwrap();
+        let schema = spec.output_schema().unwrap();
+        let success = &schema["anyOf"][0];
+        for key in [
+            "items",
+            "order",
+            "total",
+            "passed",
+            "failed",
+            "skipped",
+            "errors",
+            "all_verified",
+        ] {
+            assert!(
+                success["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(key)),
+                "missing required output field {key}"
+            );
+        }
+        assert_eq!(success["properties"]["items"]["type"], json!("array"));
+    }
+
+    #[test]
+    fn batch_verify_lean_rejects_cyclic_dependencies() {
+        let runtime = ServerRuntime::in_memory();
+        let error = call_tool(
+            &runtime,
+            "batch_verify_lean",
+            json!({
+                "items": [
+                    batch_item("a", "theorem a : True := trivial", "a", "True", &["b"]),
+                    batch_item("b", "theorem b : True := trivial", "b", "True", &["a"]),
+                ],
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(error.error_code, "VALIDATION_ERROR");
+        assert!(error.detail.contains("cycle"), "{}", error.detail);
+    }
+
+    #[test]
+    fn batch_verify_lean_rejects_bad_ids_and_empty_batches() {
+        let runtime = ServerRuntime::in_memory();
+        let invalid_batches = [
+            // self-dependency is a cycle
+            vec![batch_item(
+                "a",
+                "theorem a : True := trivial",
+                "a",
+                "True",
+                &["a"],
+            )],
+            // duplicate ids
+            vec![
+                batch_item("a", "theorem a : True := trivial", "a", "True", &[]),
+                batch_item("a", "theorem a : True := trivial", "a", "True", &[]),
+            ],
+            // unknown dependency
+            vec![batch_item(
+                "a",
+                "theorem a : True := trivial",
+                "a",
+                "True",
+                &["ghost"],
+            )],
+        ];
+        for items in invalid_batches {
+            let error =
+                call_tool(&runtime, "batch_verify_lean", json!({"items": items})).unwrap_err();
+            assert_eq!(error.error_code, "VALIDATION_ERROR");
+        }
+        let empty = call_tool(&runtime, "batch_verify_lean", json!({"items": []})).unwrap_err();
+        assert_eq!(empty.error_code, "VALIDATION_ERROR");
+    }
+
+    #[test]
+    fn batch_verify_lean_validates_timeout_and_memory() {
+        let runtime = ServerRuntime::in_memory();
+        let items = json!([batch_item(
+            "a",
+            "theorem a : True := trivial",
+            "a",
+            "True",
+            &[]
+        )]);
+        for extra in [
+            json!({"timeout_s": 0.1}),
+            json!({"timeout_s": 121}),
+            json!({"max_memory_mb": 1}),
+            json!({"max_memory_mb": 9000}),
+        ] {
+            let mut args = json!({"items": items});
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            let error = call_tool(&runtime, "batch_verify_lean", args).unwrap_err();
+            assert_eq!(error.error_code, "VALIDATION_ERROR", "{extra}");
+        }
+    }
+
+    #[test]
+    fn batch_verify_lean_skips_dependents_of_failures_in_topological_order() {
+        let workspace = temp_workspace("batch-skip");
+        let runtime = ServerRuntime::in_memory().with_lean_workspace(&workspace);
+        let output = call_tool(
+            &runtime,
+            "batch_verify_lean",
+            json!({
+                "items": [
+                    batch_item("theorem", "theorem theorem : True := trivial", "theorem", "True", &["lemma"]),
+                    batch_item("lemma", "theorem lemma : True := by sorry", "lemma", "True", &[]),
+                    batch_item("tail", "theorem tail : True := trivial", "tail", "True", &["theorem"]),
+                ],
+                "max_memory_mb": 512,
+            }),
+        )
+        .unwrap();
+        assert_eq!(output["order"], json!(["lemma", "theorem", "tail"]));
+        let entries = output["items"].as_array().unwrap();
+        assert_eq!(entries[0]["id"], json!("lemma"));
+        assert_eq!(entries[0]["status"], json!("failed"));
+        assert_eq!(
+            entries[0]["artifact"]["environment"]["lean_max_memory_mb"],
+            json!(512)
+        );
+        assert!(
+            entries[0]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["category"] == json!("security_rejected"))
+        );
+        assert_eq!(entries[1]["status"], json!("skipped"));
+        assert_eq!(entries[1]["failed_dependencies"], json!(["lemma"]));
+        assert_eq!(entries[2]["status"], json!("skipped"));
+        assert_eq!(output["failed"], json!(1));
+        assert_eq!(output["skipped"], json!(2));
+        assert_eq!(output["all_verified"], json!(false));
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn batch_verify_lean_reuses_cached_passing_artifacts() {
+        let runtime = ServerRuntime::in_memory();
+        let source = "theorem cached : True := trivial";
+        let key = artifact_cache_key("cached", "True", &sha256_hex(source.as_bytes()));
+        runtime.lean_cache().insert(key, test_artifact("va_cached"));
+
+        // No Lean workspace is needed: the item is served from the cache.
+        let output = call_tool(
+            &runtime,
+            "batch_verify_lean",
+            json!({"items": [batch_item("cached-item", source, "cached", "True", &[])]}),
+        )
+        .unwrap();
+        assert_eq!(output["cache_hits"], json!(1));
+        assert_eq!(output["items"][0]["cached"], json!(true));
+        assert_eq!(output["items"][0]["status"], json!("passed"));
+        assert_eq!(output["passed"], json!(1));
+        assert_eq!(output["all_verified"], json!(true));
+        assert_eq!(output["stored"], json!(0));
+    }
+
+    #[test]
+    fn lean_memory_cap_is_validated_and_forwarded() {
+        let workspace = temp_workspace("memory");
+        let runtime = ServerRuntime::in_memory().with_lean_workspace(&workspace);
+        let args = Map::from_iter([("max_memory_mb".to_owned(), json!(512))]);
+        assert_eq!(lean_config_for(&runtime, &args).unwrap().max_memory_mb, 512);
+        assert_eq!(
+            lean_config_for(&runtime, &Map::new())
+                .unwrap()
+                .max_memory_mb,
+            mathmind_lean::DEFAULT_MAX_MEMORY_MB
+        );
+        let too_small = Map::from_iter([("max_memory_mb".to_owned(), json!(1))]);
+        assert!(lean_config_for(&runtime, &too_small).is_err());
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    // -----------------------------------------------------------------------
+    // Lean repair hints
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn verify_lean_returns_repair_hints_on_failure() {
+        let workspace = temp_workspace("diagnostics");
+        let runtime = ServerRuntime::in_memory().with_lean_workspace(&workspace);
+        let output = call_tool(
+            &runtime,
+            "verify_lean",
+            json!({
+                "lean_source": "theorem t : True := by sorry",
+                "theorem_name": "t",
+                "expected_statement": "True",
+                "max_memory_mb": 512,
+            }),
+        )
+        .unwrap();
+        assert_eq!(output["verified"], json!(false));
+        // The cap is forwarded into the Lean configuration snapshot.
+        assert_eq!(output["environment"]["lean_max_memory_mb"], json!(512));
+        let diagnostics = output["diagnostics"].as_array().unwrap();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["category"] == json!("security_rejected"))
+        );
+        assert!(diagnostics[0]["hint"].as_str().unwrap().contains("Stage-1"));
+        assert_eq!(output["persisted"], json!(true));
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn verify_and_store_returns_repair_hints_without_promoting() {
+        let workspace = temp_workspace("verify-store-diagnostics");
+        let runtime = ServerRuntime::in_memory().with_lean_workspace(&workspace);
+        let output = call_tool(
+            &runtime,
+            "verify_and_store",
+            json!({
+                "lean_source": "theorem t : True := by sorry",
+                "theorem_name": "t",
+                "expected_statement": "True",
+            }),
+        )
+        .unwrap();
+        assert_eq!(output["verified"], json!(false));
+        assert_eq!(output["stored"], json!(false));
+        assert!(!output["diagnostics"].as_array().unwrap().is_empty());
+        assert!(!output["failures"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 }

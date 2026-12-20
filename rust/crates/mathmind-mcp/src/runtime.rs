@@ -4,11 +4,13 @@
 //! it lives behind a mutex), the bounded job tracker, the resolved Lean
 //! workspace, and the counters used by `system_health`.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use mathmind_core::schemas::VerificationArtifactDTO;
 use mathmind_knowledge::KnowledgeRepository;
 use mathmind_knowledge::time::now_iso;
 use mathmind_lean::LeanConfig;
@@ -32,6 +34,8 @@ pub struct RuntimeConfig {
     pub db_path: Option<PathBuf>,
     /// Maximum accepted JSON-RPC frame size.
     pub max_frame_bytes: usize,
+    /// Default tool responses to the minimal-token form (`--compact`).
+    pub compact: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -39,7 +43,71 @@ impl Default for RuntimeConfig {
         Self {
             db_path: None,
             max_frame_bytes: MAX_FRAME_BYTES,
+            compact: false,
         }
+    }
+}
+
+/// Bounded cache of passing Lean artifacts.
+///
+/// Entries are keyed by `(theorem_name, expected_statement, source_hash)` so a
+/// cached artifact is only ever reused for the exact same verification input.
+/// Only fully verified artifacts are stored, and the oldest entry is evicted
+/// once [`LeanArtifactCache::CAPACITY`] is reached, keeping memory bounded.
+#[derive(Default)]
+pub struct LeanArtifactCache {
+    entries: Mutex<VecDeque<(String, VerificationArtifactDTO)>>,
+}
+
+impl LeanArtifactCache {
+    /// Maximum number of retained artifacts.
+    pub const CAPACITY: usize = 64;
+
+    /// Empty cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, VecDeque<(String, VerificationArtifactDTO)>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Artifact stored under `key`, if any.
+    #[must_use]
+    pub fn lookup(&self, key: &str) -> Option<VerificationArtifactDTO> {
+        self.lock()
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, artifact)| artifact.clone())
+    }
+
+    /// Store a passing artifact under `key`, evicting the oldest entry when
+    /// full. Non-verified artifacts are never cached.
+    pub fn insert(&self, key: String, artifact: VerificationArtifactDTO) {
+        if !artifact.verified {
+            return;
+        }
+        let mut entries = self.lock();
+        if let Some(position) = entries.iter().position(|(candidate, _)| *candidate == key) {
+            entries.remove(position);
+        }
+        entries.push_back((key, artifact));
+        while entries.len() > Self::CAPACITY {
+            entries.pop_front();
+        }
+    }
+
+    /// Number of cached artifacts.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Whether the cache holds no artifacts.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -51,6 +119,8 @@ pub struct ServerRuntime {
     repository: Mutex<Result<KnowledgeRepository, String>>,
     jobs: JobTracker,
     lean_workspace: Option<PathBuf>,
+    lean_cache: LeanArtifactCache,
+    compact: bool,
     frame_limit: usize,
     tool_calls: AtomicU64,
 }
@@ -93,6 +163,8 @@ impl ServerRuntime {
             repository: Mutex::new(repository),
             jobs: JobTracker::new(),
             lean_workspace: resolve_lean_workspace(),
+            lean_cache: LeanArtifactCache::new(),
+            compact: config.compact,
             frame_limit: config.max_frame_bytes.max(1),
             tool_calls: AtomicU64::new(0),
         }
@@ -101,6 +173,13 @@ impl ServerRuntime {
     /// Runtime backed by an ephemeral in-memory database (tests, `bench`).
     pub fn in_memory() -> Self {
         Self::new(RuntimeConfig::default())
+    }
+
+    /// Override the resolved Lean workspace (tests, embedded callers).
+    #[must_use]
+    pub fn with_lean_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.lean_workspace = Some(workspace.into());
+        self
     }
 
     /// Access the repository through a callback while holding its lock.
@@ -142,6 +221,16 @@ impl ServerRuntime {
     /// Configured SQLite path (`None` for in-memory).
     pub fn db_path(&self) -> Option<&Path> {
         self.db_path.as_deref()
+    }
+
+    /// Bounded cache of passing Lean artifacts shared by tool calls.
+    pub fn lean_cache(&self) -> &LeanArtifactCache {
+        &self.lean_cache
+    }
+
+    /// Whether tool responses default to the minimal-token form (`--compact`).
+    pub fn compact_responses(&self) -> bool {
+        self.compact
     }
 
     /// Accepted frame size.
@@ -232,7 +321,53 @@ impl ServerRuntime {
 
 #[cfg(test)]
 mod tests {
+    use mathmind_core::schemas::JsonMap;
+
     use super::*;
+
+    fn artifact(id: &str, verified: bool) -> VerificationArtifactDTO {
+        VerificationArtifactDTO {
+            id: id.to_owned(),
+            knowledge_item_id: None,
+            backend: "lean4".to_owned(),
+            theorem_name: "t".to_owned(),
+            expected_statement: "True".to_owned(),
+            exit_code: if verified { 0 } else { 1 },
+            stdout: String::new(),
+            stderr: String::new(),
+            has_sorry: false,
+            forbidden_constructs: Vec::new(),
+            axioms_used: Vec::new(),
+            unintended_axioms: Vec::new(),
+            statement_matched: verified,
+            verified,
+            environment: JsonMap::new(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+        }
+    }
+
+    #[test]
+    fn lean_cache_is_bounded_and_only_keeps_verified_artifacts() {
+        let cache = LeanArtifactCache::new();
+        assert!(cache.is_empty());
+        cache.insert("rejected".to_owned(), artifact("va_rejected", false));
+        assert!(cache.lookup("rejected").is_none());
+        cache.insert("passed".to_owned(), artifact("va_passed", true));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.lookup("passed").unwrap().id, "va_passed");
+
+        for index in 0..LeanArtifactCache::CAPACITY {
+            cache.insert(format!("k{index}"), artifact(&format!("va_{index}"), true));
+        }
+        assert_eq!(cache.len(), LeanArtifactCache::CAPACITY);
+        // The oldest entry was evicted once the cap was reached.
+        assert!(cache.lookup("passed").is_none());
+        assert!(
+            cache
+                .lookup(&format!("k{}", LeanArtifactCache::CAPACITY - 1))
+                .is_some()
+        );
+    }
 
     #[test]
     fn in_memory_runtime_is_healthy_and_usable() {

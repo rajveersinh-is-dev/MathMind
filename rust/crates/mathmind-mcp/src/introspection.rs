@@ -12,12 +12,14 @@ use crate::tools::{ToolHandler, tool_specs};
 fn tool_kind(handler: ToolHandler) -> &'static str {
     match handler {
         ToolHandler::Operator(_) => "operator",
-        ToolHandler::BatchInvestigate | ToolHandler::VerifyAndStore => "composite",
+        ToolHandler::BatchInvestigate
+        | ToolHandler::VerifyAndStore
+        | ToolHandler::BatchVerifyLean => "composite",
         _ => "service",
     }
 }
 
-/// Compact description of all 22 tools, 4 prompts, and 2 resources.
+/// Compact description of all 23 tools, 4 prompts, and 2 resources.
 pub fn schema_document() -> Value {
     let tools: Vec<Value> = tool_specs()
         .into_iter()
@@ -94,10 +96,10 @@ mod tests {
     #[test]
     fn schema_document_covers_the_whole_surface() {
         let document = schema_document();
-        assert_eq!(document["counts"]["tools"], json!(22));
+        assert_eq!(document["counts"]["tools"], json!(23));
         assert_eq!(document["counts"]["prompts"], json!(4));
         assert_eq!(document["counts"]["resources"], json!(2));
-        assert_eq!(document["tools"].as_array().unwrap().len(), 22);
+        assert_eq!(document["tools"].as_array().unwrap().len(), 23);
         assert_eq!(document["prompts"].as_array().unwrap().len(), 4);
         assert_eq!(document["resources"].as_array().unwrap().len(), 2);
         for tool in document["tools"].as_array().unwrap() {
@@ -115,6 +117,21 @@ mod tests {
             .filter(|tool| tool["kind"] == json!("operator"))
             .count();
         assert_eq!(operators, 11);
+        let composites = document["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| tool["kind"] == json!("composite"))
+            .count();
+        assert_eq!(composites, 3);
+        assert!(
+            document["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == json!("batch_verify_lean")
+                    && tool["outputSchema"].is_object())
+        );
     }
 
     #[test]
