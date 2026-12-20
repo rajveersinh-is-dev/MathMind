@@ -22,8 +22,11 @@ on:
 #   `lean_workspace` package (toolchain pinned by lean_workspace/lean-toolchain)
 #   and then runs the Lean-backed pytest modules, so the verifier itself is
 #   exercised with a real toolchain.
-# * Mathlib is not vendored in this repository; the workspace builds against
-#   Lean 4 core/Init/Std only (see LIMITATIONS.md).
+# * Mathlib is a Lake dependency of `lean_workspace` (declared in
+#   lean_workspace/lakefile.toml, fetched into lean_workspace/.lake/packages);
+#   it is not vendored in the repository, and the toolchain is pinned by
+#   lean_workspace/lean-toolchain. Builds that do not need Mathlib still work
+#   against Lean core/Init/Std (see LIMITATIONS.md).
 
 jobs:
   backend-tests:
@@ -50,7 +53,7 @@ jobs:
         run: uv sync --frozen --dev
 
       - name: Run Ruff lint
-        run: uv run ruff check backend tests benchmarks demos examples
+        run: uv run ruff check backend tests benchmarks demos examples scripts
 
       - name: Run pytest test suite
         env:
@@ -110,6 +113,55 @@ jobs:
           tests/integration/test_lean_verification.py
           tests/regression/test_wave2_repairs.py
           -q --tb=short
+
+  rust-checks:
+    name: Rust Format, Clippy, Tests & MCP Release Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: rust
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with rustfmt and clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and target directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Lean is intentionally NOT installed in this job. The Lean-backed Rust
+      # tests in crates/mathmind-lean/tests/lean_verification.rs detect the
+      # missing executable and return early with
+      # "skipping: Lean 4 executable not installed on host"; the pure
+      # cancellation test still runs. The lean-verification job above exercises
+      # the verifier against a real Lean 4 toolchain.
+      - name: Run Rust test suite
+        run: cargo test --workspace
+
+      - name: Build release MCP server
+        run: cargo build --release -p mathmind-mcp
 
   frontend-checks:
     name: Frontend Typecheck, Vitest & Build (${{ matrix.os }})
