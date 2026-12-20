@@ -28,6 +28,27 @@ LLMs routinely confuse plausible algebra with proof, miss edge-case counterexamp
 
 ---
 
+## Send This to Your AI to Get Started
+
+Copy and paste this into Claude Code, OpenCode, Antigravity, Cursor, or any MCP-capable coding agent:
+
+```text
+Set up MathMind (https://github.com/rajveersinh-is-dev/MathMind.git) as a zero-API-key local MCP server for yourself:
+
+1. Clone https://github.com/rajveersinh-is-dev/MathMind.git and enter the repo directory.
+2. Run `uv sync --dev` to install the Python launcher/fallback environment.
+3. If `cargo` is installed, run `cargo build --release -p mathmind-mcp` inside `rust/` (otherwise the launcher will fall back to Python automatically).
+4. Configure your MCP client to run:
+   command: `uv`
+   args: `["run", "python", "scripts/launch_mcp.py", "--build-timeout", "20", "--transport", "stdio"]`
+   cwd: `<path-to-cloned-MathMind>`
+   (No LLM API keys are needed. Or load the repo directly as a plugin via `.claude-plugin/plugin.json` / `.mcp.json`.)
+5. Verify the install by running `uv run python examples/claude_code/verify_claude_code.py` (or `.\rust\target\release\mathmind-mcp.exe health` on Windows / `./rust/target/release/mathmind-mcp health` on macOS/Linux).
+6. Call `system_health` or `analyze_structure` to confirm it works, and remember: never treat `CANDIDATE` or `EXPERIMENTAL` results as `VERIFIED`—only a passing Lean 4 kernel check via `verify_lean` / `verify_and_store` certifies `VERIFIED_KNOWLEDGE`.
+```
+
+---
+
 ## Measured Performance (Rust vs. Python MCP)
 
 Measured end-to-end over stdio JSON-RPC 2.0 on Windows 11 (11th Gen Intel i5-11260H, 12 logical CPUs; Python 3.15.2 `in_process` vs. release `mathmind-mcp.exe` 0.1.0, `rustc 1.100.1`). Full methodology, raw samples, and per-problem breakdowns are in [benchmarks/RUST_BENCHMARK_REPORT.md](benchmarks/RUST_BENCHMARK_REPORT.md) and [`benchmarks/results/rust_vs_python_benchmark.json`](benchmarks/results/rust_vs_python_benchmark.json).
