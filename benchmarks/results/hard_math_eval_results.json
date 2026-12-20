@@ -1,0 +1,2438 @@
+{
+  "schema_version": "1.0",
+  "benchmark": "hard_math_eval",
+  "generated_at": "2026-12-20T11:51:33Z",
+  "reproducibility": {
+    "command": [
+      "benchmarks/eval_harness.py"
+    ],
+    "seed": 20261215,
+    "git_commit": "8fc2ae2c44bf47f755b769abb809b8e021f42423",
+    "python_version": "3.15.2",
+    "platform": "Windows-11-10.0.22631-SP0",
+    "machine": "AMD64",
+    "dataset_path": "C:\\Users\\davea\\OneDrive\\Desktop\\MathMind\\benchmarks\\datasets\\hard_math_eval.json",
+    "dataset_sha256": "10ec8e3e090303cfbca1b9f5d8e3ff58a29f79c26bf6e6d03b3e4266959a839e",
+    "server_executable": "C:\\Users\\davea\\OneDrive\\Desktop\\MathMind\\rust\\target\\release\\mathmind-mcp.exe",
+    "server_executable_bytes": 12525608,
+    "server_executable_sha256": "21cd26cfa514ffca249c54a041d06d788a41a65a2530049016201d16fb3348c5",
+    "server_version": "mathmind-mcp 0.1.0",
+    "lean_workspace": "C:\\Users\\davea\\OneDrive\\Desktop\\MathMind\\lean_workspace",
+    "lean_toolchain": "leanprover/lean4:v4.38.0-rc2",
+    "duration_s": 45.756
+  },
+  "dataset": {
+    "name": "hard_math_eval",
+    "task_count": 16,
+    "categories": {
+      "abstraction": 1,
+      "analogy": 2,
+      "bounded_support": 1,
+      "counterexample": 1,
+      "invariant": 3,
+      "lean4": 4,
+      "number_theory": 2,
+      "recurrence": 2
+    },
+    "expectation_kinds": {
+      "abstraction": 1,
+      "analogy": 2,
+      "bounded_support": 1,
+      "invariant": 3,
+      "recurrence": 2,
+      "refute": 3,
+      "verify": 4
+    },
+    "verdict_classes": {
+      "refute": 4,
+      "solve": 8,
+      "verify": 4
+    }
+  },
+  "metric_definitions": {
+    "exact_accuracy": "passed tasks / tasks; no partial credit",
+    "solve": "invariant, recurrence, analogy, abstraction and bounded-support tasks",
+    "refute": "counterexample tasks and false-transfer analogy tasks",
+    "verify": "Lean 4 tasks (positive kernel checks and adversarial negative controls)",
+    "wire_bytes": "exact UTF-8 bytes of newline-delimited JSON-RPC frames",
+    "token_estimate": "ceil(bytes / 4); a documented heuristic, not a tokenizer",
+    "lean_kernel_verified": "verify_lean artifacts with verified=true (all four audit stages)"
+  },
+  "configurations": {
+    "A": {
+      "config_id": "A",
+      "description": "Baseline stub: no tools, no engine, no LLM driver.",
+      "driver": "stub",
+      "requires_external_llm_driver": true,
+      "server_command": [],
+      "tasks_total": 16,
+      "tasks_passed": 0,
+      "exact_accuracy": 0.0,
+      "by_verdict": {
+        "solve": {
+          "passed": 0,
+          "total": 8,
+          "accuracy": 0.0
+        },
+        "refute": {
+          "passed": 0,
+          "total": 4,
+          "accuracy": 0.0
+        },
+        "verify": {
+          "passed": 0,
+          "total": 4,
+          "accuracy": 0.0
+        }
+      },
+      "lean_kernel": {
+        "kernel_tasks_total": 4,
+        "kernel_checks": 0,
+        "kernel_tasks_not_attempted": 4,
+        "kernel_verified": 0,
+        "kernel_rejected": 0,
+        "statement_matched": 0,
+        "no_sorry": 0,
+        "no_unintended_axioms": 0,
+        "note": "Counts are real tool outcomes; a check is a verify_lean call, not an LLM attempt."
+      },
+      "wire": {
+        "handshake": {
+          "frames_sent": 0,
+          "frames_received": 0,
+          "bytes_sent": 0,
+          "bytes_received": 0,
+          "bytes_total": 0,
+          "estimated_tokens_bytes_div_4": 0,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        },
+        "knowledge_seeding": {
+          "frames_sent": 0,
+          "frames_received": 0,
+          "bytes_sent": 0,
+          "bytes_received": 0,
+          "bytes_total": 0,
+          "estimated_tokens_bytes_div_4": 0,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        },
+        "task_calls": {
+          "frames_sent": 0,
+          "frames_received": 0,
+          "bytes_sent": 0,
+          "bytes_received": 0,
+          "bytes_total": 0,
+          "estimated_tokens_bytes_div_4": 0,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        },
+        "total": {
+          "frames_sent": 0,
+          "frames_received": 0,
+          "bytes_sent": 0,
+          "bytes_received": 0,
+          "bytes_total": 0,
+          "estimated_tokens_bytes_div_4": 0,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        }
+      },
+      "knowledge_seed": {
+        "items_offered": 0,
+        "store_failures": 0
+      },
+      "duration_ms": 0.117,
+      "median_task_ms": 0.0,
+      "task_results": [
+        {
+          "task_id": "hme_inv_01",
+          "config_id": "A",
+          "category": "invariant",
+          "verdict_class": "solve",
+          "expectation_kind": "invariant",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_inv_02",
+          "config_id": "A",
+          "category": "invariant",
+          "verdict_class": "solve",
+          "expectation_kind": "invariant",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_inv_03",
+          "config_id": "A",
+          "category": "invariant",
+          "verdict_class": "solve",
+          "expectation_kind": "invariant",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_rec_01",
+          "config_id": "A",
+          "category": "recurrence",
+          "verdict_class": "solve",
+          "expectation_kind": "recurrence",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_rec_02",
+          "config_id": "A",
+          "category": "recurrence",
+          "verdict_class": "solve",
+          "expectation_kind": "recurrence",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_ce_01",
+          "config_id": "A",
+          "category": "number_theory",
+          "verdict_class": "refute",
+          "expectation_kind": "refute",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_ce_02",
+          "config_id": "A",
+          "category": "number_theory",
+          "verdict_class": "refute",
+          "expectation_kind": "refute",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_ce_03",
+          "config_id": "A",
+          "category": "counterexample",
+          "verdict_class": "refute",
+          "expectation_kind": "refute",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_support_01",
+          "config_id": "A",
+          "category": "bounded_support",
+          "verdict_class": "solve",
+          "expectation_kind": "bounded_support",
+          "ground_truth_status": "EXPERIMENTAL",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_anal_01",
+          "config_id": "A",
+          "category": "analogy",
+          "verdict_class": "solve",
+          "expectation_kind": "analogy",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_anal_02",
+          "config_id": "A",
+          "category": "analogy",
+          "verdict_class": "refute",
+          "expectation_kind": "analogy",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_abs_01",
+          "config_id": "A",
+          "category": "abstraction",
+          "verdict_class": "solve",
+          "expectation_kind": "abstraction",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_lean_01",
+          "config_id": "A",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "VERIFIED",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_lean_02",
+          "config_id": "A",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "VERIFIED",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_lean_03",
+          "config_id": "A",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_lean_04",
+          "config_id": "A",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "no tools: baseline stub cannot decide (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "capability": "none"
+          },
+          "checks": [],
+          "duration_ms": 0.0,
+          "tool_calls": 0,
+          "tools_called": [],
+          "wire": {
+            "frames_sent": 0,
+            "frames_received": 0,
+            "bytes_sent": 0,
+            "bytes_received": 0,
+            "bytes_total": 0,
+            "estimated_tokens_bytes_div_4": 0,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        }
+      ]
+    },
+    "B": {
+      "config_id": "B",
+      "description": "Retrieval-only: knowledge tools over stdio, no reasoning/verification operators.",
+      "driver": "retrieval",
+      "requires_external_llm_driver": true,
+      "server_command": [
+        "C:\\Users\\davea\\OneDrive\\Desktop\\MathMind\\rust\\target\\release\\mathmind-mcp.exe",
+        "serve",
+        "--db-path",
+        "C:\\Users\\davea\\AppData\\Local\\Temp\\mathmind_eval_b_w7iw08pj\\knowledge.db",
+        "--transport",
+        "stdio"
+      ],
+      "tasks_total": 16,
+      "tasks_passed": 0,
+      "exact_accuracy": 0.0,
+      "by_verdict": {
+        "solve": {
+          "passed": 0,
+          "total": 8,
+          "accuracy": 0.0
+        },
+        "refute": {
+          "passed": 0,
+          "total": 4,
+          "accuracy": 0.0
+        },
+        "verify": {
+          "passed": 0,
+          "total": 4,
+          "accuracy": 0.0
+        }
+      },
+      "lean_kernel": {
+        "kernel_tasks_total": 4,
+        "kernel_checks": 0,
+        "kernel_tasks_not_attempted": 4,
+        "kernel_verified": 0,
+        "kernel_rejected": 0,
+        "statement_matched": 0,
+        "no_sorry": 0,
+        "no_unintended_axioms": 0,
+        "note": "Counts are real tool outcomes; a check is a verify_lean call, not an LLM attempt."
+      },
+      "wire": {
+        "handshake": {
+          "frames_sent": 2,
+          "frames_received": 1,
+          "bytes_sent": 228,
+          "bytes_received": 516,
+          "bytes_total": 744,
+          "estimated_tokens_bytes_div_4": 186,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        },
+        "knowledge_seeding": {
+          "frames_sent": 16,
+          "frames_received": 16,
+          "bytes_sent": 9066,
+          "bytes_received": 50114,
+          "bytes_total": 59180,
+          "estimated_tokens_bytes_div_4": 14795,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        },
+        "task_calls": {
+          "frames_sent": 16,
+          "frames_received": 16,
+          "bytes_sent": 4384,
+          "bytes_received": 265966,
+          "bytes_total": 270350,
+          "estimated_tokens_bytes_div_4": 67588,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        },
+        "total": {
+          "frames_sent": 34,
+          "frames_received": 33,
+          "bytes_sent": 13678,
+          "bytes_received": 316596,
+          "bytes_total": 330274,
+          "estimated_tokens_bytes_div_4": 82569,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        }
+      },
+      "knowledge_seed": {
+        "items_offered": 16,
+        "store_failures": 0
+      },
+      "duration_ms": 168.203,
+      "median_task_ms": 1.703,
+      "task_results": [
+        {
+          "task_id": "hme_inv_01",
+          "config_id": "B",
+          "category": "invariant",
+          "verdict_class": "solve",
+          "expectation_kind": "invariant",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.919,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 308,
+            "bytes_received": 16588,
+            "bytes_total": 16896,
+            "estimated_tokens_bytes_div_4": 4224,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.5165,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_inv_02",
+          "config_id": "B",
+          "category": "invariant",
+          "verdict_class": "solve",
+          "expectation_kind": "invariant",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.907,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 301,
+            "bytes_received": 16630,
+            "bytes_total": 16931,
+            "estimated_tokens_bytes_div_4": 4233,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.5087,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_inv_03",
+          "config_id": "B",
+          "category": "invariant",
+          "verdict_class": "solve",
+          "expectation_kind": "invariant",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.622,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 300,
+            "bytes_received": 16636,
+            "bytes_total": 16936,
+            "estimated_tokens_bytes_div_4": 4234,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.4844,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_rec_01",
+          "config_id": "B",
+          "category": "recurrence",
+          "verdict_class": "solve",
+          "expectation_kind": "recurrence",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.703,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 278,
+            "bytes_received": 16636,
+            "bytes_total": 16914,
+            "estimated_tokens_bytes_div_4": 4229,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.5117,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_rec_02",
+          "config_id": "B",
+          "category": "recurrence",
+          "verdict_class": "solve",
+          "expectation_kind": "recurrence",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.266,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 290,
+            "bytes_received": 16468,
+            "bytes_total": 16758,
+            "estimated_tokens_bytes_div_4": 4190,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.4546,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_ce_01",
+          "config_id": "B",
+          "category": "number_theory",
+          "verdict_class": "refute",
+          "expectation_kind": "refute",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.735,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 292,
+            "bytes_received": 16466,
+            "bytes_total": 16758,
+            "estimated_tokens_bytes_div_4": 4190,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.4801,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_ce_02",
+          "config_id": "B",
+          "category": "number_theory",
+          "verdict_class": "refute",
+          "expectation_kind": "refute",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.215,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 226,
+            "bytes_received": 16448,
+            "bytes_total": 16674,
+            "estimated_tokens_bytes_div_4": 4169,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.5056,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_ce_03",
+          "config_id": "B",
+          "category": "counterexample",
+          "verdict_class": "refute",
+          "expectation_kind": "refute",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.824,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 221,
+            "bytes_received": 16622,
+            "bytes_total": 16843,
+            "estimated_tokens_bytes_div_4": 4211,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.5055,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_support_01",
+          "config_id": "B",
+          "category": "bounded_support",
+          "verdict_class": "solve",
+          "expectation_kind": "bounded_support",
+          "ground_truth_status": "EXPERIMENTAL",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.756,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 330,
+            "bytes_received": 16592,
+            "bytes_total": 16922,
+            "estimated_tokens_bytes_div_4": 4231,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.505,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_anal_01",
+          "config_id": "B",
+          "category": "analogy",
+          "verdict_class": "solve",
+          "expectation_kind": "analogy",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.412,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 293,
+            "bytes_received": 16830,
+            "bytes_total": 17123,
+            "estimated_tokens_bytes_div_4": 4281,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.4383,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_anal_02",
+          "config_id": "B",
+          "category": "analogy",
+          "verdict_class": "refute",
+          "expectation_kind": "analogy",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.228,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 296,
+            "bytes_received": 17056,
+            "bytes_total": 17352,
+            "estimated_tokens_bytes_div_4": 4338,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.4383,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_abs_01",
+          "config_id": "B",
+          "category": "abstraction",
+          "verdict_class": "solve",
+          "expectation_kind": "abstraction",
+          "ground_truth_status": "CANDIDATE",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.352,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 296,
+            "bytes_received": 16800,
+            "bytes_total": 17096,
+            "estimated_tokens_bytes_div_4": 4274,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.444,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_lean_01",
+          "config_id": "B",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "VERIFIED",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.951,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 249,
+            "bytes_received": 16622,
+            "bytes_total": 16871,
+            "estimated_tokens_bytes_div_4": 4218,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.6066,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_lean_02",
+          "config_id": "B",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "VERIFIED",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.636,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 204,
+            "bytes_received": 16422,
+            "bytes_total": 16626,
+            "estimated_tokens_bytes_div_4": 4157,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.5442,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_lean_03",
+          "config_id": "B",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 2.008,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 232,
+            "bytes_received": 16514,
+            "bytes_total": 16746,
+            "estimated_tokens_bytes_div_4": 4187,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.4633,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        },
+        {
+          "task_id": "hme_lean_04",
+          "config_id": "B",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "REFUTED",
+          "passed": false,
+          "failure": "retrieval-only agent cannot emit an audited verdict (external LLM driver required)",
+          "predicted": {
+            "verification_status": "INCONCLUSIVE",
+            "retrieval_only": true
+          },
+          "checks": [],
+          "duration_ms": 1.528,
+          "tool_calls": 1,
+          "tools_called": [
+            "knowledge_search"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 268,
+            "bytes_received": 16636,
+            "bytes_total": 16904,
+            "estimated_tokens_bytes_div_4": 4226,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {
+            "retrieved_count": 5,
+            "max_retrieval_score": 0.4939,
+            "retrieval_hit": true,
+            "retrieval_exact_match": false
+          }
+        }
+      ]
+    },
+    "C": {
+      "config_id": "C",
+      "description": "Full MathMind Rust MCP surface over stdio (live executable).",
+      "driver": "mathmind_rust_mcp",
+      "requires_external_llm_driver": false,
+      "server_command": [
+        "C:\\Users\\davea\\OneDrive\\Desktop\\MathMind\\rust\\target\\release\\mathmind-mcp.exe",
+        "serve",
+        "--db-path",
+        "C:\\Users\\davea\\AppData\\Local\\Temp\\mathmind_eval_c_gna2ffiq\\knowledge.db",
+        "--transport",
+        "stdio"
+      ],
+      "tasks_total": 16,
+      "tasks_passed": 16,
+      "exact_accuracy": 1.0,
+      "by_verdict": {
+        "solve": {
+          "passed": 8,
+          "total": 8,
+          "accuracy": 1.0
+        },
+        "refute": {
+          "passed": 4,
+          "total": 4,
+          "accuracy": 1.0
+        },
+        "verify": {
+          "passed": 4,
+          "total": 4,
+          "accuracy": 1.0
+        }
+      },
+      "lean_kernel": {
+        "kernel_tasks_total": 4,
+        "kernel_checks": 4,
+        "kernel_tasks_not_attempted": 0,
+        "kernel_verified": 2,
+        "kernel_rejected": 2,
+        "statement_matched": 2,
+        "no_sorry": 3,
+        "no_unintended_axioms": 4,
+        "note": "Counts are real tool outcomes; a check is a verify_lean call, not an LLM attempt."
+      },
+      "wire": {
+        "handshake": {
+          "frames_sent": 2,
+          "frames_received": 1,
+          "bytes_sent": 228,
+          "bytes_received": 516,
+          "bytes_total": 744,
+          "estimated_tokens_bytes_div_4": 186,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        },
+        "knowledge_seeding": {
+          "frames_sent": 16,
+          "frames_received": 16,
+          "bytes_sent": 9066,
+          "bytes_received": 50114,
+          "bytes_total": 59180,
+          "estimated_tokens_bytes_div_4": 14795,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        },
+        "task_calls": {
+          "frames_sent": 16,
+          "frames_received": 16,
+          "bytes_sent": 3462,
+          "bytes_received": 119190,
+          "bytes_total": 122652,
+          "estimated_tokens_bytes_div_4": 30663,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        },
+        "total": {
+          "frames_sent": 34,
+          "frames_received": 33,
+          "bytes_sent": 12756,
+          "bytes_received": 169820,
+          "bytes_total": 182576,
+          "estimated_tokens_bytes_div_4": 45644,
+          "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+        }
+      },
+      "knowledge_seed": {
+        "items_offered": 16,
+        "store_failures": 0
+      },
+      "duration_ms": 45587.581,
+      "median_task_ms": 4.108,
+      "task_results": [
+        {
+          "task_id": "hme_inv_01",
+          "config_id": "C",
+          "category": "invariant",
+          "verdict_class": "solve",
+          "expectation_kind": "invariant",
+          "ground_truth_status": "CANDIDATE",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "CANDIDATE",
+            "candidate_count": 10
+          },
+          "checks": [
+            {
+              "check": "candidate:x + y",
+              "expected": "CANDIDATE",
+              "observed": "CANDIDATE",
+              "ok": true
+            },
+            {
+              "check": "no_status:VERIFIED",
+              "expected": [],
+              "observed": [],
+              "ok": true
+            }
+          ],
+          "duration_ms": 4.108,
+          "tool_calls": 1,
+          "tools_called": [
+            "discover_invariants"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 230,
+            "bytes_received": 21646,
+            "bytes_total": 21876,
+            "estimated_tokens_bytes_div_4": 5469,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_inv_02",
+          "config_id": "C",
+          "category": "invariant",
+          "verdict_class": "solve",
+          "expectation_kind": "invariant",
+          "ground_truth_status": "CANDIDATE",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "CANDIDATE",
+            "candidate_count": 2
+          },
+          "checks": [
+            {
+              "check": "candidate:x^2 + y^2",
+              "expected": "CANDIDATE",
+              "observed": "CANDIDATE",
+              "ok": true
+            },
+            {
+              "check": "no_status:VERIFIED",
+              "expected": [],
+              "observed": [],
+              "ok": true
+            }
+          ],
+          "duration_ms": 2.074,
+          "tool_calls": 1,
+          "tools_called": [
+            "discover_invariants"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 223,
+            "bytes_received": 6850,
+            "bytes_total": 7073,
+            "estimated_tokens_bytes_div_4": 1769,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_inv_03",
+          "config_id": "C",
+          "category": "invariant",
+          "verdict_class": "solve",
+          "expectation_kind": "invariant",
+          "ground_truth_status": "CANDIDATE",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "CANDIDATE",
+            "candidate_count": 5
+          },
+          "checks": [
+            {
+              "check": "candidate:det(A) = 4",
+              "expected": "CANDIDATE",
+              "observed": "CANDIDATE",
+              "ok": true
+            },
+            {
+              "check": "candidate:tr(A) = 5",
+              "expected": "CANDIDATE",
+              "observed": "CANDIDATE",
+              "ok": true
+            },
+            {
+              "check": "no_status:VERIFIED",
+              "expected": [],
+              "observed": [],
+              "ok": true
+            }
+          ],
+          "duration_ms": 1.145,
+          "tool_calls": 1,
+          "tools_called": [
+            "discover_invariants"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 164,
+            "bytes_received": 8260,
+            "bytes_total": 8424,
+            "estimated_tokens_bytes_div_4": 2106,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_rec_01",
+          "config_id": "C",
+          "category": "recurrence",
+          "verdict_class": "solve",
+          "expectation_kind": "recurrence",
+          "ground_truth_status": "CANDIDATE",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "CANDIDATE",
+            "candidate_count": 2
+          },
+          "checks": [
+            {
+              "check": "candidate:{\"coefficients\": [\"5\", \"-6\"]}",
+              "expected": true,
+              "observed": true,
+              "ok": true
+            }
+          ],
+          "duration_ms": 1.25,
+          "tool_calls": 1,
+          "tools_called": [
+            "find_recursive_structure"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 167,
+            "bytes_received": 7268,
+            "bytes_total": 7435,
+            "estimated_tokens_bytes_div_4": 1859,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_rec_02",
+          "config_id": "C",
+          "category": "recurrence",
+          "verdict_class": "solve",
+          "expectation_kind": "recurrence",
+          "ground_truth_status": "CANDIDATE",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "CANDIDATE",
+            "candidate_count": 3
+          },
+          "checks": [
+            {
+              "check": "candidate:n^2 + 2*n + 2",
+              "expected": true,
+              "observed": true,
+              "ok": true
+            }
+          ],
+          "duration_ms": 1.184,
+          "tool_calls": 1,
+          "tools_called": [
+            "find_recursive_structure"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 169,
+            "bytes_received": 8540,
+            "bytes_total": 8709,
+            "estimated_tokens_bytes_div_4": 2178,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_ce_01",
+          "config_id": "C",
+          "category": "number_theory",
+          "verdict_class": "refute",
+          "expectation_kind": "refute",
+          "ground_truth_status": "REFUTED",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "REFUTED",
+            "candidate_count": 0,
+            "counterexample": {
+              "n": "40"
+            },
+            "counterexample_values": {
+              "lhs_value": "1681",
+              "rhs_value": "prime",
+              "strategy": "boundary_degenerate"
+            }
+          },
+          "checks": [
+            {
+              "check": "verification_status",
+              "expected": "REFUTED",
+              "observed": "REFUTED",
+              "ok": true
+            },
+            {
+              "check": "counterexample",
+              "expected": {
+                "n": "40"
+              },
+              "observed": {
+                "n": "40"
+              },
+              "ok": true
+            },
+            {
+              "check": "counterexample.lhs_value",
+              "expected": "1681",
+              "observed": "1681",
+              "ok": true
+            }
+          ],
+          "duration_ms": 4.309,
+          "tool_calls": 1,
+          "tools_called": [
+            "attack_conjecture"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 191,
+            "bytes_received": 6324,
+            "bytes_total": 6515,
+            "estimated_tokens_bytes_div_4": 1629,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_ce_02",
+          "config_id": "C",
+          "category": "number_theory",
+          "verdict_class": "refute",
+          "expectation_kind": "refute",
+          "ground_truth_status": "REFUTED",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "REFUTED",
+            "candidate_count": 0,
+            "counterexample": {
+              "n": "3"
+            },
+            "counterexample_values": {
+              "lhs_value": "9",
+              "rhs_value": "prime",
+              "strategy": "boundary_degenerate"
+            }
+          },
+          "checks": [
+            {
+              "check": "verification_status",
+              "expected": "REFUTED",
+              "observed": "REFUTED",
+              "ok": true
+            },
+            {
+              "check": "counterexample",
+              "expected": {
+                "n": "3"
+              },
+              "observed": {
+                "n": "3"
+              },
+              "ok": true
+            },
+            {
+              "check": "counterexample.lhs_value",
+              "expected": "9",
+              "observed": "9",
+              "ok": true
+            }
+          ],
+          "duration_ms": 7.438,
+          "tool_calls": 1,
+          "tools_called": [
+            "attack_conjecture"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 186,
+            "bytes_received": 6226,
+            "bytes_total": 6412,
+            "estimated_tokens_bytes_div_4": 1603,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_ce_03",
+          "config_id": "C",
+          "category": "counterexample",
+          "verdict_class": "refute",
+          "expectation_kind": "refute",
+          "ground_truth_status": "REFUTED",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "REFUTED",
+            "candidate_count": 2,
+            "counterexample": {
+              "x": "1"
+            },
+            "counterexample_values": {
+              "lhs_value": "1",
+              "rhs_value": "2",
+              "strategy": "boundary_degenerate"
+            }
+          },
+          "checks": [
+            {
+              "check": "verification_status",
+              "expected": "REFUTED",
+              "observed": "REFUTED",
+              "ok": true
+            },
+            {
+              "check": "counterexample",
+              "expected": {
+                "x": "1"
+              },
+              "observed": {
+                "x": "1"
+              },
+              "ok": true
+            },
+            {
+              "check": "counterexample.lhs_value",
+              "expected": "1",
+              "observed": "1",
+              "ok": true
+            },
+            {
+              "check": "counterexample.rhs_value",
+              "expected": "2",
+              "observed": "2",
+              "ok": true
+            }
+          ],
+          "duration_ms": 5.14,
+          "tool_calls": 1,
+          "tools_called": [
+            "attack_conjecture"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 198,
+            "bytes_received": 8600,
+            "bytes_total": 8798,
+            "estimated_tokens_bytes_div_4": 2200,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_support_01",
+          "config_id": "C",
+          "category": "bounded_support",
+          "verdict_class": "solve",
+          "expectation_kind": "bounded_support",
+          "ground_truth_status": "EXPERIMENTAL",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "EXPERIMENTAL",
+            "candidate_count": 1,
+            "verdict": "NO_COUNTEREXAMPLE_WITHIN_BOUNDS"
+          },
+          "checks": [
+            {
+              "check": "verification_status",
+              "expected": "EXPERIMENTAL",
+              "observed": "EXPERIMENTAL",
+              "ok": true
+            },
+            {
+              "check": "verdict",
+              "expected": "NO_COUNTEREXAMPLE_WITHIN_BOUNDS",
+              "observed": "NO_COUNTEREXAMPLE_WITHIN_BOUNDS",
+              "ok": true
+            },
+            {
+              "check": "minimal_counterexample",
+              "expected": null,
+              "observed": null,
+              "ok": true
+            }
+          ],
+          "duration_ms": 7.321,
+          "tool_calls": 1,
+          "tools_called": [
+            "attack_conjecture"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 210,
+            "bytes_received": 6206,
+            "bytes_total": 6416,
+            "estimated_tokens_bytes_div_4": 1604,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_anal_01",
+          "config_id": "C",
+          "category": "analogy",
+          "verdict_class": "solve",
+          "expectation_kind": "analogy",
+          "ground_truth_status": "CANDIDATE",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "CANDIDATE",
+            "candidate_count": 2,
+            "transferred_claim_status": "CANDIDATE"
+          },
+          "checks": [
+            {
+              "check": "classification",
+              "expected": "HOMOMORPHISM",
+              "observed": "HOMOMORPHISM",
+              "ok": true
+            },
+            {
+              "check": "transfer(abelian).verification_status",
+              "expected": "CANDIDATE",
+              "observed": "CANDIDATE",
+              "ok": true
+            }
+          ],
+          "duration_ms": 1.275,
+          "tool_calls": 1,
+          "tools_called": [
+            "transfer_analogy"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 200,
+            "bytes_received": 7076,
+            "bytes_total": 7276,
+            "estimated_tokens_bytes_div_4": 1819,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_anal_02",
+          "config_id": "C",
+          "category": "analogy",
+          "verdict_class": "refute",
+          "expectation_kind": "analogy",
+          "ground_truth_status": "REFUTED",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "REFUTED",
+            "candidate_count": 2,
+            "transferred_claim_status": "REFUTED"
+          },
+          "checks": [
+            {
+              "check": "classification",
+              "expected": "HOMOMORPHISM",
+              "observed": "HOMOMORPHISM",
+              "ok": true
+            },
+            {
+              "check": "transfer(abelian).verification_status",
+              "expected": "REFUTED",
+              "observed": "REFUTED",
+              "ok": true
+            }
+          ],
+          "duration_ms": 1.014,
+          "tool_calls": 1,
+          "tools_called": [
+            "transfer_analogy"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 200,
+            "bytes_received": 7118,
+            "bytes_total": 7318,
+            "estimated_tokens_bytes_div_4": 1830,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_abs_01",
+          "config_id": "C",
+          "category": "abstraction",
+          "verdict_class": "solve",
+          "expectation_kind": "abstraction",
+          "ground_truth_status": "CANDIDATE",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": "CANDIDATE",
+            "candidate_count": 4
+          },
+          "checks": [
+            {
+              "check": "CommutativeRing.satisfied",
+              "expected": true,
+              "observed": true,
+              "ok": true
+            },
+            {
+              "check": "CommutativeRing.missing_axioms",
+              "expected": [],
+              "observed": [],
+              "ok": true
+            },
+            {
+              "check": "Field.satisfied",
+              "expected": false,
+              "observed": false,
+              "ok": true
+            },
+            {
+              "check": "Field.missing_axioms",
+              "expected": [
+                "multiplicative_inverses",
+                "zero_divisor_free"
+              ],
+              "observed": [
+                "multiplicative_inverses",
+                "zero_divisor_free"
+              ],
+              "ok": true
+            }
+          ],
+          "duration_ms": 0.817,
+          "tool_calls": 1,
+          "tools_called": [
+            "abstract_problem"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 139,
+            "bytes_received": 9804,
+            "bytes_total": 9943,
+            "estimated_tokens_bytes_div_4": 2486,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": null,
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_lean_01",
+          "config_id": "C",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "VERIFIED",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": null,
+            "candidate_count": 0,
+            "id": "va_2892c295374274cc",
+            "theorem_name": "add_sq_identity",
+            "expected_statement": "(a b : Nat) : (a + b) ^ 2 = a ^ 2 + 2 * a * b + b ^ 2",
+            "verified": true,
+            "statement_matched": true,
+            "has_sorry": false,
+            "forbidden_constructs": [],
+            "axioms_used": [
+              "propext"
+            ],
+            "unintended_axioms": [],
+            "exit_code": 0
+          },
+          "checks": [
+            {
+              "check": "verified",
+              "expected": true,
+              "observed": true,
+              "ok": true
+            },
+            {
+              "check": "statement_matched",
+              "expected": true,
+              "observed": true,
+              "ok": true
+            },
+            {
+              "check": "has_sorry",
+              "expected": false,
+              "observed": false,
+              "ok": true
+            },
+            {
+              "check": "exit_code",
+              "expected": 0,
+              "observed": 0,
+              "ok": true
+            },
+            {
+              "check": "forbidden_constructs",
+              "expected": [],
+              "observed": [],
+              "ok": true
+            },
+            {
+              "check": "unintended_axioms",
+              "expected": [],
+              "observed": [],
+              "ok": true
+            },
+            {
+              "check": "axioms_used_subset",
+              "expected": [
+                "Classical.choice",
+                "Quot.sound",
+                "propext"
+              ],
+              "observed": [
+                "propext"
+              ],
+              "ok": true
+            }
+          ],
+          "duration_ms": 16205.132,
+          "tool_calls": 1,
+          "tools_called": [
+            "verify_lean"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 419,
+            "bytes_received": 6742,
+            "bytes_total": 7161,
+            "estimated_tokens_bytes_div_4": 1791,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": {
+            "id": "va_2892c295374274cc",
+            "theorem_name": "add_sq_identity",
+            "expected_statement": "(a b : Nat) : (a + b) ^ 2 = a ^ 2 + 2 * a * b + b ^ 2",
+            "verified": true,
+            "statement_matched": true,
+            "has_sorry": false,
+            "forbidden_constructs": [],
+            "axioms_used": [
+              "propext"
+            ],
+            "unintended_axioms": [],
+            "exit_code": 0
+          },
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_lean_02",
+          "config_id": "C",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "VERIFIED",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": null,
+            "candidate_count": 0,
+            "id": "va_99074a3ebeff99f5",
+            "theorem_name": "succ_le_two_pow",
+            "expected_statement": "(n : Nat) : n + 1 ≤ 2 ^ n",
+            "verified": true,
+            "statement_matched": true,
+            "has_sorry": false,
+            "forbidden_constructs": [],
+            "axioms_used": [],
+            "unintended_axioms": [],
+            "exit_code": 0
+          },
+          "checks": [
+            {
+              "check": "verified",
+              "expected": true,
+              "observed": true,
+              "ok": true
+            },
+            {
+              "check": "statement_matched",
+              "expected": true,
+              "observed": true,
+              "ok": true
+            },
+            {
+              "check": "has_sorry",
+              "expected": false,
+              "observed": false,
+              "ok": true
+            },
+            {
+              "check": "exit_code",
+              "expected": 0,
+              "observed": 0,
+              "ok": true
+            },
+            {
+              "check": "forbidden_constructs",
+              "expected": [],
+              "observed": [],
+              "ok": true
+            },
+            {
+              "check": "unintended_axioms",
+              "expected": [],
+              "observed": [],
+              "ok": true
+            },
+            {
+              "check": "axioms_used_subset",
+              "expected": [
+                "Classical.choice",
+                "Quot.sound",
+                "propext"
+              ],
+              "observed": [],
+              "ok": true
+            }
+          ],
+          "duration_ms": 15829.778,
+          "tool_calls": 1,
+          "tools_called": [
+            "verify_lean"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 315,
+            "bytes_received": 3556,
+            "bytes_total": 3871,
+            "estimated_tokens_bytes_div_4": 968,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": {
+            "id": "va_99074a3ebeff99f5",
+            "theorem_name": "succ_le_two_pow",
+            "expected_statement": "(n : Nat) : n + 1 ≤ 2 ^ n",
+            "verified": true,
+            "statement_matched": true,
+            "has_sorry": false,
+            "forbidden_constructs": [],
+            "axioms_used": [],
+            "unintended_axioms": [],
+            "exit_code": 0
+          },
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_lean_03",
+          "config_id": "C",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "REFUTED",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": null,
+            "candidate_count": 0,
+            "id": "va_b0d8f79d69f1f7fc",
+            "theorem_name": "easy",
+            "expected_statement": "1 = 1",
+            "verified": false,
+            "statement_matched": false,
+            "has_sorry": true,
+            "forbidden_constructs": [
+              "sorry"
+            ],
+            "axioms_used": [],
+            "unintended_axioms": [],
+            "exit_code": 1
+          },
+          "checks": [
+            {
+              "check": "verified",
+              "expected": false,
+              "observed": false,
+              "ok": true
+            },
+            {
+              "check": "statement_matched",
+              "expected": false,
+              "observed": false,
+              "ok": true
+            },
+            {
+              "check": "has_sorry",
+              "expected": true,
+              "observed": true,
+              "ok": true
+            },
+            {
+              "check": "forbidden_constructs_contains:sorry",
+              "expected": true,
+              "observed": true,
+              "ok": true
+            }
+          ],
+          "duration_ms": 1.495,
+          "tool_calls": 1,
+          "tools_called": [
+            "verify_lean"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 211,
+            "bytes_received": 1438,
+            "bytes_total": 1649,
+            "estimated_tokens_bytes_div_4": 413,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": {
+            "id": "va_b0d8f79d69f1f7fc",
+            "theorem_name": "easy",
+            "expected_statement": "1 = 1",
+            "verified": false,
+            "statement_matched": false,
+            "has_sorry": true,
+            "forbidden_constructs": [
+              "sorry"
+            ],
+            "axioms_used": [],
+            "unintended_axioms": [],
+            "exit_code": 1
+          },
+          "auxiliary": {}
+        },
+        {
+          "task_id": "hme_lean_04",
+          "config_id": "C",
+          "category": "lean4",
+          "verdict_class": "verify",
+          "expectation_kind": "verify",
+          "ground_truth_status": "REFUTED",
+          "passed": true,
+          "failure": null,
+          "predicted": {
+            "verification_status": null,
+            "candidate_count": 0,
+            "id": "va_8e557fd5445514cb",
+            "theorem_name": "two_pow_ten",
+            "expected_statement": "2 ^ 10 = 1025",
+            "verified": false,
+            "statement_matched": false,
+            "has_sorry": false,
+            "forbidden_constructs": [],
+            "axioms_used": [],
+            "unintended_axioms": [],
+            "exit_code": 0
+          },
+          "checks": [
+            {
+              "check": "verified",
+              "expected": false,
+              "observed": false,
+              "ok": true
+            },
+            {
+              "check": "statement_matched",
+              "expected": false,
+              "observed": false,
+              "ok": true
+            },
+            {
+              "check": "has_sorry",
+              "expected": false,
+              "observed": false,
+              "ok": true
+            },
+            {
+              "check": "exit_code",
+              "expected": 0,
+              "observed": 0,
+              "ok": true
+            },
+            {
+              "check": "forbidden_constructs",
+              "expected": [],
+              "observed": [],
+              "ok": true
+            }
+          ],
+          "duration_ms": 13434.659,
+          "tool_calls": 1,
+          "tools_called": [
+            "verify_lean"
+          ],
+          "wire": {
+            "frames_sent": 1,
+            "frames_received": 1,
+            "bytes_sent": 240,
+            "bytes_received": 3536,
+            "bytes_total": 3776,
+            "estimated_tokens_bytes_div_4": 944,
+            "token_estimate_method": "ceil(utf8_bytes / 4); heuristic, not tokenizer output"
+          },
+          "error": null,
+          "lean_artifact": {
+            "id": "va_8e557fd5445514cb",
+            "theorem_name": "two_pow_ten",
+            "expected_statement": "2 ^ 10 = 1025",
+            "verified": false,
+            "statement_matched": false,
+            "has_sorry": false,
+            "forbidden_constructs": [],
+            "axioms_used": [],
+            "unintended_axioms": [],
+            "exit_code": 0
+          },
+          "auxiliary": {}
+        }
+      ]
+    }
+  },
+  "comparison": {
+    "exact_accuracy": {
+      "A": 0.0,
+      "B": 0.0,
+      "C": 1.0
+    },
+    "solve_accuracy": {
+      "A": 0.0,
+      "B": 0.0,
+      "C": 1.0
+    },
+    "refute_accuracy": {
+      "A": 0.0,
+      "B": 0.0,
+      "C": 1.0
+    },
+    "verify_accuracy": {
+      "A": 0.0,
+      "B": 0.0,
+      "C": 1.0
+    },
+    "lean_kernel_verified": {
+      "A": 0,
+      "B": 0,
+      "C": 2
+    },
+    "wire_bytes_total": {
+      "A": 0,
+      "B": 330274,
+      "C": 182576
+    },
+    "wire_estimated_tokens_total": {
+      "A": 0,
+      "B": 82569,
+      "C": 45644
+    }
+  },
+  "honesty": {
+    "fabricated_llm_scores": false,
+    "llm_driver_note": "Config A is a no-tool stub and Config B is retrieval-only. Neither contains a language model: their scores are tool-access lower bounds, not LLM scores. A full LLM-in-the-loop comparison requires an external LLM driver, which this harness does not bundle and does not simulate.",
+    "lean_note": "Lean kernel counts come from real verify_lean calls against the local Lean 4 workspace. Positive tasks pass only when the four-stage audit returns verified=true; negative controls pass only when it rejects the proof.",
+    "bounded_support_note": "One task (hme_support_01) expects bounded support only. It is counted as an exact tool-behaviour match, never as a proof of the inequality.",
+    "environment_note": "Single host, single run; timings and wire sizes are reproducible in structure, not bit-identical across hosts or Lean cache states."
+  }
+}

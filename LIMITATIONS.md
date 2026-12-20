@@ -16,14 +16,14 @@ This document records honest technical, mathematical, security, and host-environ
    - `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY` are absent from the host environment, and none is required.
    - MathMind's core reasoning engines (Modules A–H, Operators 1–11, Orchestrator) are strictly algorithmic and never depend on LLMs.
    - Benchmark Configurations (A)/(B)/(C) run deterministic local algorithmic/retrieval agents; optional OpenAI-compatible HTTP support exists only if an explicit key is supplied at runtime.
-   - Agent integration is zero-key as well: the Claude Code plugin (`.claude-plugin/`, `.mcp.json`) and OpenCode skill (`.opencode/skills/mathmind/`) launch the local MCP server, which exposes 22 tools on the native Rust server or 18 on the Python fallback, with 4 guided prompts and 2 resources.
+   - Agent integration is zero-key as well: the Claude Code plugin (`.claude-plugin/`, `.mcp.json`) and OpenCode skill (`.opencode/skills/mathmind/`) launch the local MCP server, which exposes 23 tools on the native Rust server or 18 on the Python fallback, with 4 guided prompts and 2 resources.
 
 3. **Toolchain Drift Between Host and Repository**:
    - `.python-version` pins Python 3.15 while `pyproject.toml` allows `>=3.12,<3.16`; CI installs 3.15 to match.
    - The host default Lean and the benchmark report's Lean 4.37.1 may differ from the toolchain pinned by `lean_workspace/lean-toolchain` (`v4.38.0-rc2`); only the workspace pin is authoritative for `lake build`.
    - `pyproject.toml` declares `mcp>=2.0.0` while the code and documentation target the `mcp==2.3.0` API.
    - The native Rust server (`rust/`) implements `stdio` only; `streamable-http` and `sse` remain Python-only. `cargo` is not installed on every host (including this one), so `scripts/launch_mcp.py` falls back to the Python server unless a release binary already exists.
-   - The Rust and Python servers do not expose identical tool names: the Rust server has `knowledge_query`, `system_health`, `batch_investigate` and `verify_and_store`, while the Python server has only the 18-tool surface (`knowledge_search`/`knowledge_dependencies` instead of `knowledge_query`). Clients must probe `tools/list` rather than assume one surface.
+   - The Rust and Python servers do not expose identical tool names: the Rust server has `knowledge_query`, `system_health`, `batch_investigate`, `verify_and_store` and `batch_verify_lean`, while the Python server has only the 18-tool surface (`knowledge_search`/`knowledge_dependencies` instead of `knowledge_query`). Clients must probe `tools/list` rather than assume one surface.
    - Lean-backed Rust tests in `rust/crates/mathmind-lean/tests/` detect a missing Lean executable and return early with a skip message; a skip is not a pass.
 
 ---

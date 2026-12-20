@@ -224,3 +224,28 @@ The suite above measures mathematical reasoning quality. The native Rust MCP ser
 - **Capability isolation**: Rust 31/32 checks, Python 32/32; negative controls 8/8 and service checks 5/5 on both. The one Rust miss is `experiment.predicate` (5 tool errors), documented in the report rather than hidden.
 
 These are single-host wall-clock samples and will move between runs; the linked report is the source of truth and keeps the raw JSON samples.
+
+---
+
+## 8. Hard-Mathematics MCP Evaluation (`hard_math_eval`)
+
+A second, separate evaluation targets the live MCP tool surface rather than the Python reasoning stack: [`benchmarks/datasets/hard_math_eval.json`](benchmarks/datasets/hard_math_eval.json) is a curated 16-task set (invariants, recurrences, counterexamples, a bounded-support check, analogies, abstraction, number theory, and Lean 4 kernel verification) and [`benchmarks/eval_harness.py`](benchmarks/eval_harness.py) runs it over stdio against `rust/target/release/mathmind-mcp.exe`. Every task carries an exact ground-truth status/witness and an honesty label; grading is exact match with no partial credit.
+
+Configurations: **A** = no-tool stub, **B** = retrieval-only knowledge tools, **C** = the full Rust MCP surface (one scripted tool call per task). A and B contain no language model; they are tool-access baselines, not LLM scores.
+
+Measured on this host (Windows 11, `mathmind-mcp 0.1.0`, git `8fc2ae2`, seed `20261215`; the full record, including binary and dataset SHA-256 digests, is in [`benchmarks/results/hard_math_eval_results.json`](benchmarks/results/hard_math_eval_results.json)):
+
+| Config | Exact accuracy | Solve / Refute / Verify | Lean kernel | Wire bytes | Est. tokens (bytes/4) |
+| :--- | ---: | :---: | :---: | ---: | ---: |
+| **A** (no tools) | 0.0 (0/16) | 0/8 · 0/4 · 0/4 | 0 checked | 0 | 0 |
+| **B** (retrieval only) | 0.0 (0/16) | 0/8 · 0/4 · 0/4 | 0 checked | 330,274 | 82,569 |
+| **C** (live MCP) | **1.0 (16/16)** | 8/8 · 4/4 · 4/4 | 4 checked: 2 verified, 2 negative controls rejected | 182,576 | 45,644 |
+
+Config C solved every task and used *fewer* wire bytes than retrieval-only B, because each task is answered by one targeted tool call instead of a broad search response. Token counts are the documented `ceil(bytes / 4)` estimate, not tokenizer output; this is one host and one run.
+
+Reproduce:
+
+```powershell
+uv run python benchmarks/eval_harness.py
+uv run python benchmarks/eval_harness.py --configs C --task-id hme_lean_01
+```

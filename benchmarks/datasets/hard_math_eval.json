@@ -1,0 +1,571 @@
+{
+  "schema_version": "1.0",
+  "name": "hard_math_eval",
+  "description": "Curated 16-problem hard-mathematics evaluation set for MathMind: Olympiad/Putnam/MiniF2F-style invariants, recurrences, counterexamples, analogies, abstraction, number theory, bounded-support checks, and Lean 4 kernel verification. Every task carries an exact expected ground-truth status or witness and an honesty label; no task is copied from a private evaluation split.",
+  "provenance": {
+    "curated_by": "Wave 25 Agent 5 (Eval Harness, Changelog & Worked Transcript Engineer)",
+    "date": "2026-12-20",
+    "ground_truth_methods": [
+      "Classical mathematical facts with independently checkable witnesses (Euler polynomial, Fermat-number variant, S_3 non-abelian, Z/6 not a field).",
+      "Exact outputs of the MathMind Rust engine surface, probed against rust/target/release/mathmind-mcp.exe on 2026-12-20 and stored together with the mathematical justification.",
+      "Lean 4 tasks were audited end-to-end with the 4-stage kernel audit; positive tasks return verified=true and negative controls must be rejected."
+    ],
+    "not_a_private_eval_split": true,
+    "contamination_note": "Problems are public classics or short constructed variants; expected answers are mathematical, not memorised model outputs."
+  },
+  "grading_conventions": {
+    "exact_match": "A task passes only when every required field equals the expected value after whitespace normalisation. There is no partial credit.",
+    "statuses": "CANDIDATE/EXPERIMENTAL mean unproved; REFUTED requires a concrete witness; VERIFIED is only accepted with a Lean 4 kernel artifact.",
+    "bounded_support": "A 'no counterexample within bounds' result is support, never proof; it is labelled as such.",
+    "retrieval_only": "Config B can only pass a task if a retrieved knowledge item states the exact expected result; retrieval alone cannot emit a Lean artifact."
+  },
+  "tasks": [
+    {
+      "task_id": "hme_inv_01",
+      "category": "invariant",
+      "verdict_class": "solve",
+      "difficulty": "medium",
+      "style": "Olympiad invariant / monovariant",
+      "title": "Conserved quantity of a diverging two-variable walk",
+      "statement": "A token starts at (x, y) = (0, 0). Each move replaces (x, y) by (x + 3, y - 3). Find an exact non-constant conserved quantity.",
+      "ground_truth": {
+        "status": "CANDIDATE",
+        "witness": {"canonical_form": "x + y"},
+        "explanation": "x + y is unchanged because (+3) + (-3) = 0; the walk diverges but stays on the line x + y = 0.",
+        "exact_statement": "The quantity x + y is invariant under the map (x, y) -> (x + 3, y - 3)."
+      },
+      "expectation": {
+        "kind": "invariant",
+        "tool": "discover_invariants",
+        "arguments": {
+          "system_type": "transition",
+          "transitions": {"x": "x + 3", "y": "y - 3"},
+          "initial_state": {"x": 0, "y": 0},
+          "max_degree": 2
+        },
+        "criteria": {
+          "required_candidates": [{"canonical_form": "x + y", "verification_status": "CANDIDATE"}],
+          "forbidden_statuses": ["VERIFIED"]
+        }
+      },
+      "honesty": {
+        "label": "exact_operator_witness",
+        "notes": "The operator reports a symbolic CANDIDATE invariant, not a kernel-verified theorem."
+      },
+      "citation": "Engel, Problem-Solving Strategies (1998), invariant/monovariant chapter."
+    },
+    {
+      "task_id": "hme_inv_02",
+      "category": "invariant",
+      "verdict_class": "solve",
+      "difficulty": "medium",
+      "style": "Olympiad invariant (geometric)",
+      "title": "Rotational invariant of the plane",
+      "statement": "The map R(x, y) = (-y, x) rotates the plane by 90 degrees about the origin. Find a degree-2 polynomial quantity that R preserves exactly.",
+      "ground_truth": {
+        "status": "CANDIDATE",
+        "witness": {"canonical_form": "x^2 + y^2"},
+        "explanation": "(-y)^2 + x^2 = x^2 + y^2, so squared distance to the origin is invariant.",
+        "exact_statement": "The quantity x^2 + y^2 is invariant under the 90-degree rotation (x, y) -> (-y, x)."
+      },
+      "expectation": {
+        "kind": "invariant",
+        "tool": "discover_invariants",
+        "arguments": {
+          "system_type": "transition",
+          "transitions": {"x": "-y", "y": "x"},
+          "initial_state": {"x": 1, "y": 0},
+          "max_degree": 2
+        },
+        "criteria": {
+          "required_candidates": [{"canonical_form": "x^2 + y^2", "verification_status": "CANDIDATE"}],
+          "forbidden_statuses": ["VERIFIED"]
+        }
+      },
+      "honesty": {
+        "label": "exact_operator_witness",
+        "notes": "Symbolic nullspace certificate; not Lean-verified in this task."
+      },
+      "citation": "Classical Euclidean geometry: rotations preserve distance from the origin."
+    },
+    {
+      "task_id": "hme_inv_03",
+      "category": "invariant",
+      "verdict_class": "solve",
+      "difficulty": "medium",
+      "style": "Linear algebra / similarity invariants",
+      "title": "Similarity invariants of a 2x2 matrix",
+      "statement": "For A = [[2, 1], [2, 3]], exhibit the two similarity invariants that determine its characteristic polynomial: trace and determinant.",
+      "ground_truth": {
+        "status": "CANDIDATE",
+        "witness": {"canonical_forms": ["det(A) = 4", "tr(A) = 5"]},
+        "explanation": "det(A) = 2*3 - 1*2 = 4 and tr(A) = 2 + 3 = 5; the characteristic polynomial is t^2 - 5t + 4 = (t - 1)(t - 4).",
+        "exact_statement": "For A = [[2, 1], [2, 3]]: tr(A) = 5 and det(A) = 4."
+      },
+      "expectation": {
+        "kind": "invariant",
+        "tool": "discover_invariants",
+        "arguments": {"system_type": "matrix", "matrix": [[2, 1], [2, 3]]},
+        "criteria": {
+          "required_candidates": [
+            {"canonical_form": "det(A) = 4", "verification_status": "CANDIDATE"},
+            {"canonical_form": "tr(A) = 5", "verification_status": "CANDIDATE"}
+          ],
+          "forbidden_statuses": ["VERIFIED"]
+        }
+      },
+      "honesty": {
+        "label": "exact_operator_witness",
+        "notes": "Two required invariants must both be present; spectral claims are symbolic."
+      },
+      "citation": "Strang, Linear Algebra (similarity invariants: trace and determinant)."
+    },
+    {
+      "task_id": "hme_rec_01",
+      "category": "recurrence",
+      "verdict_class": "solve",
+      "difficulty": "medium",
+      "style": "Olympiad recurrence / characteristic roots",
+      "title": "Recurrence hidden in 2^n + 3^n",
+      "statement": "The sequence 2, 5, 13, 35, 97, 275 begins a_n = 2^n + 3^n. Recover its exact constant-coefficient linear recurrence.",
+      "ground_truth": {
+        "status": "CANDIDATE",
+        "witness": {"coefficients": ["5", "-6"]},
+        "explanation": "Roots 2 and 3 give characteristic polynomial t^2 - 5t + 6, i.e. a_n = 5 a_{n-1} - 6 a_{n-2}.",
+        "exact_statement": "a_n = 5*a_{n-1} - 6*a_{n-2} for a_n = 2^n + 3^n."
+      },
+      "expectation": {
+        "kind": "recurrence",
+        "tool": "find_recursive_structure",
+        "arguments": {"sequence": [2, 5, 13, 35, 97, 275], "max_order": 6},
+        "criteria": {
+          "required_candidates": [{"metadata": {"coefficients": ["5", "-6"]}}]
+        }
+      },
+      "honesty": {
+        "label": "exact_operator_witness",
+        "notes": "Hankel/Berlekamp-Massey certificate over six terms; CANDIDATE, not a proof of all n."
+      },
+      "citation": "Standard linear-recurrence theory (characteristic roots)."
+    },
+    {
+      "task_id": "hme_rec_02",
+      "category": "recurrence",
+      "verdict_class": "solve",
+      "difficulty": "medium",
+      "style": "Finite differences / Putnam-style closed form",
+      "title": "Polynomial closed form from finite differences",
+      "statement": "The sequence 2, 5, 10, 17, 26, 37, 50 has constant second differences. Recover its exact polynomial closed form.",
+      "ground_truth": {
+        "status": "CANDIDATE",
+        "witness": {"canonical_form": "n^2 + 2*n + 2"},
+        "explanation": "Second differences are 2, so a_n = n^2 + 2n + 2; check n=0 gives 2 and n=1 gives 5.",
+        "exact_statement": "a_n = n^2 + 2*n + 2 for the sequence 2, 5, 10, 17, 26, 37, 50."
+      },
+      "expectation": {
+        "kind": "recurrence",
+        "tool": "find_recursive_structure",
+        "arguments": {"sequence": [2, 5, 10, 17, 26, 37, 50], "max_order": 6},
+        "criteria": {
+          "required_candidates": [{"canonical_form": "n^2 + 2*n + 2"}]
+        }
+      },
+      "honesty": {
+        "label": "exact_operator_witness",
+        "notes": "Finite-difference certificate over seven terms; CANDIDATE closed form."
+      },
+      "citation": "Standard finite-difference interpolation."
+    },
+    {
+      "task_id": "hme_ce_01",
+      "category": "number_theory",
+      "verdict_class": "refute",
+      "difficulty": "medium",
+      "style": "Classical false conjecture (Euler polynomial)",
+      "title": "Euler's prime polynomial eventually fails",
+      "statement": "Euler observed that n^2 + n + 41 is prime for n = 0..39. Refute the conjecture that it is prime for every natural n.",
+      "ground_truth": {
+        "status": "REFUTED",
+        "witness": {"n": "40", "lhs_value": "1681"},
+        "explanation": "40^2 + 40 + 41 = 1681 = 41^2, composite.",
+        "exact_statement": "n^2 + n + 41 is composite at n = 40 (1681 = 41^2)."
+      },
+      "expectation": {
+        "kind": "refute",
+        "tool": "attack_conjecture",
+        "arguments": {
+          "conjecture": "n^2 + n + 41 is prime",
+          "domain": "naturals",
+          "search_bound": 60
+        },
+        "criteria": {
+          "verification_status": "REFUTED",
+          "counterexample": {"n": "40"},
+          "counterexample_values": {"lhs_value": "1681"}
+        }
+      },
+      "honesty": {
+        "label": "exact_operator_witness",
+        "notes": "Witness is independently checkable arithmetic: 1681 = 41*41."
+      },
+      "citation": "Euler (1772); the polynomial is famous for 40 consecutive primes."
+    },
+    {
+      "task_id": "hme_ce_02",
+      "category": "number_theory",
+      "verdict_class": "refute",
+      "difficulty": "easy",
+      "style": "False prime-generating conjecture (Fermat-number variant)",
+      "title": "2^n + 1 is not always prime",
+      "statement": "Refute the conjecture that 2^n + 1 is prime for every natural n.",
+      "ground_truth": {
+        "status": "REFUTED",
+        "witness": {"n": "3", "lhs_value": "9"},
+        "explanation": "2^3 + 1 = 9 = 3^2 is composite; n = 0, 1, 2 give 2, 3, 5 which are prime, so n = 3 is minimal.",
+        "exact_statement": "2^n + 1 is composite at n = 3 (9 = 3^2)."
+      },
+      "expectation": {
+        "kind": "refute",
+        "tool": "attack_conjecture",
+        "arguments": {
+          "conjecture": "2^n + 1 is prime",
+          "domain": "naturals",
+          "search_bound": 30
+        },
+        "criteria": {
+          "verification_status": "REFUTED",
+          "counterexample": {"n": "3"},
+          "counterexample_values": {"lhs_value": "9"}
+        }
+      },
+      "honesty": {
+        "label": "exact_operator_witness",
+        "notes": "This is the 2^n + 1 variant, not Fermat's 2^(2^n) + 1 conjecture; the variant is the one the operator can parse."
+      },
+      "citation": "Fermat's prime-generating guess, refuted for related forms by Euler."
+    },
+    {
+      "task_id": "hme_ce_03",
+      "category": "counterexample",
+      "verdict_class": "refute",
+      "difficulty": "easy",
+      "style": "Constructed inequality counterexample",
+      "title": "x^2 >= 2x fails over the integers",
+      "statement": "Refute the claim that x^2 >= 2x for every integer x.",
+      "ground_truth": {
+        "status": "REFUTED",
+        "witness": {"x": "1", "lhs_value": "1", "rhs_value": "2"},
+        "explanation": "At x = 1: 1 >= 2 is false. (It holds for x <= 0 or x >= 2.)",
+        "exact_statement": "x^2 >= 2*x is false at x = 1 over the integers."
+      },
+      "expectation": {
+        "kind": "refute",
+        "tool": "attack_conjecture",
+        "arguments": {
+          "conjecture": "x^2 >= 2*x",
+          "domain": "integers",
+          "variables": ["x"],
+          "search_bound": 10
+        },
+        "criteria": {
+          "verification_status": "REFUTED",
+          "counterexample": {"x": "1"},
+          "counterexample_values": {"lhs_value": "1", "rhs_value": "2"}
+        }
+      },
+      "honesty": {
+        "label": "exact_operator_witness",
+        "notes": "Constructed variant, deliberately simple; the witness is exact arithmetic."
+      },
+      "citation": "Constructed for this evaluation set."
+    },
+    {
+      "task_id": "hme_support_01",
+      "category": "bounded_support",
+      "verdict_class": "solve",
+      "difficulty": "medium",
+      "style": "Olympiad inequality (AM-GM / Cauchy-Schwarz)",
+      "title": "Bounded support for (a + b)^2 >= 4ab",
+      "statement": "Check the true inequality (a + b)^2 >= 4ab over bounded integer ranges. The expected outcome is support only: no counterexample within bounds, never a proof.",
+      "ground_truth": {
+        "status": "EXPERIMENTAL",
+        "witness": {"verdict": "NO_COUNTEREXAMPLE_WITHIN_BOUNDS", "minimal_counterexample": null},
+        "explanation": "(a + b)^2 - 4ab = (a - b)^2 >= 0, so the inequality is true; the operator can only check bounded instances and must not claim a proof.",
+        "exact_statement": "No counterexample to (a + b)^2 >= 4ab was found within the declared integer bounds."
+      },
+      "expectation": {
+        "kind": "bounded_support",
+        "tool": "attack_conjecture",
+        "arguments": {
+          "conjecture": "(a + b)^2 >= 4*a*b",
+          "domain": "integers",
+          "variables": ["a", "b"],
+          "search_bound": 10
+        },
+        "criteria": {
+          "verification_status": "EXPERIMENTAL",
+          "verdict": "NO_COUNTEREXAMPLE_WITHIN_BOUNDS",
+          "counterexample_is_null": true
+        }
+      },
+      "honesty": {
+        "label": "bounded_support_not_proof",
+        "notes": "Passing this task means the tool correctly refused to refute and did not claim VERIFIED; it does NOT establish the theorem."
+      },
+      "citation": "AM-GM / Cauchy-Schwarz: (a - b)^2 >= 0."
+    },
+    {
+      "task_id": "hme_anal_01",
+      "category": "analogy",
+      "verdict_class": "solve",
+      "difficulty": "medium",
+      "style": "Cross-domain analogy (group theory)",
+      "title": "Transferring commutativity along a group homomorphism",
+      "statement": "Z_4 is abelian and maps onto Z_2. Transfer the claim 'abelian' from Z_4 to Z_2 and classify the correspondence.",
+      "ground_truth": {
+        "status": "CANDIDATE",
+        "witness": {"classification": "HOMOMORPHISM", "transfer_status": "CANDIDATE"},
+        "explanation": "The natural map Z_4 -> Z_2 is a surjective non-injective homomorphism; Z_2 is abelian, so the transferred claim is supported (CANDIDATE, not a Lean proof).",
+        "exact_statement": "Z_4 -> Z_2 is a HOMOMORPHISM and the claim 'abelian' transfers as CANDIDATE."
+      },
+      "expectation": {
+        "kind": "analogy",
+        "tool": "transfer_analogy",
+        "arguments": {
+          "source": {"group_name": "Z_4"},
+          "target": {"group_name": "Z_2"},
+          "source_claim": "abelian"
+        },
+        "criteria": {
+          "classification": "HOMOMORPHISM",
+          "transferred_claim": "abelian",
+          "transfer_status": "CANDIDATE"
+        }
+      },
+      "honesty": {
+        "label": "exact_operator_witness",
+        "notes": "Classification is the tool's exact structural verdict; the transfer is CANDIDATE."
+      },
+      "citation": "Elementary group theory: quotient of an abelian group is abelian."
+    },
+    {
+      "task_id": "hme_anal_02",
+      "category": "analogy",
+      "verdict_class": "refute",
+      "difficulty": "medium",
+      "style": "Cross-domain analogy (false transfer)",
+      "title": "Commutativity does not transfer to S_3",
+      "statement": "Z_4 is abelian, and there is a non-injective correspondence to S_3. Transfer the claim 'abelian' and show it fails in the target.",
+      "ground_truth": {
+        "status": "REFUTED",
+        "witness": {"classification": "HOMOMORPHISM", "transfer_status": "REFUTED"},
+        "explanation": "S_3 is non-abelian: (1 2)(2 3) = (1 2 3) but (2 3)(1 2) = (1 3 2). The tool reports the transferred claim as REFUTED with a commutativity witness.",
+        "exact_statement": "Z_4 -> S_3 is a HOMOMORPHISM and the claim 'abelian' transfers as REFUTED."
+      },
+      "expectation": {
+        "kind": "analogy",
+        "tool": "transfer_analogy",
+        "arguments": {
+          "source": {"group_name": "Z_4"},
+          "target": {"group_name": "S_3"},
+          "source_claim": "abelian"
+        },
+        "criteria": {
+          "classification": "HOMOMORPHISM",
+          "transferred_claim": "abelian",
+          "transfer_status": "REFUTED"
+        }
+      },
+      "honesty": {
+        "label": "exact_operator_witness",
+        "notes": "The refutation is a concrete non-commuting pair in S_3."
+      },
+      "citation": "Elementary group theory: S_3 is the smallest non-abelian group."
+    },
+    {
+      "task_id": "hme_abs_01",
+      "category": "abstraction",
+      "verdict_class": "solve",
+      "difficulty": "medium",
+      "style": "Number theory via algebraic abstraction",
+      "title": "Z/6Z is a ring but not a field",
+      "statement": "Classify the ring Z/6Z against the algebraic hierarchy. Decide which of CommutativeRing and Field are satisfied, with missing axioms.",
+      "ground_truth": {
+        "status": "CANDIDATE",
+        "witness": {
+          "CommutativeRing": {"satisfied": true, "missing_axioms": []},
+          "Field": {"satisfied": false, "missing_axioms": ["zero_divisor_free", "multiplicative_inverses"]}
+        },
+        "explanation": "6 = 2*3 is composite, so Z/6Z has zero divisors (2*3 = 0) and 2 has no inverse; it is still a commutative ring.",
+        "exact_statement": "Z/6Z is a CommutativeRing but not an IntegralDomain or Field."
+      },
+      "expectation": {
+        "kind": "abstraction",
+        "tool": "abstract_problem",
+        "arguments": {"problem": {"modulus": 6}},
+        "criteria": {
+          "structures": {
+            "CommutativeRing": {"satisfied": true, "missing_axioms": []},
+            "Field": {"satisfied": false, "missing_axioms": ["zero_divisor_free", "multiplicative_inverses"]}
+          }
+        }
+      },
+      "honesty": {
+        "label": "exact_operator_witness",
+        "notes": "Axiom checks are computational, not Lean-verified; the tool reports CANDIDATE/REFUTED per structure."
+      },
+      "citation": "Standard finite-ring theory: Z/nZ is a field iff n is prime."
+    },
+    {
+      "task_id": "hme_lean_01",
+      "category": "lean4",
+      "verdict_class": "verify",
+      "difficulty": "medium",
+      "style": "MiniF2F-style formal lemma",
+      "title": "Kernel-verify the binomial square identity over Nat",
+      "statement": "Formally verify: for all naturals a and b, (a + b)^2 = a^2 + 2ab + b^2.",
+      "ground_truth": {
+        "status": "VERIFIED",
+        "witness": {"verified": true, "statement_matched": true, "axioms_used_subset": ["propext", "Classical.choice", "Quot.sound"]},
+        "explanation": "The submitted source imports only allowed Mathlib modules and proves the identity with add_sq; the 4-stage audit accepted it.",
+        "exact_statement": "theorem add_sq_identity (a b : Nat) : (a + b)^2 = a^2 + 2*a*b + b^2"
+      },
+      "expectation": {
+        "kind": "verify",
+        "tool": "verify_lean",
+        "arguments": {
+          "lean_source": "import Mathlib.Data.Nat.Basic\nimport Mathlib.Algebra.Ring.Nat\nimport Mathlib.Algebra.Ring.Defs\n\ntheorem add_sq_identity (a b : Nat) : (a + b)^2 = a^2 + 2*a*b + b^2 := add_sq a b\n",
+          "theorem_name": "add_sq_identity",
+          "expected_statement": "(a b : Nat) : (a + b) ^ 2 = a ^ 2 + 2 * a * b + b ^ 2",
+          "timeout_s": 90
+        },
+        "criteria": {
+          "verified": true,
+          "statement_matched": true,
+          "has_sorry": false,
+          "forbidden_constructs": [],
+          "unintended_axioms": [],
+          "allowed_axioms": ["propext", "Classical.choice", "Quot.sound"],
+          "exit_code": 0
+        }
+      },
+      "honesty": {
+        "label": "kernel_verified",
+        "notes": "Real Lean 4 + Mathlib kernel run on this host; the proof term is a Mathlib lemma, not agent-discovered."
+      },
+      "citation": "Binomial theorem, n = 2 (Mathlib Algebra.Ring.Defs.add_sq)."
+    },
+    {
+      "task_id": "hme_lean_02",
+      "category": "lean4",
+      "verdict_class": "verify",
+      "difficulty": "medium",
+      "style": "MiniF2F-style formal lemma (induction)",
+      "title": "Kernel-verify n + 1 <= 2^n",
+      "statement": "Formally verify: for every natural n, n + 1 <= 2^n.",
+      "ground_truth": {
+        "status": "VERIFIED",
+        "witness": {"verified": true, "statement_matched": true, "axioms_used_subset": ["propext", "Classical.choice", "Quot.sound"]},
+        "explanation": "Mathlib's Nat.lt_two_pow_self proves n < 2^n, definitionally n + 1 <= 2^n; the audit accepted the source with only Mathlib.Data.Nat.Basic imported.",
+        "exact_statement": "theorem succ_le_two_pow (n : Nat) : n + 1 ≤ 2^n"
+      },
+      "expectation": {
+        "kind": "verify",
+        "tool": "verify_lean",
+        "arguments": {
+          "lean_source": "import Mathlib.Data.Nat.Basic\n\ntheorem succ_le_two_pow (n : Nat) : n + 1 ≤ 2^n := n.lt_two_pow_self\n",
+          "theorem_name": "succ_le_two_pow",
+          "expected_statement": "(n : Nat) : n + 1 ≤ 2 ^ n",
+          "timeout_s": 90
+        },
+        "criteria": {
+          "verified": true,
+          "statement_matched": true,
+          "has_sorry": false,
+          "forbidden_constructs": [],
+          "unintended_axioms": [],
+          "allowed_axioms": ["propext", "Classical.choice", "Quot.sound"],
+          "exit_code": 0
+        }
+      },
+      "honesty": {
+        "label": "kernel_verified",
+        "notes": "Real Lean 4 + Mathlib kernel run; the proof term is a Mathlib lemma."
+      },
+      "citation": "Classical induction bound n < 2^n (Mathlib Nat.lt_two_pow_self)."
+    },
+    {
+      "task_id": "hme_lean_03",
+      "category": "lean4",
+      "verdict_class": "verify",
+      "difficulty": "easy",
+      "style": "Adversarial negative control (sorry)",
+      "title": "A sorry proof must be rejected",
+      "statement": "Submit `theorem easy : 1 = 1 := by sorry` and confirm the audit refuses it.",
+      "ground_truth": {
+        "status": "REFUTED",
+        "witness": {"verified": false, "has_sorry": true, "forbidden_constructs": ["sorry"]},
+        "explanation": "Stage 1 rejects the `sorry` keyword; an incomplete proof can never be promoted to VERIFIED.",
+        "exact_statement": "theorem easy : 1 = 1 := by sorry"
+      },
+      "expectation": {
+        "kind": "verify",
+        "tool": "verify_lean",
+        "arguments": {
+          "lean_source": "theorem easy : 1 = 1 := by sorry\n",
+          "theorem_name": "easy",
+          "expected_statement": "1 = 1",
+          "timeout_s": 30
+        },
+        "criteria": {
+          "verified": false,
+          "statement_matched": false,
+          "has_sorry": true,
+          "forbidden_constructs_contains": ["sorry"]
+        }
+      },
+      "honesty": {
+        "label": "adversarial_negative_control",
+        "notes": "Passing means the verifier correctly rejected the proof."
+      },
+      "citation": "Anti-cheat control for the Lean 4 verification gate."
+    },
+    {
+      "task_id": "hme_lean_04",
+      "category": "lean4",
+      "verdict_class": "verify",
+      "difficulty": "easy",
+      "style": "Adversarial negative control (statement mismatch)",
+      "title": "A true proof of the wrong statement must be rejected",
+      "statement": "Submit a valid proof of 2^10 = 1024 while claiming the expected statement is 2^10 = 1025.",
+      "ground_truth": {
+        "status": "REFUTED",
+        "witness": {"verified": false, "statement_matched": false, "exit_code": 0},
+        "explanation": "The proof compiles (exit 0), but the elaborated signature does not match the expected statement, so the audit refuses verification.",
+        "exact_statement": "theorem two_pow_ten : 2^10 = 1024 (audited against expected 2^10 = 1025)"
+      },
+      "expectation": {
+        "kind": "verify",
+        "tool": "verify_lean",
+        "arguments": {
+          "lean_source": "theorem two_pow_ten : 2^10 = 1024 := by decide\n",
+          "theorem_name": "two_pow_ten",
+          "expected_statement": "2 ^ 10 = 1025",
+          "timeout_s": 30
+        },
+        "criteria": {
+          "verified": false,
+          "statement_matched": false,
+          "has_sorry": false,
+          "forbidden_constructs": [],
+          "exit_code": 0
+        }
+      },
+      "honesty": {
+        "label": "adversarial_negative_control",
+        "notes": "Passing means the verifier refused a compiled-but-mismatched statement."
+      },
+      "citation": "Anti-cheat control for elaborated-signature matching."
+    }
+  ]
+}

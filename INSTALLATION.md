@@ -12,7 +12,7 @@ This guide covers setting up **MathMind** from scratch on Windows (primary verif
 | **uv** | Latest | Installed at `C:\Users\davea\.local\bin\uv.exe` | Handles virtualenvs, `uv.lock`, and script entrypoints. |
 | **Node.js & npm** | Node `>=20` / npm `>=10` | Node `v26.14.0`, npm `11.21.3` | Required for `frontend/` Vite + React + TypeScript + Vitest. |
 | **Lean 4 & Lake (elan)** | `leanprover/lean4:v4.37.0` | Lean `4.37.0`, Lake `5.0.0` | Optional for basic exploration, **required** for `VERIFIED_KNOWLEDGE` proofs (`C:\Users\davea\.elan\bin`). |
-| **Rust (optional)** | stable toolchain | `cargo 1.100.1`, `rustfmt`, `clippy` | Only for `rust-checks` and the native MCP binary. `scripts/launch_mcp.py` falls back to Python when cargo or the binary is absent. |
+| **Rust (optional)** | stable toolchain | `cargo 1.100.1`, `rustfmt`, `clippy` | Only for `rust-checks` and the native MCP binary. `scripts/launch_mcp.py` falls back to Python when cargo or the binary is absent; the one-line installers in §2 fetch a prebuilt binary instead. |
 
 > **Mathlib Note**: MathMind's `lean_workspace/` is configured as a standalone Lean `4.37.0` package (`MathMindLean`) using Lean 4 core/`Init`/`Std` only. It does **not** require downloading or caching Mathlib.
 
@@ -36,7 +36,34 @@ Console script entrypoints installed into `.venv`:
 - `mathmind-api` -> `mathmind.api.app:main`
 - `mathmind-mcp` -> `mathmind.mcp.server:main`
 
-The shipped MCP configs launch `uv run python scripts/launch_mcp.py --transport stdio`. The launcher prefers `rust/target/release/mathmind-mcp[.exe]`, builds it with cargo when cargo is available, and otherwise uses the `mathmind-mcp` Python entrypoint, so no Rust toolchain is required for a working setup.
+The shipped MCP configs launch `uv run python scripts/launch_mcp.py --no-build --transport stdio`. The launcher prefers `rust/target/release/mathmind-mcp[.exe]`, never starts a cold cargo build (build it explicitly with `cargo build --release -p mathmind-mcp` from `rust/` if you want the Rust backend), and otherwise uses the `mathmind-mcp` Python entrypoint, so no Rust toolchain is required for a working setup.
+
+### One-line MCP installers (prebuilt binary)
+
+Linux/macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rajveersinh-is-dev/MathMind/main/scripts/install.sh | bash
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/rajveersinh-is-dev/MathMind/main/scripts/install.ps1 | iex
+```
+
+Both installers download the matching `mathmind-mcp` asset from the latest GitHub Release, verify it against `SHA256SUMS.txt`, install it (`~/.local/bin`, or `%LOCALAPPDATA%\MathMind\bin` on Windows; override with `MATHMIND_INSTALL_DIR`), run `mathmind-mcp health`, and print ready-to-paste MCP snippets for Claude Code, OpenCode, Cursor and Antigravity. Set `MATHMIND_VERSION=v0.1.0` to pin a release tag.
+
+Release assets are produced by [`.github/workflows/release.yml`](.github/workflows/release.yml) when a `v*` tag is pushed (or dispatched manually):
+
+| Asset | Platform |
+| :--- | :--- |
+| `mathmind-mcp-x86_64-pc-windows-msvc.exe` | Windows x64 (also used on Windows ARM64 under emulation) |
+| `mathmind-mcp-x86_64-unknown-linux-gnu` | Linux x64 |
+| `mathmind-mcp-aarch64-apple-darwin` | macOS Apple silicon |
+| `mathmind-mcp-x86_64-apple-darwin` | macOS Intel |
+
+Each asset ships with its own `.sha256` file and the combined `SHA256SUMS.txt`. There is no Linux arm64 asset yet; build from source with `cargo build --release -p mathmind-mcp` in `rust/`.
 
 ---
 
