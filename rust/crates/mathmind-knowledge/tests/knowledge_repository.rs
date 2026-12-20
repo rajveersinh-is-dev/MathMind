@@ -533,7 +533,11 @@ fn hybrid_search_ranks_fingerprint_features_tokens_and_text() {
     assert!(!response.results[1].exact_fingerprint_match);
     assert_eq!(response.results[1].score, 1.0);
 
-    // Textual query ranks the trig identity first.
+    // Textual query ranks the trig identity first. With the FTS5 index the
+    // text query prefilters candidates (the trig identity plus any item
+    // sharing an indexed term, here `2`); without it every item is scored in
+    // memory.
+    let fts_active = mathmind_knowledge::fts_index_available(repo.connection());
     let response = repo
         .search_knowledge(&KnowledgeSearchRequest {
             query: Some("sin(x)^2 + cos(x)^2".to_owned()),
@@ -541,7 +545,7 @@ fn hybrid_search_ranks_fingerprint_features_tokens_and_text() {
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(response.total, 3);
+    assert_eq!(response.total, if fts_active { 2 } else { 3 });
     assert_eq!(response.results.len(), 2);
     assert_eq!(response.results[0].item.id, trig.id);
     assert!(response.results[0].text_match_score > 0.0);
@@ -734,6 +738,7 @@ fn import_never_injects_dependency_edges_between_preexisting_items() {
         bundle_version: "1.0".to_owned(),
         exported_at: "2026-12-20T00:00:00.000000+00:00".to_owned(),
         checksum_sha256: String::new(),
+        signature_hmac_sha256: None,
         items: vec![a.clone(), b.clone()],
         dependencies: vec![KnowledgeDependencyEdge {
             id: "kd_injected".to_owned(),
@@ -1253,4 +1258,199 @@ fn canonical_json_of_fixture_is_python_compatible() {
         canonical,
         r#"{"a":{"control":"line\nbreak\ttab","unicode":"caf\u00e9 \ud83d\ude00"},"big":18446744073709551615,"int":7,"z":[0.1,1e+20,1e-07,-0.0,123.456]}"#
     );
+}
+
+// ---------------------------------------------------------------------------
+// FTS5 full-text pushdown
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fts5_search_ranks_text_matches_and_excludes_unrelated_items() {
+    let mut repo = repo();
+    let title_match = repo
+        .create_item(&KnowledgeCreateRequest {
+            title: "spectral theorem proof".to_owned(),
+            ..candidate_request("spectral theorem")
+        })
+        .unwrap();
+    let statement_match = repo
+        .create_item(&KnowledgeCreateRequest {
+            title: "misc".to_owned(),
+            ..candidate_request("spectral analysis")
+        })
+        .unwrap();
+    let unrelated = repo
+        .create_item(&candidate_request("banana split"))
+        .unwrap();
+
+    let fts_active = mathmind_knowledge::fts_index_available(repo.connection());
+    let response = repo
+        .search_knowledge(&KnowledgeSearchRequest {
+            query: Some("spectral theorem".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    // The title match shares every query word, so it ranks first either way.
+    assert_eq!(response.results[0].item.id, title_match.id);
+    let ids: Vec<&str> = response
+        .results
+        .iter()
+        .map(|entry| entry.item.id.as_str())
+        .collect();
+    if fts_active {
+        // Only rows indexed as matching the text query are candidates.
+        assert_eq!(response.total, 2);
+        assert!(ids.contains(&statement_match.id.as_str()));
+        assert!(!ids.contains(&unrelated.id.as_str()));
+    } else {
+        assert_eq!(response.total, 3);
+    }
+
+    // Domain/tier/status filters still apply alongside the FTS prefilter.
+    let other_domain = repo
+        .create_item(&KnowledgeCreateRequest {
+            domain: "geometry".to_owned(),
+            ..candidate_request("spectral geometry")
+        })
+        .unwrap();
+    let filtered = repo
+        .search_knowledge(&KnowledgeSearchRequest {
+            query: Some("spectral".to_owned()),
+            domain: Some("algebra".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        !filtered
+            .results
+            .iter()
+            .any(|entry| entry.item.id == other_domain.id),
+        "domain filter must exclude {other_domain:?}"
+    );
+    assert!(!filtered.results.is_empty());
+}
+
+#[test]
+fn search_falls_back_to_in_memory_scoring_without_the_fts_index() {
+    let mut repo = repo();
+    repo.create_item(&candidate_request("sin(x)^2 + cos(x)^2 = 1"))
+        .unwrap();
+    repo.create_item(&candidate_request("a^2 + b^2 = c^2"))
+        .unwrap();
+    repo.connection()
+        .execute_batch(
+            "DROP TRIGGER IF EXISTS knowledge_items_fts_ai;
+             DROP TRIGGER IF EXISTS knowledge_items_fts_ad;
+             DROP TRIGGER IF EXISTS knowledge_items_fts_au;
+             DROP TABLE IF EXISTS knowledge_items_fts;",
+        )
+        .unwrap();
+    assert!(!mathmind_knowledge::fts_index_available(repo.connection()));
+
+    let response = repo
+        .search_knowledge(&KnowledgeSearchRequest {
+            query: Some("sin(x)^2 + cos(x)^2".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    // Without the index every item is scored in memory, exactly as before.
+    assert_eq!(response.total, 2);
+    assert_eq!(
+        response.results[0].item.statement_text,
+        "sin(x)^2 + cos(x)^2 = 1"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Signed export / verified import
+// ---------------------------------------------------------------------------
+
+#[test]
+fn signed_bundle_roundtrips_and_rejects_tampering() {
+    let mut source = repo();
+    source
+        .create_item(&candidate_request("signed claim"))
+        .unwrap();
+    let key: &[u8] = b"correct horse battery staple";
+    let signed = source.export_bundle_signed(key).unwrap();
+    let signature = signed
+        .signature_hmac_sha256
+        .clone()
+        .expect("signed bundle carries a tag");
+    assert_eq!(signature.len(), 64);
+
+    // Wire roundtrip keeps the signature; unsigned bundles omit the field.
+    let restored: KnowledgeExportBundle =
+        serde_json::from_value(serde_json::to_value(&signed).unwrap()).unwrap();
+    assert_eq!(restored, signed);
+    let unsigned_json = serde_json::to_value(source.export_bundle(None).unwrap()).unwrap();
+    assert!(unsigned_json.get("signature_hmac_sha256").is_none());
+
+    // Right key verifies and imports.
+    let mut target = repo();
+    let response = target.import_bundle_verified(&signed, key, None).unwrap();
+    assert_eq!(response.imported_count, 1);
+
+    // Wrong key is rejected before any write.
+    let mut wrong_key = repo();
+    let error = wrong_key
+        .import_bundle_verified(&signed, b"wrong key", None)
+        .unwrap_err();
+    assert_domain_code(&error, "VERIFICATION_ERROR");
+    assert!(error.to_string().contains("HMAC"));
+    assert!(
+        wrong_key
+            .list_items(None, None, None, 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Tampered content with a recomputed (unkeyed) checksum still fails the HMAC.
+    let mut tampered = signed.clone();
+    tampered.items[0].statement_text = "tampered claim".to_owned();
+    tampered.checksum_sha256 = compute_bundle_checksum(
+        &tampered.bundle_version,
+        &tampered.items,
+        &tampered.dependencies,
+        &tampered.verification_artifacts,
+    )
+    .unwrap();
+    let mut victim = repo();
+    let error = victim
+        .import_bundle_verified(&tampered, key, None)
+        .unwrap_err();
+    assert_domain_code(&error, "VERIFICATION_ERROR");
+    assert!(error.to_string().contains("HMAC"));
+    assert!(
+        victim
+            .list_items(None, None, None, 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Missing signature.
+    let unsigned = source.export_bundle(None).unwrap();
+    let error = victim
+        .import_bundle_verified(&unsigned, key, None)
+        .unwrap_err();
+    assert_domain_code(&error, "VERIFICATION_ERROR");
+    assert!(error.to_string().contains("not signed"));
+
+    // Malformed signature.
+    let mut malformed = signed.clone();
+    malformed.signature_hmac_sha256 = Some("not-a-tag".to_owned());
+    let error = victim
+        .import_bundle_verified(&malformed, key, None)
+        .unwrap_err();
+    assert_domain_code(&error, "VERIFICATION_ERROR");
+    assert!(error.to_string().contains("malformed"));
+
+    // An empty key would authenticate nothing.
+    let error = victim
+        .import_bundle_verified(&signed, b"", None)
+        .unwrap_err();
+    assert_domain_code(&error, "VALIDATION_ERROR");
 }

@@ -26,6 +26,8 @@ use crate::dto::{
     OperatorExecutionAggregate, OperatorExecutionDTO, PruneReport,
 };
 use crate::error::{KnowledgeError, Result};
+use crate::fts;
+use crate::hmac::{constant_time_eq, decode_sha256_hex, hmac_sha256, hmac_sha256_hex};
 use crate::ids::new_id;
 use crate::similarity::{
     HybridScoreInput, compute_hybrid_score, compute_structural_fingerprint, cosine_similarity,
@@ -791,6 +793,59 @@ pub fn compute_bundle_checksum(
 }
 
 // ---------------------------------------------------------------------------
+// Bundle signing (RFC 2104 HMAC-SHA256)
+// ---------------------------------------------------------------------------
+
+/// Message authenticated by a signed bundle's HMAC-SHA256 tag.
+///
+/// Domain-separated and versioned so a bundle tag can never be confused with
+/// an HMAC of the same bytes in another protocol:
+/// `mathmind-knowledge-bundle-hmac-sha256-v1\n<bundle_version>\n<checksum>`.
+fn bundle_signature_message(bundle: &KnowledgeExportBundle) -> Vec<u8> {
+    format!(
+        "mathmind-knowledge-bundle-hmac-sha256-v1\n{}\n{}",
+        bundle.bundle_version, bundle.checksum_sha256
+    )
+    .into_bytes()
+}
+
+/// Reject an empty signing key: HMAC accepts it, but it authenticates nothing.
+fn ensure_signing_key(key: &[u8]) -> Result<()> {
+    if key.is_empty() {
+        return Err(MathMindError::validation("bundle signing key must not be empty").into());
+    }
+    Ok(())
+}
+
+/// Verify a signed bundle's HMAC-SHA256 tag in constant time.
+fn verify_bundle_signature(bundle: &KnowledgeExportBundle, key: &[u8]) -> Result<()> {
+    ensure_signing_key(key)?;
+    let Some(provided_hex) = bundle.signature_hmac_sha256.as_deref() else {
+        return Err(MathMindError::verification(
+            "KnowledgeExportBundle is not signed (missing HMAC-SHA256 signature); \
+             use import_bundle for integrity-only imports, or import a bundle produced \
+             by export_bundle_signed.",
+        )
+        .into());
+    };
+    let Some(provided) = decode_sha256_hex(provided_hex) else {
+        return Err(MathMindError::verification(
+            "KnowledgeExportBundle HMAC-SHA256 signature is malformed (expected 64 hex characters).",
+        )
+        .into());
+    };
+    let expected = hmac_sha256(key, &bundle_signature_message(bundle));
+    if !constant_time_eq(&expected, &provided) {
+        return Err(MathMindError::verification(
+            "KnowledgeExportBundle HMAC-SHA256 signature verification failed: wrong signing \
+             key or bundle was tampered with.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Lean verifier hook
 // ---------------------------------------------------------------------------
 
@@ -1449,30 +1504,20 @@ impl KnowledgeRepository {
     // ------------------------------------------------------------------
 
     /// Run hybrid structural fingerprint, feature cosine, AST Jaccard, and text search.
+    ///
+    /// When a free-text query is the only matching criterion and the SQLite
+    /// build provides the FTS5 index, candidate rows are pushed down to
+    /// [`fts::FTS5_TABLE`] instead of scanning the whole library; the
+    /// candidates are then re-ranked with the unchanged hybrid score. The
+    /// prefilter is skipped when the caller supplies a structural fingerprint,
+    /// features, or AST tokens (those matches must not be dropped by a text
+    /// index), and search falls back to the in-memory scan when FTS5 is
+    /// unavailable.
     pub fn search_knowledge(
         &self,
         req: &KnowledgeSearchRequest,
     ) -> Result<KnowledgeSearchResponse> {
         req.validate()?;
-        let sql = format!(
-            "SELECT {ITEM_COLUMNS} FROM knowledge_items
-             WHERE (?1 IS NULL OR domain = ?1)
-               AND (?2 IS NULL OR tier = ?2)
-               AND (?3 IS NULL OR verification_status = ?3)"
-        );
-        let items: Vec<KnowledgeItemDTO> = {
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(
-                params![
-                    req.domain.as_deref(),
-                    req.tier.map(|tier| tier.as_str()),
-                    req.verification_status.map(|status| status.as_str()),
-                ],
-                map_item_row,
-            )?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
         let query_str = req.query.as_deref().unwrap_or("").trim().to_owned();
         let mut query_features = req.features.clone();
         if query_features.is_empty() && !query_str.is_empty() {
@@ -1486,6 +1531,8 @@ impl KnowledgeRepository {
         let has_query_text = !query_str.is_empty();
         let has_features = !query_features.is_empty();
         let has_tokens = !query_tokens.is_empty();
+
+        let items = self.search_candidates(req, &query_str)?;
 
         let mut matches: Vec<KnowledgeSearchMatch> = Vec::with_capacity(items.len());
         for item in items {
@@ -1562,12 +1609,81 @@ impl KnowledgeRepository {
         })
     }
 
+    /// Candidate rows for [`Self::search_knowledge`].
+    ///
+    /// Uses the FTS5 index when the text query is the only matching criterion
+    /// and the index is available; otherwise (or when the query has no
+    /// indexable term) falls back to the filtered full scan. Structural,
+    /// feature, and token criteria disable the text prefilter so their matches
+    /// are never dropped.
+    fn search_candidates(
+        &self,
+        req: &KnowledgeSearchRequest,
+        query_str: &str,
+    ) -> Result<Vec<KnowledgeItemDTO>> {
+        let has_fingerprint = req
+            .structural_fingerprint
+            .as_deref()
+            .is_some_and(|fingerprint| !fingerprint.is_empty());
+        let text_only = !query_str.is_empty()
+            && !has_fingerprint
+            && req.features.is_empty()
+            && req.ast_tokens.is_empty();
+        if text_only {
+            if let Some(match_expr) = fts::escape_fts5_query(query_str) {
+                if fts::fts_index_available(&self.conn) {
+                    let sql = format!(
+                        "SELECT {ITEM_COLUMNS} FROM knowledge_items
+                         WHERE rowid IN (
+                             SELECT rowid FROM knowledge_items_fts
+                             WHERE knowledge_items_fts MATCH ?1)
+                           AND (?2 IS NULL OR domain = ?2)
+                           AND (?3 IS NULL OR tier = ?3)
+                           AND (?4 IS NULL OR verification_status = ?4)"
+                    );
+                    let mut stmt = self.conn.prepare(&sql)?;
+                    let rows = stmt.query_map(
+                        params![
+                            match_expr,
+                            req.domain.as_deref(),
+                            req.tier.map(|tier| tier.as_str()),
+                            req.verification_status.map(|status| status.as_str()),
+                        ],
+                        map_item_row,
+                    )?;
+                    return Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+                }
+            }
+        }
+
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM knowledge_items
+             WHERE (?1 IS NULL OR domain = ?1)
+               AND (?2 IS NULL OR tier = ?2)
+               AND (?3 IS NULL OR verification_status = ?3)"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![
+                req.domain.as_deref(),
+                req.tier.map(|tier| tier.as_str()),
+                req.verification_status.map(|status| status.as_str()),
+            ],
+            map_item_row,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     // ------------------------------------------------------------------
     // Export & re-verified import bundle
     // ------------------------------------------------------------------
 
     /// Export knowledge items (optionally one tier), their dependencies, and
     /// referenced verification artifacts with a canonical SHA-256 checksum.
+    ///
+    /// Integrity only: the checksum detects corruption, but it is not
+    /// authentication because anyone can recompute it. Use
+    /// [`Self::export_bundle_signed`] when the bundle must be authenticated.
     pub fn export_bundle(&self, tier: Option<KnowledgeTier>) -> Result<KnowledgeExportBundle> {
         let items: Vec<KnowledgeItemDTO> = {
             let sql = format!(
@@ -1625,14 +1741,44 @@ impl KnowledgeRepository {
             bundle_version: "1.0".to_owned(),
             exported_at: now_iso(),
             checksum_sha256: checksum,
+            signature_hmac_sha256: None,
             items,
             dependencies,
             verification_artifacts: artifacts,
         })
     }
 
+    /// Export a bundle and authenticate it with an RFC 2104 HMAC-SHA256 tag.
+    ///
+    /// The tag covers the domain-separated message
+    /// `mathmind-knowledge-bundle-hmac-sha256-v1\n<bundle_version>\n<checksum>`
+    /// under `key`, so it authenticates the whole canonical payload while
+    /// staying independent of the (unkeyed) checksum's own encoding. Import
+    /// the result with [`Self::import_bundle_verified`]; an empty key is
+    /// rejected because it would authenticate nothing.
+    pub fn export_bundle_signed(&self, key: &[u8]) -> Result<KnowledgeExportBundle> {
+        self.export_bundle_signed_tier(None, key)
+    }
+
+    /// Tier-filtered variant of [`Self::export_bundle_signed`].
+    pub fn export_bundle_signed_tier(
+        &self,
+        tier: Option<KnowledgeTier>,
+        key: &[u8],
+    ) -> Result<KnowledgeExportBundle> {
+        ensure_signing_key(key)?;
+        let mut bundle = self.export_bundle(tier)?;
+        bundle.signature_hmac_sha256 =
+            Some(hmac_sha256_hex(key, &bundle_signature_message(&bundle)));
+        Ok(bundle)
+    }
+
     /// Import a bundle after verifying its checksum and re-verifying VERIFIED
     /// items through `lean_verifier`.
+    ///
+    /// Integrity only: the checksum is unkeyed, so this detects corruption but
+    /// does not authenticate the sender. A signed bundle passed here has its
+    /// signature ignored; use [`Self::import_bundle_verified`] to enforce it.
     ///
     /// Bundle-supplied artifacts are never trusted. When no verifier is
     /// supplied every VERIFIED_KNOWLEDGE item is downgraded to
@@ -1926,6 +2072,23 @@ impl KnowledgeRepository {
             warnings,
             imported_ids,
         })
+    }
+
+    /// Import a bundle only after verifying its HMAC-SHA256 signature.
+    ///
+    /// Unsigned, malformed, and tampered bundles - including bundles whose
+    /// unkeyed checksum was recomputed after modification - are rejected with
+    /// a `VERIFICATION_ERROR` before any write. After the signature check this
+    /// behaves exactly like [`Self::import_bundle`] (checksum validation,
+    /// local Lean re-verification, anti-conflation).
+    pub fn import_bundle_verified(
+        &mut self,
+        bundle: &KnowledgeExportBundle,
+        key: &[u8],
+        lean_verifier: Option<&dyn LeanVerifier>,
+    ) -> Result<KnowledgeImportResponse> {
+        verify_bundle_signature(bundle, key)?;
+        self.import_bundle(bundle, lean_verifier)
     }
 
     // ------------------------------------------------------------------

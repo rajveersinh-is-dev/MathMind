@@ -19,7 +19,16 @@ use crate::error::Result;
 use crate::time::{now_iso, parse_iso_timestamp, unix_now_seconds};
 
 /// Embedded migrations, applied in order and tracked in `schema_migrations`.
-pub const MIGRATIONS: &[(&str, &str)] = &[("001_initial", include_str!("schema/001_initial.sql"))];
+///
+/// `002_fts5` is optional: SQLite builds without the FTS5 module skip it (see
+/// [`apply_migrations`]) and search falls back to in-memory scoring.
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    ("001_initial", include_str!("schema/001_initial.sql")),
+    (
+        crate::fts::FTS5_MIGRATION_VERSION,
+        include_str!("schema/002_fts5.sql"),
+    ),
+];
 
 /// Ownership columns added to `jobs` idempotently.
 const JOB_OWNER_COLUMNS: &[(&str, &str)] = &[
@@ -111,6 +120,11 @@ pub fn open_in_memory() -> Result<Connection> {
 ///
 /// Returns the versions applied by this call (empty when up to date).
 ///
+/// The FTS5 migration is skipped (not recorded) when the SQLite build lacks
+/// the FTS5 module, so full-text search falls back to in-memory scoring and
+/// the migration is retried - and applied - if a later SQLite build gains
+/// FTS5.
+///
 /// The transaction is `BEGIN IMMEDIATE` and the ledger is read inside it, so
 /// two processes opening the same fresh database serialize instead of both
 /// seeing "no migrations" and one failing on the ledger primary key (or on a
@@ -123,6 +137,10 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<Vec<String>> {
          );",
     )?;
 
+    // Probed outside the write transaction: FTS5 availability is a property
+    // of the SQLite build, not of the database contents.
+    let fts5_available = crate::fts::fts5_available(conn);
+
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let applied: HashSet<String> = {
         let mut stmt = tx.prepare("SELECT version FROM schema_migrations")?;
@@ -133,6 +151,9 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<Vec<String>> {
     let mut applied_now = Vec::new();
     for (version, sql) in MIGRATIONS {
         if applied.contains(*version) {
+            continue;
+        }
+        if *version == crate::fts::FTS5_MIGRATION_VERSION && !fts5_available {
             continue;
         }
         tx.execute_batch(sql)?;
@@ -524,6 +545,13 @@ mod tests {
         assert!(index_exists(&conn, "idx_knowledge_dedup"));
         assert!(index_exists(&conn, "idx_dep_source"));
         assert!(index_exists(&conn, "idx_jobs_status"));
+        if crate::fts::fts5_available(&conn) {
+            assert!(
+                tables.iter().any(|t| t == crate::fts::FTS5_TABLE),
+                "missing {}: {tables:?}",
+                crate::fts::FTS5_TABLE
+            );
+        }
 
         let columns = job_columns(&conn).unwrap();
         for column in ["owner_pid", "owner_instance", "heartbeat_at"] {
@@ -545,13 +573,19 @@ mod tests {
     fn migrations_are_idempotent() {
         let dir = tempdir().unwrap();
         let mut conn = open_database(dir.path().join("k.db")).unwrap();
-        assert_eq!(apply_migrations(&mut conn).unwrap(), vec!["001_initial"]);
+        let probe = open_in_memory().unwrap();
+        let mut expected = vec!["001_initial"];
+        if crate::fts::fts5_available(&probe) {
+            expected.push(crate::fts::FTS5_MIGRATION_VERSION);
+        }
+        let expected_len = expected.len();
+        assert_eq!(apply_migrations(&mut conn).unwrap(), expected);
         assert!(apply_migrations(&mut conn).unwrap().is_empty());
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            1
+            i64::try_from(expected_len).unwrap()
         );
     }
 
@@ -630,6 +664,12 @@ mod tests {
     fn concurrent_first_open_applies_migrations_once() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("race.db");
+        let probe = open_in_memory().unwrap();
+        let expected_total = if crate::fts::fts5_available(&probe) {
+            MIGRATIONS.len()
+        } else {
+            1
+        };
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let handles: Vec<_> = (0..2)
             .map(|_| {
@@ -646,15 +686,15 @@ mod tests {
             .into_iter()
             .map(|handle| handle.join().unwrap())
             .sum();
-        // Exactly one process applied the migration; the other saw it as done.
-        assert_eq!(total, 1);
+        // Exactly one process applied each migration; the other saw it as done.
+        assert_eq!(total, expected_total);
 
         let conn = open_database(&path).unwrap();
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
-            1
+            i64::try_from(expected_total).unwrap()
         );
     }
 

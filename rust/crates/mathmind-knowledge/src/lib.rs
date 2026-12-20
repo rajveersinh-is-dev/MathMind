@@ -3,7 +3,8 @@
 //! Persistent, tiered knowledge memory backed by SQLite (`rusqlite`, bundled
 //! engine) with strict anti-conflation between the four epistemic tiers,
 //! race-safe deduplication/versioning, cycle-guarded dependency DAG traversal,
-//! hybrid structural/feature/token/text search, checksummed export/import, and
+//! hybrid structural/feature/token/text search (with an optional FTS5
+//! full-text index), checksummed and optionally HMAC-signed export/import, and
 //! CRUD for verification artifacts, experiments, operator executions, and
 //! asynchronous jobs.
 //!
@@ -20,6 +21,8 @@ pub mod canonical;
 pub mod db;
 pub mod dto;
 pub mod error;
+pub mod fts;
+pub mod hmac;
 pub mod repository;
 pub mod similarity;
 pub mod time;
@@ -37,6 +40,10 @@ pub use dto::{
     OperatorExecutionAggregate, OperatorExecutionDTO, PruneReport,
 };
 pub use error::{KnowledgeError, Result};
+pub use fts::{
+    FTS5_MIGRATION_VERSION, FTS5_TABLE, escape_fts5_query, fts_index_available, fts5_available,
+};
+pub use hmac::{constant_time_eq, decode_sha256_hex, hmac_sha256, hmac_sha256_hex};
 pub use repository::{
     KnowledgeRepository, LeanVerifier, compute_bundle_checksum, statement_matches_claim,
 };

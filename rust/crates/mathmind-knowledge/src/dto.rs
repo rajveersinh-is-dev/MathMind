@@ -148,7 +148,21 @@ pub struct KnowledgeExportBundle {
     /// Export timestamp.
     pub exported_at: String,
     /// SHA-256 over the canonical payload.
+    ///
+    /// This is an integrity checksum, not authentication: anyone can
+    /// recompute it after modifying the bundle. Use
+    /// [`KnowledgeRepository::export_bundle_signed`] and
+    /// [`KnowledgeRepository::import_bundle_verified`] when the bundle must
+    /// be authenticated.
     pub checksum_sha256: String,
+    /// HMAC-SHA256 tag (lowercase hex) over the bundle payload, when signed.
+    ///
+    /// `None` for the integrity-only
+    /// [`KnowledgeRepository::export_bundle`]. Set by
+    /// [`KnowledgeRepository::export_bundle_signed`] and checked by
+    /// [`KnowledgeRepository::import_bundle_verified`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_hmac_sha256: Option<String>,
     /// Exported items.
     #[serde(default)]
     pub items: Vec<KnowledgeItemDTO>,
