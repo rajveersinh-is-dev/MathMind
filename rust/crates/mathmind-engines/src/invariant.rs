@@ -1,0 +1,1906 @@
+//! Module C: invariant discovery.
+//!
+//! Discovers exact and empirical invariants across discrete transition and
+//! recurrence systems (rational linear nullspace, degree-2/3 polynomial
+//! Vandermonde nullspace, modular congruences), matrices, graphs, and
+//! algebraic expressions. Candidates are validated symbolically and probed on
+//! bounded counterexamples, holding conditions are inferred, and Lean-4-ready
+//! statement skeletons are emitted tagged strictly `CANDIDATE` or
+//! `EXPERIMENTAL` (never `VERIFIED`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mathmind_core::MathMindError;
+use mathmind_core::VerificationStatus;
+use mathmind_core::expr::{BinaryOp, Expr, split_equation};
+use mathmind_core::schemas::{
+    AnalyzeStructureInput, CandidateResult, DiscoverInvariantsInput, EvidenceItem,
+    InvariantSystemType, JsonMap, ScalarValue, SuggestedOperation,
+};
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{One, ToPrimitive, Zero};
+use serde_json::{Value, json};
+
+use crate::graph::Graph;
+use crate::linalg::{self, Matrix};
+use crate::polynomial::Poly;
+use crate::structure::{
+    ParsedStructure, StructureResult, canonical_expression, compute_variable_symmetries,
+    parse_and_analyze, parse_scalar_json, rational_entries,
+};
+use crate::support::{
+    candidate_id, clear_rational_denominators, expr_symbols, json_map, recurrence_calls,
+    structural_fingerprint, substitute_many, substitute_symbols, subtract,
+};
+
+/// Candidates, evidence, explanations, status, and metadata from one branch.
+pub type DiscoveryBundle = (
+    Vec<CandidateResult>,
+    Vec<EvidenceItem>,
+    Vec<String>,
+    VerificationStatus,
+    BTreeMap<String, Value>,
+);
+
+/// Number of trajectory steps simulated for invariant probes.
+pub const TRAJECTORY_STEPS: usize = 12;
+/// Maximum number of monomials in the polynomial ansatz.
+pub const MAX_ANSATZ_MONOMIALS: usize = 64;
+
+/// Result returned by invariant discovery.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InvariantDiscoveryResult {
+    /// System type that was analyzed.
+    pub system_type: String,
+    /// Invariant candidates, ranked by score.
+    pub candidates: Vec<CandidateResult>,
+    /// Supporting evidence.
+    pub evidence: Vec<EvidenceItem>,
+    /// Mathematical explanations.
+    pub mathematical_explanations: Vec<String>,
+    /// Aggregate verification status.
+    pub verification_status: VerificationStatus,
+    /// Known limitations.
+    pub known_limitations: Vec<String>,
+    /// Recommended follow-up operations.
+    pub suggested_next_operations: Vec<SuggestedOperation>,
+    /// System metadata.
+    pub metadata: BTreeMap<String, Value>,
+}
+
+fn scalar_expr(value: &ScalarValue) -> Result<Expr, MathMindError> {
+    match value {
+        ScalarValue::Integer(integer) => Ok(Expr::int(*integer)),
+        ScalarValue::Float(float) => crate::support::parse_decimal_rational(&float.to_string())
+            .map(Expr::Number)
+            .ok_or_else(|| {
+                MathMindError::unsupported_notation(format!(
+                    "Non-finite numeric entry {float} is not supported"
+                ))
+            }),
+        ScalarValue::Text(text) => text.parse(),
+    }
+}
+
+fn expr_to_json_scalar(expr: &Expr) -> Value {
+    match expr {
+        Expr::Number(value) if value.is_integer() => {
+            let integer = value.to_integer();
+            match integer.to_i64() {
+                Some(number) => json!(number),
+                None => json!(integer.to_string()),
+            }
+        }
+        Expr::Number(value) => json!(value.to_string()),
+        other => json!(other.to_string()),
+    }
+}
+
+fn is_prime(value: i64) -> bool {
+    if value < 2 {
+        return false;
+    }
+    let mut divisor = 2i64;
+    while divisor * divisor <= value {
+        if value % divisor == 0 {
+            return false;
+        }
+        divisor += 1;
+    }
+    true
+}
+
+fn combinations_with_replacement(items: &[String], degree: usize) -> Vec<Vec<String>> {
+    if degree == 0 {
+        return vec![Vec::new()];
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        for mut rest in combinations_with_replacement(&items[index..], degree - 1) {
+            rest.insert(0, item.clone());
+            result.push(rest);
+        }
+    }
+    result
+}
+
+fn monomial_basis(vars: &[String], max_degree: u8) -> Vec<Expr> {
+    let mut basis = Vec::new();
+    for degree in 1..=max_degree {
+        for combination in combinations_with_replacement(vars, usize::from(degree)) {
+            let mut monomial = Expr::int(1);
+            for variable in &combination {
+                monomial = Expr::binary(BinaryOp::Mul, monomial, Expr::symbol(variable.clone()))
+                    .simplify();
+            }
+            basis.push(monomial);
+            if basis.len() >= MAX_ANSATZ_MONOMIALS {
+                return basis;
+            }
+        }
+    }
+    basis
+}
+
+fn expression_is_zero(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(value) => value.is_zero(),
+        _ => Poly::from_expr_auto(expr).is_some_and(|poly| poly.is_zero()),
+    }
+}
+
+fn infer_holding_conditions(
+    transition_map: &BTreeMap<String, Expr>,
+    vars: &[String],
+    invariant: &Expr,
+) -> Vec<String> {
+    let mut conditions = vec!["step >= 0".to_owned()];
+    let mut sources: Vec<&Expr> = transition_map.values().collect();
+    sources.push(invariant);
+    for expr in sources {
+        collect_denominators(expr, vars, &mut conditions);
+    }
+    let mut seen = BTreeSet::new();
+    conditions.retain(|condition| seen.insert(condition.clone()));
+    conditions
+}
+
+fn collect_denominators(expr: &Expr, vars: &[String], conditions: &mut Vec<String>) {
+    match expr {
+        Expr::Binary {
+            op: BinaryOp::Div,
+            lhs,
+            rhs,
+        } => {
+            let symbols = expr_symbols(rhs);
+            if vars.iter().any(|variable| symbols.contains(variable)) {
+                conditions.push(format!("{rhs} != 0"));
+            }
+            collect_denominators(lhs, vars, conditions);
+            collect_denominators(rhs, vars, conditions);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_denominators(lhs, vars, conditions);
+            collect_denominators(rhs, vars, conditions);
+        }
+        Expr::Unary { operand, .. } => collect_denominators(operand, vars, conditions),
+        Expr::Call { args, .. } => {
+            for arg in args {
+                collect_denominators(arg, vars, conditions);
+            }
+        }
+        Expr::Number(_) | Expr::Symbol(_) => {}
+    }
+}
+
+fn lean_invariant_skeleton(
+    name: &str,
+    vars: &[String],
+    invariant: &Expr,
+    transition_map: &BTreeMap<String, Expr>,
+    modulus: Option<i64>,
+) -> String {
+    let params = vars
+        .iter()
+        .map(|variable| format!("({variable} : Int)"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let next_invariant = substitute_symbols(invariant, transition_map);
+    match modulus {
+        Some(modulus) => format!(
+            "theorem {name} {params} : ({next_invariant}) % {modulus} = ({invariant}) % {modulus}"
+        ),
+        None => format!("theorem {name} {params} : ({next_invariant}) = ({invariant})"),
+    }
+}
+
+fn map_state_to_point(state: &BTreeMap<String, Expr>) -> Option<BTreeMap<String, BigRational>> {
+    state
+        .iter()
+        .map(|(name, value)| value.evaluate().ok().map(|value| (name.clone(), value)))
+        .collect()
+}
+
+fn simulate_trajectory(
+    vars: &[String],
+    transition_map: &BTreeMap<String, Expr>,
+    start: &BTreeMap<String, Expr>,
+    steps: usize,
+) -> Vec<BTreeMap<String, Expr>> {
+    let mut trajectory = vec![start.clone()];
+    let mut current = start.clone();
+    for _ in 0..steps {
+        let mut next = BTreeMap::new();
+        for variable in vars {
+            let Some(transition) = transition_map.get(variable) else {
+                return trajectory;
+            };
+            let substituted = substitute_symbols(transition, &current);
+            let value = match substituted.evaluate() {
+                Ok(value) => {
+                    if value.numer().bits() > 2048 || value.denom().bits() > 2048 {
+                        return trajectory;
+                    }
+                    Expr::Number(value)
+                }
+                Err(_) => substituted.simplify(),
+            };
+            next.insert(variable.clone(), value);
+        }
+        trajectory.push(next.clone());
+        current = next;
+    }
+    trajectory
+}
+
+// ---------------------------------------------------------------------------
+// Recurrence -> transition conversion
+// ---------------------------------------------------------------------------
+
+fn indexed_call(func: &str, index: &str, offset: i64) -> Expr {
+    let argument = match offset.cmp(&0) {
+        std::cmp::Ordering::Equal => Expr::symbol(index),
+        std::cmp::Ordering::Greater => {
+            Expr::binary(BinaryOp::Add, Expr::symbol(index), Expr::int(offset))
+        }
+        std::cmp::Ordering::Less => {
+            Expr::binary(BinaryOp::Sub, Expr::symbol(index), Expr::int(-offset))
+        }
+    };
+    Expr::call(func, vec![argument])
+}
+
+/// Convert a scalar recurrence equation into state-space transitions.
+pub fn recurrence_expr_to_transitions(
+    expression: &str,
+    initial_state: &JsonMap,
+) -> Result<(BTreeMap<String, String>, JsonMap), MathMindError> {
+    let (lhs_text, rhs_text) = split_equation(expression)?;
+    let Some(rhs_text) = rhs_text else {
+        return Err(MathMindError::unsupported_notation(
+            "Recurrence expression must be an equation such as 'a(n+2) = a(n+1) + a(n)'",
+        ));
+    };
+    let lhs: Expr = lhs_text.parse()?;
+    let rhs: Expr = rhs_text.parse()?;
+    let calls = recurrence_calls(expression);
+    let Some(first) = calls.first() else {
+        return Err(MathMindError::unsupported_notation(
+            "Recurrence expression must contain indexed terms such as a(n+1) and a(n)",
+        ));
+    };
+    let func = first.func.clone();
+    let index = first.index_var.clone();
+    let mut offsets: Vec<i64> = calls
+        .iter()
+        .filter(|call| call.func == func && call.index_var == index)
+        .map(|call| call.offset)
+        .collect();
+    offsets.sort_unstable();
+    offsets.dedup();
+    if offsets.len() < 2 {
+        return Err(MathMindError::unsupported_notation(
+            "Recurrence must relate at least two time steps",
+        ));
+    }
+    let min_offset = offsets[0];
+    let max_offset = offsets[offsets.len() - 1];
+    let order = usize::try_from(max_offset - min_offset)
+        .map_err(|_| MathMindError::unsupported_notation("Recurrence order is out of range"))?;
+    if order == 0 || order > 20 {
+        return Err(MathMindError::unsupported_notation(format!(
+            "Recurrence order {order} is outside the supported range 1..=20"
+        )));
+    }
+    let state_vars: Vec<String> = (0..order).map(|k| format!("{func}_{k}")).collect();
+    let lead_symbol = format!("__rec_lead_{func}");
+
+    let residual = Expr::binary(BinaryOp::Sub, lhs, rhs).expand();
+    let mut mapping: Vec<(Expr, Expr)> = Vec::new();
+    for offset in min_offset..=max_offset {
+        let atom = indexed_call(&func, &index, offset);
+        if offset == max_offset {
+            mapping.push((atom, Expr::symbol(lead_symbol.clone())));
+        } else {
+            let position = usize::try_from(offset - min_offset).unwrap_or(0);
+            mapping.push((atom, Expr::symbol(state_vars[position].clone())));
+        }
+    }
+    let substituted = substitute_many(&residual, &mapping);
+    let mut symbols: Vec<String> = state_vars.clone();
+    symbols.push(lead_symbol.clone());
+    let poly = Poly::from_expr(&substituted, &symbols).ok_or_else(|| {
+        MathMindError::unsupported_notation(
+            "Recurrence residual is not polynomial in its shifted terms",
+        )
+    })?;
+    // Require at most degree one in the lead symbol.
+    for (exponents, _) in poly.terms() {
+        if exponents[order] > 1 {
+            return Err(MathMindError::unsupported_notation(
+                "Recurrence is multi-branch (non-deterministic), so it cannot be represented \
+                 as a single transition map without changing the system",
+            ));
+        }
+    }
+    let mut lead_exponents = vec![0u32; order + 1];
+    lead_exponents[order] = 1;
+    let lead_coefficient = poly.coefficient(&lead_exponents);
+    if lead_coefficient.is_zero() {
+        return Err(MathMindError::unsupported_notation(
+            "Could not solve recurrence for the highest shift term",
+        ));
+    }
+    // lead * A + B = 0  =>  lead = -B / A.
+    let mut lead_term = Poly::zero(&symbols);
+    {
+        let mut term = Poly::constant(lead_coefficient.clone(), &symbols);
+        for _ in 0..1 {
+            term = term
+                .mul(&Poly::variable(&lead_symbol, &symbols).expect("lead symbol exists"))
+                .expect("bounded degree");
+        }
+        lead_term = lead_term.add(&term);
+    }
+    let rest = poly.sub(&lead_term);
+    let next_expr = rest
+        .scale(&(-BigRational::one() / lead_coefficient))
+        .to_expr();
+
+    let mut transitions: BTreeMap<String, String> = BTreeMap::new();
+    for position in 0..order.saturating_sub(1) {
+        transitions.insert(
+            state_vars[position].clone(),
+            state_vars[position + 1].clone(),
+        );
+    }
+    transitions.insert(state_vars[order - 1].clone(), next_expr.to_string());
+
+    let mut mapped_init: JsonMap = BTreeMap::new();
+    let mut missing: Vec<String> = Vec::new();
+    for (position, state_var) in state_vars.iter().enumerate() {
+        let index_value = min_offset + position as i64;
+        let mut found: Option<Expr> = None;
+        for key in [
+            state_var.clone(),
+            format!("{func}({index_value})"),
+            index_value.to_string(),
+        ] {
+            if let Some(raw) = initial_state.get(&key) {
+                found = Some(parse_scalar_json(raw)?);
+                break;
+            }
+        }
+        match found {
+            Some(value) => {
+                mapped_init.insert(state_var.clone(), expr_to_json_scalar(&value));
+            }
+            None => missing.push(format!("{func}({index_value})")),
+        }
+    }
+    if !missing.is_empty() {
+        if initial_state.is_empty() {
+            for state_var in &state_vars {
+                mapped_init.insert(state_var.clone(), json!(state_var));
+            }
+        } else if mapped_init.is_empty() {
+            return Err(MathMindError::unsupported_notation(format!(
+                "Initial conditions do not match the recurrence state window: expected \
+                 {func}({min_offset}) ... {func}({}), got {:?}",
+                max_offset - 1,
+                initial_state.keys().collect::<Vec<_>>()
+            )));
+        } else {
+            return Err(MathMindError::unsupported_notation(format!(
+                "Initial conditions incomplete for the recurrence state window: missing {}",
+                missing.join(", ")
+            )));
+        }
+    }
+    Ok((transitions, mapped_init))
+}
+
+// ---------------------------------------------------------------------------
+// Candidate collection
+// ---------------------------------------------------------------------------
+
+struct Collector<'a> {
+    system_type: &'a str,
+    candidates: Vec<CandidateResult>,
+    evidence: Vec<EvidenceItem>,
+    seen: BTreeSet<String>,
+}
+
+impl<'a> Collector<'a> {
+    fn new(system_type: &'a str) -> Self {
+        Self {
+            system_type,
+            candidates: Vec::new(),
+            evidence: Vec::new(),
+            seen: BTreeSet::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        title: &str,
+        invariant: &Expr,
+        invariant_text: &str,
+        status: VerificationStatus,
+        score: f64,
+        holding: Vec<String>,
+        lean: String,
+        metadata: BTreeMap<String, Value>,
+    ) {
+        let canonical = if status == VerificationStatus::Experimental {
+            invariant_text.to_owned()
+        } else {
+            canonical_expression(invariant)
+        };
+        if !self.seen.insert(canonical.clone()) {
+            return;
+        }
+        let fingerprint = structural_fingerprint(invariant_text, self.system_type);
+        let mut metadata = metadata;
+        metadata.insert("structural_fingerprint".to_owned(), json!(fingerprint));
+        self.candidates.push(CandidateResult {
+            id: candidate_id(&fingerprint, title),
+            title: title.to_owned(),
+            domain: self.system_type.to_owned(),
+            expression: invariant_text.to_owned(),
+            canonical_form: canonical,
+            score,
+            verification_status: status,
+            holding_conditions: holding,
+            formalizable_lean: Some(lean),
+            metadata,
+        });
+    }
+
+    fn evidence(
+        &mut self,
+        kind: &str,
+        description: String,
+        symbolic_check: Option<bool>,
+        trials: Option<u64>,
+        counterexample: Option<JsonMap>,
+        data: BTreeMap<String, Value>,
+    ) {
+        self.evidence.push(EvidenceItem {
+            kind: kind.to_owned(),
+            description,
+            symbolic_check,
+            numerical_trials: trials,
+            counterexample,
+            data,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transition/recurrence invariants
+// ---------------------------------------------------------------------------
+
+fn discover_transition_invariants(
+    input: &DiscoverInvariantsInput,
+) -> Result<DiscoveryBundle, MathMindError> {
+    let mut transitions_raw = input.transitions.clone();
+    let mut initial_raw = input.initial_state.clone();
+    if input.system_type == InvariantSystemType::Recurrence
+        && transitions_raw.is_empty()
+        && input.expression.is_some()
+    {
+        let expression = input.expression.as_deref().unwrap_or_default();
+        let (transitions, initial) = recurrence_expr_to_transitions(expression, &initial_raw)?;
+        transitions_raw = transitions;
+        initial_raw = initial;
+    }
+    if transitions_raw.is_empty() {
+        return Err(MathMindError::unsupported_notation(
+            "Transition/recurrence invariant discovery requires 'transitions' mapping or \
+             recurrence 'expression'",
+        ));
+    }
+    let var_names: Vec<String> = transitions_raw.keys().cloned().collect();
+    let mut transition_map: BTreeMap<String, Expr> = BTreeMap::new();
+    for name in &var_names {
+        let rhs: Expr = transitions_raw[name].parse()?;
+        transition_map.insert(name.clone(), rhs);
+    }
+
+    // Primary initial state plus deterministic diverse probes.
+    let mut primary_state: BTreeMap<String, Expr> = BTreeMap::new();
+    for (index, variable) in var_names.iter().enumerate() {
+        let value = match initial_raw.get(variable) {
+            Some(raw) => parse_scalar_json(raw)?,
+            None => Expr::int(index as i64 + 1),
+        };
+        primary_state.insert(variable.clone(), value);
+    }
+    let mut probe_states = vec![primary_state.clone()];
+    for trial in 0..3i64 {
+        let mut state = BTreeMap::new();
+        for (index, variable) in var_names.iter().enumerate() {
+            let mut value = (trial * 7 + index as i64 * 5 + 3) % 13 - 6;
+            if value == 0 {
+                value = trial + 2;
+            }
+            state.insert(variable.clone(), Expr::int(value));
+        }
+        probe_states.push(state);
+    }
+    let trajectories: Vec<Vec<BTreeMap<String, Expr>>> = probe_states
+        .iter()
+        .map(|state| simulate_trajectory(&var_names, &transition_map, state, TRAJECTORY_STEPS))
+        .collect();
+    let primary_trajectory = &trajectories[0];
+
+    let mut collector = Collector::new(match input.system_type {
+        InvariantSystemType::Recurrence => "recurrence",
+        InvariantSystemType::Transition => "transition",
+        InvariantSystemType::Matrix => "matrix",
+        InvariantSystemType::Graph => "graph",
+        InvariantSystemType::Algebraic => "algebraic",
+    });
+    let vars: Vec<Expr> = var_names
+        .iter()
+        .map(|name| Expr::symbol(name.clone()))
+        .collect();
+
+    // 1. Exact linear nullspace: c^T (x_{t+1} - x_t) = 0.
+    let deltas: Vec<Expr> = var_names
+        .iter()
+        .map(|name| {
+            Expr::binary(
+                BinaryOp::Sub,
+                transition_map[name].clone(),
+                Expr::symbol(name.clone()),
+            )
+        })
+        .collect();
+    let delta_polys: Vec<Option<Poly>> = deltas
+        .iter()
+        .map(|delta| Poly::from_expr(delta, &var_names))
+        .collect();
+    let all_polynomial = delta_polys.iter().all(Option::is_some);
+    let mut linear_null_vectors: Vec<Vec<BigRational>> = Vec::new();
+    if all_polynomial {
+        let polys: Vec<Poly> = delta_polys.into_iter().flatten().collect();
+        let mut monomial_index: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
+        for poly in &polys {
+            for (exponents, _) in poly.terms() {
+                let next = monomial_index.len();
+                monomial_index.entry(exponents.to_vec()).or_insert(next);
+            }
+        }
+        if monomial_index.is_empty() {
+            // Identity transition: every coordinate is invariant.
+            for i in 0..var_names.len() {
+                let mut vector = vec![BigRational::zero(); var_names.len()];
+                vector[i] = BigRational::one();
+                linear_null_vectors.push(vector);
+            }
+        } else {
+            let mut matrix = vec![vec![BigRational::zero(); var_names.len()]; monomial_index.len()];
+            for (column, poly) in polys.iter().enumerate() {
+                for (exponents, coefficient) in poly.terms() {
+                    let row = monomial_index[exponents];
+                    matrix[row][column] = coefficient.clone();
+                }
+            }
+            linear_null_vectors = linalg::nullspace(&matrix);
+        }
+    } else {
+        let mut difference_rows: Vec<Vec<BigRational>> = Vec::new();
+        for trajectory in &trajectories {
+            for window in trajectory.windows(2) {
+                let Some(previous) = map_state_to_point(&window[0]) else {
+                    continue;
+                };
+                let Some(next) = map_state_to_point(&window[1]) else {
+                    continue;
+                };
+                let row: Vec<BigRational> = var_names
+                    .iter()
+                    .map(|variable| &next[variable] - &previous[variable])
+                    .collect();
+                difference_rows.push(row);
+            }
+        }
+        if !difference_rows.is_empty() {
+            linear_null_vectors = linalg::nullspace(&difference_rows);
+        }
+    }
+    let total_steps: u64 = trajectories
+        .iter()
+        .map(|trajectory| trajectory.len().saturating_sub(1) as u64)
+        .sum();
+    for (index, vector) in linear_null_vectors.iter().enumerate() {
+        let cleared = clear_rational_denominators(vector);
+        let invariant = combine_linear(&cleared, &vars);
+        if expression_is_zero(&invariant) {
+            continue;
+        }
+        let next_invariant = substitute_symbols(&invariant, &transition_map);
+        let symbolic_difference = subtract(&next_invariant, &invariant).expand().simplify();
+        let is_symbolic = expression_is_zero(&symbolic_difference);
+        let numerical_values: Vec<String> = primary_trajectory
+            .iter()
+            .map(|state| canonical_expression(&substitute_symbols(&invariant, state)))
+            .collect();
+        let numerical_constant = numerical_values
+            .iter()
+            .all(|value| *value == numerical_values[0]);
+        let status = if is_symbolic {
+            VerificationStatus::Candidate
+        } else {
+            VerificationStatus::Experimental
+        };
+        let holding = infer_holding_conditions(&transition_map, &var_names, &invariant);
+        collector.add(
+            &format!("Linear invariant #{}", index + 1),
+            &invariant,
+            &format!("{} = const", canonical_expression(&invariant)),
+            status,
+            if is_symbolic { 0.95 } else { 0.65 },
+            holding,
+            lean_invariant_skeleton(
+                &format!("inv_linear_{index}"),
+                &var_names,
+                &invariant,
+                &transition_map,
+                None,
+            ),
+            json_map([
+                ("kind", json!("linear_nullspace")),
+                (
+                    "coefficients",
+                    json!(cleared.iter().map(ToString::to_string).collect::<Vec<_>>()),
+                ),
+                ("initial_value", json!(numerical_values.first().cloned())),
+            ]),
+        );
+        collector.evidence(
+            "linear_nullspace",
+            format!(
+                "Linear nullspace invariant '{invariant}': symbolic_check={is_symbolic}, \
+                 trajectory_constant={numerical_constant}"
+            ),
+            Some(is_symbolic),
+            Some(total_steps),
+            None,
+            json_map([
+                ("invariant", json!(invariant.to_string())),
+                ("initial_value", json!(numerical_values.first().cloned())),
+            ]),
+        );
+    }
+
+    // 2. Degree-2/3 polynomial ansatz via Vandermonde nullspace.
+    let max_degree = input.max_degree.min(3);
+    if max_degree >= 2 && var_names.len() <= 5 {
+        let basis = monomial_basis(&var_names, max_degree);
+        let mut rows: Vec<Vec<BigRational>> = Vec::new();
+        for trajectory in &trajectories {
+            for window in trajectory.windows(2) {
+                let (Some(previous), Some(next)) = (
+                    map_state_to_point(&window[0]),
+                    map_state_to_point(&window[1]),
+                ) else {
+                    continue;
+                };
+                let row: Vec<BigRational> = basis
+                    .iter()
+                    .map(|monomial| {
+                        let at_next = crate::support::eval_at(monomial, &next)
+                            .unwrap_or_else(BigRational::zero);
+                        let at_previous = crate::support::eval_at(monomial, &previous)
+                            .unwrap_or_else(BigRational::zero);
+                        at_next - at_previous
+                    })
+                    .collect();
+                rows.push(row);
+            }
+        }
+        let polynomial_null_vectors = if rows.is_empty() {
+            Vec::new()
+        } else {
+            linalg::nullspace(&rows)
+        };
+        let mut degree_count = 0;
+        for vector in polynomial_null_vectors.iter().take(16) {
+            let cleared = clear_rational_denominators(vector);
+            let mut invariant = Expr::int(0);
+            for (coefficient, monomial) in cleared.iter().zip(&basis) {
+                if coefficient.is_zero() {
+                    continue;
+                }
+                invariant = Expr::binary(
+                    BinaryOp::Add,
+                    invariant,
+                    Expr::binary(
+                        BinaryOp::Mul,
+                        Expr::Number(coefficient.clone()),
+                        monomial.clone(),
+                    ),
+                )
+                .simplify();
+            }
+            if expression_is_zero(&invariant) {
+                continue;
+            }
+            if let Some(poly) = Poly::from_expr_auto(&invariant) {
+                if poly.total_degree() < 2 {
+                    continue;
+                }
+            }
+            let next_invariant = substitute_symbols(&invariant, &transition_map);
+            let symbolic_difference = subtract(&next_invariant, &invariant).expand().simplify();
+            let is_symbolic = expression_is_zero(&symbolic_difference);
+            if !is_symbolic {
+                // Counterexample probe: reject trajectory-only ansätze.
+                let mut counterexample: Option<JsonMap> = None;
+                for state in probe_states.iter().skip(1) {
+                    let current_value = substitute_symbols(&invariant, state);
+                    let next_value = substitute_symbols(&next_invariant, state);
+                    let difference = subtract(&next_value, &current_value).expand().simplify();
+                    if !expression_is_zero(&difference) {
+                        let mut witness = json_map([
+                            ("I_curr", json!(canonical_expression(&current_value))),
+                            ("I_next", json!(canonical_expression(&next_value))),
+                        ]);
+                        for (variable, value) in state {
+                            witness.insert(variable.clone(), json!(value.to_string()));
+                        }
+                        counterexample = Some(witness);
+                        break;
+                    }
+                }
+                if let Some(witness) = counterexample {
+                    collector.evidence(
+                        "counterexample",
+                        format!(
+                            "Polynomial ansatz '{invariant}' held on the primary trajectory but \
+                             failed the counterexample probe"
+                        ),
+                        Some(false),
+                        None,
+                        Some(witness),
+                        BTreeMap::new(),
+                    );
+                    continue;
+                }
+            }
+            degree_count += 1;
+            let status = if is_symbolic {
+                VerificationStatus::Candidate
+            } else {
+                VerificationStatus::Experimental
+            };
+            let holding = infer_holding_conditions(&transition_map, &var_names, &invariant);
+            collector.add(
+                &format!("Polynomial invariant (degree <= {max_degree}) #{degree_count}"),
+                &invariant,
+                &format!("{} = const", canonical_expression(&invariant)),
+                status,
+                if is_symbolic { 0.92 } else { 0.6 },
+                holding,
+                lean_invariant_skeleton(
+                    &format!("inv_poly_{degree_count}"),
+                    &var_names,
+                    &invariant,
+                    &transition_map,
+                    None,
+                ),
+                json_map([
+                    ("kind", json!("vandermonde_polynomial_nullspace")),
+                    ("max_degree", json!(max_degree)),
+                ]),
+            );
+            collector.evidence(
+                "vandermonde_nullspace",
+                format!(
+                    "Vandermonde nullspace degree<={max_degree} invariant '{invariant}': \
+                     symbolic_check={is_symbolic}"
+                ),
+                Some(is_symbolic),
+                Some(rows.len() as u64),
+                None,
+                BTreeMap::new(),
+            );
+        }
+    }
+
+    // 3. Modular congruences.
+    let moduli: Vec<i64> = match input.modulus {
+        Some(modulus) => vec![i64::from(modulus)],
+        None => vec![2, 3, 5],
+    };
+    let mut integer_difference_rows: Vec<Vec<i64>> = Vec::new();
+    for trajectory in &trajectories {
+        for window in trajectory.windows(2) {
+            let mut row = Vec::new();
+            let mut valid = true;
+            for variable in &var_names {
+                let difference = subtract(&window[1][variable], &window[0][variable]).simplify();
+                match difference.evaluate() {
+                    Ok(value) if value.is_integer() => match value.to_integer().to_i64() {
+                        Some(integer) => row.push(integer),
+                        None => {
+                            valid = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid && row.len() == var_names.len() {
+                integer_difference_rows.push(row);
+            }
+        }
+    }
+    if !integer_difference_rows.is_empty() {
+        for modulus in moduli {
+            if modulus < 2 {
+                continue;
+            }
+            let mut basis_vectors: Vec<Vec<i64>> = if is_prime(modulus) {
+                linalg::gf_p_nullspace(&integer_difference_rows, modulus)
+            } else {
+                let mut found = Vec::new();
+                let bound = (modulus - 1).min(4) as usize;
+                let width = var_names.len().min(4);
+                let mut counters = vec![0usize; width];
+                'search: loop {
+                    if counters.iter().any(|&value| value != 0) {
+                        let mut padded = counters.clone();
+                        padded.resize(var_names.len(), 0);
+                        if integer_difference_rows.iter().all(|row| {
+                            row.iter()
+                                .zip(&padded)
+                                .map(|(entry, coefficient)| entry * (*coefficient as i64))
+                                .sum::<i64>()
+                                .rem_euclid(modulus)
+                                == 0
+                        }) {
+                            found.push(padded.iter().map(|&value| value as i64).collect());
+                            if found.len() >= 3 {
+                                break 'search;
+                            }
+                        }
+                    }
+                    let mut position = 0;
+                    loop {
+                        if position == width {
+                            break 'search;
+                        }
+                        counters[position] += 1;
+                        if counters[position] <= bound {
+                            break;
+                        }
+                        counters[position] = 0;
+                        position += 1;
+                    }
+                }
+                found
+            };
+            basis_vectors.truncate(3);
+            for (index, vector) in basis_vectors.iter().enumerate() {
+                let invariant = var_names.iter().zip(vector).fold(
+                    Expr::int(0),
+                    |accumulated, (variable, coefficient)| {
+                        if *coefficient == 0 {
+                            accumulated
+                        } else {
+                            Expr::binary(
+                                BinaryOp::Add,
+                                accumulated,
+                                Expr::binary(
+                                    BinaryOp::Mul,
+                                    Expr::int(*coefficient),
+                                    Expr::symbol(variable.clone()),
+                                ),
+                            )
+                            .simplify()
+                        }
+                    },
+                );
+                if expression_is_zero(&invariant) {
+                    continue;
+                }
+                let next_invariant = substitute_symbols(&invariant, &transition_map);
+                let difference = subtract(&next_invariant, &invariant).expand();
+                let symbolic_modular = match Poly::from_expr_auto(&difference) {
+                    Some(poly) => poly.terms().all(|(_, coefficient)| {
+                        coefficient.is_integer()
+                            && (coefficient.to_integer() % BigInt::from(modulus)).is_zero()
+                    }),
+                    None => match difference.evaluate() {
+                        Ok(value) if value.is_integer() => {
+                            (value.to_integer() % BigInt::from(modulus)).is_zero()
+                        }
+                        _ => false,
+                    },
+                };
+                let status = if symbolic_modular {
+                    VerificationStatus::Candidate
+                } else {
+                    VerificationStatus::Experimental
+                };
+                collector.add(
+                    &format!(
+                        "Modular congruence invariant (mod {modulus}) #{}",
+                        index + 1
+                    ),
+                    &Expr::call("mod", vec![invariant.clone(), Expr::int(modulus)]),
+                    &format!(
+                        "({}) mod {modulus} = const",
+                        canonical_expression(&invariant)
+                    ),
+                    status,
+                    if symbolic_modular { 0.88 } else { 0.58 },
+                    var_names
+                        .iter()
+                        .map(|variable| format!("{variable} in Z"))
+                        .collect(),
+                    lean_invariant_skeleton(
+                        &format!("inv_mod_{modulus}_{index}"),
+                        &var_names,
+                        &invariant,
+                        &transition_map,
+                        Some(modulus),
+                    ),
+                    json_map([
+                        ("kind", json!("modular_congruence")),
+                        ("modulus", json!(modulus)),
+                        ("coefficients", json!(vector)),
+                    ]),
+                );
+                collector.evidence(
+                    "modular_congruence",
+                    format!(
+                        "Modular invariant ({invariant}) mod {modulus}: \
+                         symbolic_divisibility={symbolic_modular}"
+                    ),
+                    Some(symbolic_modular),
+                    Some(integer_difference_rows.len() as u64),
+                    None,
+                    BTreeMap::new(),
+                );
+            }
+        }
+    }
+
+    let candidates = collector.candidates;
+    let evidence = collector.evidence;
+    let mut explanations = Vec::new();
+    if !candidates.is_empty() {
+        explanations.push(format!(
+            "Discovered {} invariant candidate(s) over {} state variable(s).",
+            candidates.len(),
+            var_names.len()
+        ));
+    } else {
+        explanations.push(format!(
+            "No polynomial (degree <= {max_degree}) or modular invariants were found in the system."
+        ));
+    }
+    let overall = if candidates
+        .iter()
+        .any(|candidate| candidate.verification_status == VerificationStatus::Candidate)
+    {
+        VerificationStatus::Candidate
+    } else if candidates.is_empty() {
+        VerificationStatus::Inconclusive
+    } else {
+        VerificationStatus::Experimental
+    };
+    Ok((
+        candidates,
+        evidence,
+        explanations,
+        overall,
+        json_map([
+            ("state_variables", json!(var_names)),
+            ("trajectory_steps_sampled", json!(total_steps)),
+        ]),
+    ))
+}
+
+fn combine_linear(coefficients: &[BigRational], variables: &[Expr]) -> Expr {
+    let mut total = Expr::int(0);
+    for (coefficient, variable) in coefficients.iter().zip(variables) {
+        if coefficient.is_zero() {
+            continue;
+        }
+        total = Expr::binary(
+            BinaryOp::Add,
+            total,
+            Expr::binary(
+                BinaryOp::Mul,
+                Expr::Number(coefficient.clone()),
+                variable.clone(),
+            ),
+        )
+        .simplify();
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Matrix invariants
+// ---------------------------------------------------------------------------
+
+fn discover_matrix_invariants(
+    input: &DiscoverInvariantsInput,
+) -> Result<DiscoveryBundle, MathMindError> {
+    let Some(raw_matrix) = &input.matrix else {
+        return Err(MathMindError::unsupported_notation(
+            "Matrix invariant discovery requires non-empty 2D 'matrix'",
+        ));
+    };
+    if raw_matrix.is_empty() {
+        return Err(MathMindError::unsupported_notation(
+            "Matrix invariant discovery requires non-empty 2D 'matrix'",
+        ));
+    }
+    let matrix: Vec<Vec<Expr>> = raw_matrix
+        .iter()
+        .map(|row| row.iter().map(scalar_expr).collect::<Result<_, _>>())
+        .collect::<Result<_, _>>()?;
+    let rows = matrix.len();
+    let cols = matrix.first().map_or(0, Vec::len);
+    if cols == 0 {
+        return Err(MathMindError::unsupported_notation(
+            "Matrix invariant discovery requires non-empty rows",
+        ));
+    }
+    if matrix.iter().any(|row| row.len() != cols) {
+        return Err(MathMindError::unsupported_notation(
+            "Matrix rows must all have equal length",
+        ));
+    }
+    let rational = rational_entries(&matrix);
+    let mut candidates: Vec<CandidateResult> = Vec::new();
+    let mut evidence: Vec<EvidenceItem> = Vec::new();
+
+    let mut emit = |title: &str,
+                    text: String,
+                    score: f64,
+                    metadata: BTreeMap<String, Value>,
+                    lean: Option<String>| {
+        let fingerprint = structural_fingerprint(&text, "matrix");
+        let mut metadata = metadata;
+        metadata.insert("structural_fingerprint".to_owned(), json!(fingerprint));
+        candidates.push(CandidateResult {
+            id: candidate_id(&fingerprint, title),
+            title: title.to_owned(),
+            domain: "matrix".to_owned(),
+            expression: text.clone(),
+            canonical_form: text,
+            score,
+            verification_status: VerificationStatus::Candidate,
+            holding_conditions: Vec::new(),
+            formalizable_lean: lean,
+            metadata,
+        });
+    };
+
+    let frobenius_squared = matrix
+        .iter()
+        .flatten()
+        .fold(Expr::int(0), |accumulated, entry| {
+            Expr::binary(
+                BinaryOp::Add,
+                accumulated,
+                Expr::pow(entry.clone(), Expr::int(2)),
+            )
+            .simplify()
+        });
+    emit(
+        "Frobenius norm squared",
+        format!("||A||_F^2 = {}", canonical_expression(&frobenius_squared)),
+        0.9,
+        json_map([("group", json!("orthogonal"))]),
+        None,
+    );
+    if let Some(rational) = &rational {
+        emit(
+            "Matrix rank",
+            format!("rank(A) = {}", linalg::rank(rational)),
+            0.92,
+            json_map([("group", json!("equivalence_GL"))]),
+            None,
+        );
+    }
+    if rows == cols && rows > 0 {
+        let trace = matrix
+            .iter()
+            .enumerate()
+            .fold(Expr::int(0), |accumulated, (index, row)| {
+                Expr::binary(BinaryOp::Add, accumulated, row[index].clone()).simplify()
+            });
+        emit(
+            "Matrix trace",
+            format!("tr(A) = {}", canonical_expression(&trace)),
+            0.96,
+            json_map([("group", json!("similarity"))]),
+            Some(
+                "theorem mat_trace_similarity_inv (A P : Matrix) : trace (P⁻¹ * A * P) = trace A"
+                    .to_owned(),
+            ),
+        );
+        if let Some(rational) = &rational {
+            if rows <= 6 {
+                if let Some(determinant) = linalg::determinant(rational) {
+                    emit(
+                        "Matrix determinant",
+                        format!("det(A) = {determinant}"),
+                        0.96,
+                        json_map([("group", json!("similarity"))]),
+                        Some(
+                            "theorem mat_det_similarity_inv (A P : Matrix) : det (P⁻¹ * A * P) = det A"
+                                .to_owned(),
+                        ),
+                    );
+                }
+                if let Some(coefficients) = linalg::charpoly(rational) {
+                    let text = format!(
+                        "charpoly(A) = {}",
+                        coefficients
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    emit(
+                        "Characteristic polynomial",
+                        text,
+                        0.95,
+                        json_map([
+                            ("group", json!("similarity")),
+                            (
+                                "coefficients",
+                                json!(
+                                    coefficients
+                                        .iter()
+                                        .map(ToString::to_string)
+                                        .collect::<Vec<_>>()
+                                ),
+                            ),
+                        ]),
+                        None,
+                    );
+                    if is_symmetric(rational) {
+                        let eigenvalues = linalg::jacobi_eigenvalues(rational);
+                        if eigenvalues.len() == rows {
+                            let formatted: Vec<String> = eigenvalues
+                                .iter()
+                                .map(|value| format!("{value:.6}"))
+                                .collect();
+                            emit(
+                                "Eigenvalue spectrum (symmetric, approximate)",
+                                format!("spec(A) ≈ {formatted:?}"),
+                                0.9,
+                                json_map([
+                                    ("group", json!("similarity")),
+                                    ("eigenvalues", json!(formatted)),
+                                    ("exact", json!(false)),
+                                ]),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    evidence.push(EvidenceItem {
+        kind: "matrix_invariants".to_owned(),
+        description: format!(
+            "Computed {} exact/spectral invariants for {rows}x{cols} matrix",
+            candidates.len()
+        ),
+        symbolic_check: Some(true),
+        numerical_trials: None,
+        counterexample: None,
+        data: json_map([("shape", json!([rows, cols]))]),
+    });
+    let explanations = vec![format!(
+        "Extracted {} matrix invariants for {rows}x{cols} matrix.",
+        candidates.len()
+    )];
+    Ok((
+        candidates,
+        evidence,
+        explanations,
+        VerificationStatus::Candidate,
+        json_map([("shape", json!([rows, cols]))]),
+    ))
+}
+
+fn is_symmetric(matrix: &Matrix) -> bool {
+    let n = matrix.len();
+    n > 0
+        && matrix.iter().all(|row| row.len() == n)
+        && (0..n).all(|i| (0..n).all(|j| matrix[i][j] == matrix[j][i]))
+}
+
+// ---------------------------------------------------------------------------
+// Graph invariants
+// ---------------------------------------------------------------------------
+
+fn discover_graph_invariants(
+    input: &DiscoverInvariantsInput,
+) -> Result<DiscoveryBundle, MathMindError> {
+    let Some(edges) = &input.edges else {
+        return Err(MathMindError::unsupported_notation(
+            "Graph invariant discovery requires 'edges' list",
+        ));
+    };
+    let mut graph = Graph::new(false);
+    if let Some(Value::Array(nodes)) = input.initial_state.get("nodes") {
+        for node in nodes {
+            graph.add_node(crate::support::json_label(node));
+        }
+    }
+    for (u, v) in edges {
+        graph.add_unweighted_edge(u.to_string(), v.to_string());
+    }
+    let n = graph.node_count();
+    let m = graph.edge_count();
+    let degree_sequence = graph.degree_sequence();
+    let degree_sum: usize = degree_sequence.iter().sum();
+    let components = graph.components().len();
+    let cyclomatic = m as i64 - n as i64 + components as i64;
+    let bipartite = graph.is_bipartite();
+
+    let mut candidates: Vec<CandidateResult> = Vec::new();
+    let mut emit = |title: &str,
+                    text: String,
+                    score: f64,
+                    metadata: BTreeMap<String, Value>,
+                    lean: Option<String>| {
+        let fingerprint = structural_fingerprint(&text, "graph");
+        let mut metadata = metadata;
+        metadata.insert("structural_fingerprint".to_owned(), json!(fingerprint));
+        candidates.push(CandidateResult {
+            id: candidate_id(&fingerprint, title),
+            title: title.to_owned(),
+            domain: "graph".to_owned(),
+            expression: text.clone(),
+            canonical_form: text,
+            score,
+            verification_status: VerificationStatus::Candidate,
+            holding_conditions: vec!["Invariant under graph isomorphism".to_owned()],
+            formalizable_lean: lean,
+            metadata,
+        });
+    };
+    emit(
+        "Vertex and edge counts",
+        format!("|V| = {n}, |E| = {m}"),
+        0.95,
+        json_map([("V", json!(n)), ("E", json!(m))]),
+        None,
+    );
+    emit(
+        "Handshaking degree-sum parity",
+        format!("sum(deg) = {degree_sum} = 2*|E| (mod 2 == 0)"),
+        0.96,
+        json_map([
+            ("degree_sum", json!(degree_sum)),
+            ("parity", json!(degree_sum % 2)),
+        ]),
+        Some("theorem graph_handshaking_parity : (sum_degrees % 2) = 0".to_owned()),
+    );
+    emit(
+        "Connected components",
+        format!("c(G) = {components}"),
+        0.94,
+        json_map([("components", json!(components))]),
+        None,
+    );
+    emit(
+        "Cyclomatic number",
+        format!("mu(G) = |E| - |V| + c(G) = {cyclomatic}"),
+        0.92,
+        json_map([("cyclomatic", json!(cyclomatic))]),
+        None,
+    );
+    emit(
+        "Bipartiteness",
+        format!("is_bipartite = {bipartite}"),
+        0.92,
+        json_map([("is_bipartite", json!(bipartite))]),
+        None,
+    );
+    emit(
+        "Degree sequence",
+        format!("deg_seq = {degree_sequence:?}"),
+        0.9,
+        json_map([("degree_sequence", json!(degree_sequence))]),
+        None,
+    );
+    let mut algebraic_connectivity: Option<f64> = None;
+    if n >= 2 {
+        let laplacian = graph.laplacian_matrix();
+        let eigenvalues = linalg::jacobi_eigenvalues(&laplacian);
+        if eigenvalues.len() == n {
+            let fiedler = eigenvalues[1].max(0.0);
+            algebraic_connectivity = Some((fiedler * 1e6).round() / 1e6);
+            emit(
+                "Algebraic connectivity (Fiedler value, approximate)",
+                format!("lambda_2(L) ≈ {fiedler:.6}"),
+                0.88,
+                json_map([
+                    ("algebraic_connectivity", json!(algebraic_connectivity)),
+                    (
+                        "laplacian_spectrum",
+                        json!(
+                            eigenvalues
+                                .iter()
+                                .map(|value| (value * 1e6).round() / 1e6)
+                                .collect::<Vec<_>>()
+                        ),
+                    ),
+                    ("exact", json!(false)),
+                ]),
+                None,
+            );
+        }
+        if let Some(spanning_trees) = crate::graph::spanning_tree_count(&graph) {
+            emit(
+                "Spanning tree count (Matrix-Tree)",
+                format!("tau(G) = {spanning_trees}"),
+                0.93,
+                json_map([("spanning_trees", json!(spanning_trees.to_string()))]),
+                Some("theorem matrix_tree : tau(G) = det(L_11)".to_owned()),
+            );
+        }
+    }
+    let evidence = vec![EvidenceItem {
+        kind: "graph_invariants".to_owned(),
+        description: format!(
+            "Computed {} graph isomorphism invariants for |V|={n}, |E|={m}",
+            candidates.len()
+        ),
+        symbolic_check: Some(true),
+        numerical_trials: None,
+        counterexample: None,
+        data: json_map([
+            ("V", json!(n)),
+            ("E", json!(m)),
+            ("components", json!(components)),
+            ("bipartite", json!(bipartite)),
+            ("algebraic_connectivity", json!(algebraic_connectivity)),
+        ]),
+    }];
+    let explanations = vec![format!(
+        "Extracted {} topological and spectral graph invariants.",
+        candidates.len()
+    )];
+    Ok((
+        candidates,
+        evidence,
+        explanations,
+        VerificationStatus::Candidate,
+        json_map([("num_nodes", json!(n)), ("num_edges", json!(m))]),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Algebraic invariants
+// ---------------------------------------------------------------------------
+
+fn discover_algebraic_invariants(
+    input: &DiscoverInvariantsInput,
+) -> Result<DiscoveryBundle, MathMindError> {
+    let Some(expression) = input.expression.as_deref() else {
+        return Err(MathMindError::unsupported_notation(
+            "Algebraic invariant discovery requires 'expression'",
+        ));
+    };
+    let (lhs_text, rhs_text) = split_equation(expression)?;
+    let lhs: Expr = lhs_text.parse()?;
+    let residual = match rhs_text {
+        Some(rhs_text) => {
+            let rhs: Expr = rhs_text.parse()?;
+            subtract(&lhs, &rhs).simplify()
+        }
+        None => lhs,
+    };
+    let symbols: Vec<String> = expr_symbols(&residual).into_iter().collect();
+    let mut candidates: Vec<CandidateResult> = Vec::new();
+    let mut evidence: Vec<EvidenceItem> = Vec::new();
+
+    let mut emit = |title: &str,
+                    text: String,
+                    canonical: String,
+                    score: f64,
+                    holding: Vec<String>,
+                    metadata: BTreeMap<String, Value>| {
+        let fingerprint = structural_fingerprint(&text, "algebraic");
+        let mut metadata = metadata;
+        metadata.insert("structural_fingerprint".to_owned(), json!(fingerprint));
+        candidates.push(CandidateResult {
+            id: candidate_id(&fingerprint, title),
+            title: title.to_owned(),
+            domain: "algebraic".to_owned(),
+            expression: text,
+            canonical_form: canonical,
+            score,
+            verification_status: VerificationStatus::Candidate,
+            holding_conditions: holding,
+            formalizable_lean: None,
+            metadata,
+        });
+    };
+
+    let symmetry_generators = compute_variable_symmetries(&residual);
+    for (index, generator) in symmetry_generators.iter().enumerate() {
+        let text = format!("Invariant under permutation {generator:?}");
+        emit(
+            &format!("Permutation symmetry #{}", index + 1),
+            text,
+            canonical_expression(&residual),
+            0.92,
+            Vec::new(),
+            json_map([("permutation", json!(generator))]),
+        );
+    }
+    if let Some(poly) = Poly::from_expr_auto(&residual) {
+        if let Some(degree) = poly.homogeneous_degree() {
+            if !symbols.is_empty() && degree > 0 {
+                emit(
+                    "Scaling homogeneity invariant",
+                    format!("Homogeneous of degree {degree}: f(t*x) = t^({degree}) * f(x)"),
+                    canonical_expression(&residual),
+                    0.9,
+                    vec!["t > 0".to_owned()],
+                    json_map([("homogeneity_degree", json!(degree))]),
+                );
+            }
+        }
+    }
+    if symbols.len() >= 2 {
+        let gradients: Vec<Expr> = symbols
+            .iter()
+            .map(|symbol| {
+                residual
+                    .differentiate(symbol)
+                    .unwrap_or_else(|_| Expr::int(0))
+                    .simplify()
+            })
+            .collect();
+        for i in 0..symbols.len() {
+            for j in i + 1..symbols.len() {
+                let combined =
+                    Expr::binary(BinaryOp::Add, gradients[i].clone(), gradients[j].clone())
+                        .simplify();
+                if expression_is_zero(&combined) {
+                    emit(
+                        &format!("Translation invariance ({}, {})", symbols[i], symbols[j]),
+                        format!(
+                            "Shift invariant along {} -> {} + c, {} -> {} + c",
+                            symbols[i], symbols[i], symbols[j], symbols[j]
+                        ),
+                        canonical_expression(&residual),
+                        0.9,
+                        Vec::new(),
+                        json_map([("variables", json!([symbols[i], symbols[j]]))]),
+                    );
+                }
+            }
+        }
+    }
+    evidence.push(EvidenceItem {
+        kind: "algebraic_invariants".to_owned(),
+        description: format!(
+            "Checked permutation, scaling, and translation invariances; found {} invariant(s).",
+            candidates.len()
+        ),
+        symbolic_check: Some(true),
+        numerical_trials: None,
+        counterexample: None,
+        data: BTreeMap::new(),
+    });
+    let status = if candidates.is_empty() {
+        VerificationStatus::Inconclusive
+    } else {
+        VerificationStatus::Candidate
+    };
+    let explanations = vec![format!(
+        "Found {} algebraic invariance property/properties.",
+        candidates.len()
+    )];
+    Ok((
+        candidates,
+        evidence,
+        explanations,
+        status,
+        json_map([("variables", json!(symbols))]),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint
+// ---------------------------------------------------------------------------
+
+/// Discover mathematical invariants across supported system types (Module C).
+pub fn discover_invariants(
+    input: &DiscoverInvariantsInput,
+) -> Result<InvariantDiscoveryResult, MathMindError> {
+    let (candidates, evidence, explanations, status, metadata) = match input.system_type {
+        InvariantSystemType::Transition | InvariantSystemType::Recurrence => {
+            discover_transition_invariants(input)?
+        }
+        InvariantSystemType::Matrix => discover_matrix_invariants(input)?,
+        InvariantSystemType::Graph => discover_graph_invariants(input)?,
+        InvariantSystemType::Algebraic => discover_algebraic_invariants(input)?,
+    };
+    let mut candidates = candidates;
+    candidates.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then(left.title.cmp(&right.title))
+    });
+    let known_limitations = vec![
+        "Symbolic invariants are tagged CANDIDATE (requiring Lean 4 kernel verification for \
+         VERIFIED); trajectory-only or numerical invariants are tagged EXPERIMENTAL."
+            .to_owned(),
+    ];
+    let suggested = candidates
+        .first()
+        .map(|top| {
+            vec![SuggestedOperation {
+                operator_name: "attack_conjecture".to_owned(),
+                reason: "Stress-test discovered invariant with bounded counterexample search"
+                    .to_owned(),
+                suggested_parameters: json_map([("conjecture", json!(top.expression))]),
+            }]
+        })
+        .unwrap_or_default();
+    Ok(InvariantDiscoveryResult {
+        system_type: match input.system_type {
+            InvariantSystemType::Recurrence => "recurrence",
+            InvariantSystemType::Transition => "transition",
+            InvariantSystemType::Matrix => "matrix",
+            InvariantSystemType::Graph => "graph",
+            InvariantSystemType::Algebraic => "algebraic",
+        }
+        .to_owned(),
+        candidates,
+        evidence,
+        mathematical_explanations: explanations,
+        verification_status: status,
+        known_limitations,
+        suggested_next_operations: suggested,
+        metadata,
+    })
+}
+
+/// Alias entrypoint for Module C.
+pub fn run_invariant_discovery(
+    input: &DiscoverInvariantsInput,
+) -> Result<InvariantDiscoveryResult, MathMindError> {
+    discover_invariants(input)
+}
+
+/// Convenience wrapper that runs Module A first and keeps its parse available.
+pub fn discover_from_expression(
+    expression: &str,
+    system_type: InvariantSystemType,
+) -> Result<InvariantDiscoveryResult, MathMindError> {
+    let parsed: StructureResult = parse_and_analyze(&AnalyzeStructureInput {
+        expression: Some(expression.to_owned()),
+        ..Default::default()
+    })?;
+    if let ParsedStructure::Expr(expr) = &parsed.parsed {
+        let _ = expr;
+    }
+    discover_invariants(&DiscoverInvariantsInput {
+        system_type,
+        expression: Some(expression.to_owned()),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transition_input(
+        transitions: &[(&str, &str)],
+        initial: &[(&str, i64)],
+    ) -> DiscoverInvariantsInput {
+        DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Transition,
+            transitions: transitions
+                .iter()
+                .map(|(name, rhs)| ((*name).to_owned(), (*rhs).to_owned()))
+                .collect(),
+            initial_state: initial
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), json!(value)))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn linear_invariants_of_a_swap_system() {
+        let result = discover_invariants(&transition_input(
+            &[("x", "y"), ("y", "x")],
+            &[("x", 1), ("y", 2)],
+        ))
+        .unwrap();
+        assert_eq!(result.system_type, "transition");
+        assert_eq!(result.verification_status, VerificationStatus::Candidate);
+        let expressions: Vec<&str> = result
+            .candidates
+            .iter()
+            .map(|candidate| candidate.expression.as_str())
+            .collect();
+        assert!(expressions.contains(&"x + y = const"), "{expressions:?}");
+        // x - y is anti-invariant under the swap, so it must not be reported.
+        assert!(
+            !expressions.iter().any(|text| text.starts_with("x - y")),
+            "{expressions:?}"
+        );
+        assert!(
+            result
+                .candidates
+                .iter()
+                .all(|candidate| candidate.verification_status == VerificationStatus::Candidate)
+        );
+        assert!(
+            result
+                .candidates
+                .iter()
+                .all(|candidate| candidate.formalizable_lean.is_some())
+        );
+    }
+
+    #[test]
+    fn quadratic_energy_invariant_of_the_harmonic_oscillator() {
+        let result = discover_invariants(&transition_input(
+            &[("x", "y"), ("y", "-x")],
+            &[("x", 1), ("y", 0)],
+        ))
+        .unwrap();
+        let energy = result.candidates.iter().find(|candidate| {
+            candidate.metadata["kind"] == json!("vandermonde_polynomial_nullspace")
+        });
+        let energy = energy.expect("expected a polynomial invariant");
+        assert!(energy.expression.contains("x^2"), "{}", energy.expression);
+        assert!(energy.expression.contains("y^2"), "{}", energy.expression);
+        assert_eq!(energy.verification_status, VerificationStatus::Candidate);
+    }
+
+    #[test]
+    fn modular_invariants_are_discovered() {
+        let result = discover_invariants(&DiscoverInvariantsInput {
+            modulus: Some(2),
+            ..transition_input(&[("x", "x + 2"), ("y", "y + 3")], &[("x", 0), ("y", 0)])
+        })
+        .unwrap();
+        assert!(!result.candidates.is_empty());
+        assert!(result.candidates.iter().any(|candidate| {
+            candidate.metadata["kind"] == json!("modular_congruence")
+                && candidate.metadata["modulus"] == json!(2)
+        }));
+    }
+
+    #[test]
+    fn matrix_invariants_are_exact() {
+        let result = discover_invariants(&DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Matrix,
+            matrix: Some(vec![
+                vec![ScalarValue::Integer(1), ScalarValue::Integer(2)],
+                vec![ScalarValue::Integer(3), ScalarValue::Integer(4)],
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        let expressions: Vec<&str> = result
+            .candidates
+            .iter()
+            .map(|candidate| candidate.expression.as_str())
+            .collect();
+        assert!(expressions.contains(&"tr(A) = 5"), "{expressions:?}");
+        assert!(expressions.contains(&"det(A) = -2"), "{expressions:?}");
+        assert!(expressions.contains(&"rank(A) = 2"), "{expressions:?}");
+        assert!(
+            expressions
+                .iter()
+                .any(|text| text.starts_with("charpoly(A)"))
+        );
+    }
+
+    #[test]
+    fn ragged_matrix_invariants_are_rejected() {
+        let result = discover_invariants(&DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Matrix,
+            matrix: Some(vec![
+                vec![ScalarValue::Integer(1), ScalarValue::Integer(2)],
+                vec![ScalarValue::Integer(3)],
+            ]),
+            ..Default::default()
+        });
+        let Err(error) = result else {
+            panic!("ragged matrix should be rejected");
+        };
+        assert!(error.to_string().contains("equal length"), "{error}");
+
+        let empty_rows = discover_invariants(&DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Matrix,
+            matrix: Some(vec![Vec::new()]),
+            ..Default::default()
+        });
+        assert!(empty_rows.is_err());
+    }
+
+    #[test]
+    fn graph_invariants_include_matrix_tree_count() {
+        let result = discover_invariants(&DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Graph,
+            edges: Some(vec![(0, 1), (1, 2), (2, 0)]),
+            ..Default::default()
+        })
+        .unwrap();
+        let expressions: Vec<&str> = result
+            .candidates
+            .iter()
+            .map(|candidate| candidate.expression.as_str())
+            .collect();
+        assert!(expressions.contains(&"|V| = 3, |E| = 3"), "{expressions:?}");
+        assert!(
+            expressions.contains(&"is_bipartite = false"),
+            "{expressions:?}"
+        );
+        assert!(
+            expressions
+                .iter()
+                .any(|text| text.starts_with("tau(G) = 3")),
+            "{expressions:?}"
+        );
+        assert!(
+            expressions
+                .iter()
+                .any(|text| text.starts_with("lambda_2(L)"))
+        );
+    }
+
+    #[test]
+    fn algebraic_invariants_cover_symmetry_homogeneity_and_translation() {
+        let symmetric = discover_invariants(&DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Algebraic,
+            expression: Some("x + y".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        let titles: Vec<&str> = symmetric
+            .candidates
+            .iter()
+            .map(|candidate| candidate.title.as_str())
+            .collect();
+        assert!(
+            titles
+                .iter()
+                .any(|title| title.contains("Permutation symmetry")),
+            "{titles:?}"
+        );
+        assert!(
+            titles
+                .iter()
+                .any(|title| title.contains("Scaling homogeneity")),
+            "{titles:?}"
+        );
+        assert!(
+            !titles
+                .iter()
+                .any(|title| title.contains("Translation invariance")),
+            "{titles:?}"
+        );
+
+        let antisymmetric = discover_invariants(&DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Algebraic,
+            expression: Some("x - y".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            antisymmetric
+                .candidates
+                .iter()
+                .any(|candidate| candidate.title.contains("Translation invariance"))
+        );
+
+        let asymmetric = discover_invariants(&DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Algebraic,
+            expression: Some("x^2 + y".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            asymmetric
+                .candidates
+                .iter()
+                .all(|candidate| !candidate.title.contains("Permutation"))
+        );
+    }
+
+    #[test]
+    fn recurrence_expression_is_converted_to_state_space() {
+        let (transitions, initial) =
+            recurrence_expr_to_transitions("a(n+2) = a(n+1) + a(n)", &JsonMap::new()).unwrap();
+        assert_eq!(transitions.len(), 2);
+        assert_eq!(transitions["a_0"], "a_1");
+        assert_eq!(transitions["a_1"], "a_0 + a_1");
+        assert_eq!(initial["a_0"], json!("a_0"));
+        assert_eq!(initial["a_1"], json!("a_1"));
+
+        let result = discover_invariants(&DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Recurrence,
+            expression: Some("a(n+2) = a(n+1) + a(n)".to_owned()),
+            initial_state: JsonMap::from([
+                ("a_0".to_owned(), json!(0)),
+                ("a_1".to_owned(), json!(1)),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(result.metadata["state_variables"], json!(["a_0", "a_1"]));
+    }
+
+    #[test]
+    fn invalid_inputs_are_rejected() {
+        assert!(discover_invariants(&DiscoverInvariantsInput::default()).is_err());
+        assert!(
+            discover_invariants(&DiscoverInvariantsInput {
+                system_type: InvariantSystemType::Graph,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            discover_invariants(&DiscoverInvariantsInput {
+                system_type: InvariantSystemType::Algebraic,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(recurrence_expr_to_transitions("a(n+1) + a(n)", &JsonMap::new()).is_err());
+        assert!(recurrence_expr_to_transitions("a(n+1) = sin(a(n))", &JsonMap::new()).is_err());
+    }
+}
