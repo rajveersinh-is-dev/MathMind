@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::error::Result;
 use crate::time::{now_iso, parse_iso_timestamp, unix_now_seconds};
@@ -31,14 +31,57 @@ const JOB_OWNER_COLUMNS: &[(&str, &str)] = &[
 /// A job may run for a few minutes; older heartbeats are reported as stale.
 const STALE_JOB_HEARTBEAT_SECONDS: i64 = 900;
 
+/// Name of the race-safety dedup index.
+pub const KNOWLEDGE_DEDUP_INDEX: &str = "uq_knowledge_dedup_version";
+
+/// Columns (in order) the dedup index must cover.
+const KNOWLEDGE_DEDUP_INDEX_COLUMNS: [&str; 4] = [
+    "structural_fingerprint",
+    "canonical_form",
+    "tier",
+    "version",
+];
+
+/// Checkpoint the write-ahead log back into the main database file.
+///
+/// Connections run with `journal_mode=WAL` and the default autocheckpoint
+/// (1000 pages). A long-lived server should call this on graceful shutdown (or
+/// periodically) so a killed process does not leave an unbounded `-wal` file
+/// (W22-K-10). The call is a no-op (and harmless) for in-memory databases.
+pub fn checkpoint(conn: &Connection) -> Result<()> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))?;
+    Ok(())
+}
+
 /// Apply the SQLite pragmas required on every connection.
 pub fn configure_connection(conn: &Connection) -> Result<()> {
+    // busy_timeout first: switching to WAL can need a lock, and without a
+    // timeout SQLite would fail immediately with SQLITE_BUSY.
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         PRAGMA foreign_keys=ON;
-         PRAGMA busy_timeout=5000;",
+        "PRAGMA busy_timeout=5000;
+         PRAGMA foreign_keys=ON;",
     )?;
-    Ok(())
+    // Switching to WAL needs an exclusive lock. A concurrent first-open can
+    // hold it, and SQLite reports SQLITE_BUSY for this transition without
+    // consulting the busy handler, so retry with a short backoff (W22-K-04).
+    let mut last_error: Option<rusqlite::Error> = None;
+    for attempt in 0..20u64 {
+        match conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)) {
+            Ok(_) => return Ok(()),
+            Err(error @ rusqlite::Error::SqliteFailure(inner, _))
+                if inner.code == rusqlite::ErrorCode::DatabaseBusy
+                    || inner.code == rusqlite::ErrorCode::DatabaseLocked =>
+            {
+                last_error = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    match last_error {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
 }
 
 /// Open (creating parent directories for) a file-backed database.
@@ -67,6 +110,11 @@ pub fn open_in_memory() -> Result<Connection> {
 /// Apply every pending numbered migration inside one transaction.
 ///
 /// Returns the versions applied by this call (empty when up to date).
+///
+/// The transaction is `BEGIN IMMEDIATE` and the ledger is read inside it, so
+/// two processes opening the same fresh database serialize instead of both
+/// seeing "no migrations" and one failing on the ledger primary key (or on a
+/// WAL read-to-write upgrade with `SQLITE_BUSY_SNAPSHOT`) (W22-K-04).
 pub fn apply_migrations(conn: &mut Connection) -> Result<Vec<String>> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -74,27 +122,54 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<Vec<String>> {
              applied_at TEXT NOT NULL
          );",
     )?;
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let applied: HashSet<String> = {
-        let mut stmt = conn.prepare("SELECT version FROM schema_migrations")?;
+        let mut stmt = tx.prepare("SELECT version FROM schema_migrations")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<std::result::Result<_, _>>()?
     };
 
-    let tx = conn.transaction()?;
     let mut applied_now = Vec::new();
     for (version, sql) in MIGRATIONS {
         if applied.contains(*version) {
             continue;
         }
         tx.execute_batch(sql)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+        // A concurrent process may have inserted the ledger row between our
+        // read and this write; "already applied" is success.
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![version, now_iso()],
         )?;
-        applied_now.push((*version).to_owned());
+        if inserted > 0 {
+            applied_now.push((*version).to_owned());
+        }
     }
     tx.commit()?;
     Ok(applied_now)
+}
+
+/// Number of knowledge rows sharing a dedup key.
+///
+/// The unique index can only be created when this is zero.
+pub fn knowledge_dedup_duplicate_groups(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM (
+             SELECT 1 FROM knowledge_items
+             GROUP BY structural_fingerprint, canonical_form, tier, version
+             HAVING COUNT(*) > 1
+         ) AS duplicate_groups",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Columns currently covered by `index_name`, in order (empty when absent).
+fn index_columns(conn: &Connection, index_name: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA index_info('{index_name}')"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(2))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 /// Create the unique knowledge dedup index (idempotent, race-safe).
@@ -106,17 +181,20 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<Vec<String>> {
 ///
 /// Returns `true` when the index exists after the call. Pre-existing duplicate
 /// groups are reported by returning `false`; they are never deleted
-/// automatically.
+/// automatically. An existing index with the right name but different columns
+/// is dropped and recreated instead of being trusted by name alone (W22-K-05).
 pub fn ensure_knowledge_dedup_index(conn: &Connection) -> Result<bool> {
-    let duplicate_groups: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM (
-             SELECT 1 FROM knowledge_items
-             GROUP BY structural_fingerprint, canonical_form, tier, version
-             HAVING COUNT(*) > 1
-         ) AS duplicate_groups",
-        [],
-        |row| row.get(0),
-    )?;
+    let existing = index_columns(conn, KNOWLEDGE_DEDUP_INDEX)?;
+    let matches_expected = existing.len() == KNOWLEDGE_DEDUP_INDEX_COLUMNS.len()
+        && existing
+            .iter()
+            .zip(KNOWLEDGE_DEDUP_INDEX_COLUMNS)
+            .all(|(actual, expected)| actual == expected);
+    if !existing.is_empty() && !matches_expected {
+        conn.execute(&format!("DROP INDEX IF EXISTS {KNOWLEDGE_DEDUP_INDEX}"), [])?;
+    }
+
+    let duplicate_groups = knowledge_dedup_duplicate_groups(conn)?;
     if duplicate_groups > 0 {
         return Ok(false);
     }
@@ -179,7 +257,22 @@ pub fn init_db(path: impl AsRef<Path>) -> Result<Connection> {
     let mut conn = open_database(path)?;
     apply_migrations(&mut conn)?;
     ensure_job_owner_columns(&conn)?;
-    ensure_knowledge_dedup_index(&conn)?;
+    if !ensure_knowledge_dedup_index(&conn)? {
+        let duplicates = knowledge_dedup_duplicate_groups(&conn)?;
+        if duplicates > 0 {
+            eprintln!(
+                "warning: unique knowledge dedup index was not created because {duplicates} \
+                 duplicate group(s) exist. Find them with:\n  SELECT structural_fingerprint, \
+                 canonical_form, tier, version, COUNT(*) FROM knowledge_items GROUP BY 1, 2, 3, \
+                 4 HAVING COUNT(*) > 1;\nthen delete or re-version the extra rows and restart."
+            );
+        } else {
+            eprintln!(
+                "warning: unique knowledge dedup index could not be created (concurrent \
+                 schema lock); cross-process deduplication is not race-safe until restart."
+            );
+        }
+    }
     Ok(conn)
 }
 
@@ -505,6 +598,75 @@ mod tests {
         conn.execute("DELETE FROM knowledge_items WHERE id='k2'", [])
             .unwrap();
         assert!(ensure_knowledge_dedup_index(&conn).unwrap());
+    }
+
+    #[test]
+    fn dedup_index_with_the_wrong_definition_is_recreated() {
+        let mut conn = open_in_memory().unwrap();
+        apply_migrations(&mut conn).unwrap();
+        // An index with the expected name but different columns must not be
+        // trusted by name alone.
+        conn.execute(
+            "CREATE INDEX uq_knowledge_dedup_version ON knowledge_items (canonical_form)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            index_columns(&conn, KNOWLEDGE_DEDUP_INDEX).unwrap(),
+            vec!["canonical_form".to_owned()]
+        );
+
+        assert!(ensure_knowledge_dedup_index(&conn).unwrap());
+        assert_eq!(
+            index_columns(&conn, KNOWLEDGE_DEDUP_INDEX).unwrap(),
+            KNOWLEDGE_DEDUP_INDEX_COLUMNS
+                .iter()
+                .map(|column| (*column).to_owned())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn concurrent_first_open_applies_migrations_once() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("race.db");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut conn = open_database(&path).unwrap();
+                    barrier.wait();
+                    apply_migrations(&mut conn).unwrap().len()
+                })
+            })
+            .collect();
+        let total: usize = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .sum();
+        // Exactly one process applied the migration; the other saw it as done.
+        assert_eq!(total, 1);
+
+        let conn = open_database(&path).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn checkpoint_succeeds_on_file_and_memory_databases() {
+        let dir = tempdir().unwrap();
+        let conn = init_db(dir.path().join("checkpoint.db")).unwrap();
+        insert_item(&conn, "k1", "fp", 1).unwrap();
+        checkpoint(&conn).unwrap();
+
+        let memory = init_in_memory_db().unwrap();
+        checkpoint(&memory).unwrap();
     }
 
     #[test]

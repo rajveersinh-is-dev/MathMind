@@ -25,15 +25,16 @@ pub mod similarity;
 pub mod time;
 
 pub use db::{
-    ReconcileReport, apply_migrations, configure_connection, ensure_job_owner_columns,
-    ensure_knowledge_dedup_index, init_db, init_in_memory_db, open_database, open_in_memory,
-    reconcile_orphaned_jobs, reconcile_orphaned_jobs_report,
+    KNOWLEDGE_DEDUP_INDEX, ReconcileReport, apply_migrations, checkpoint, configure_connection,
+    ensure_job_owner_columns, ensure_knowledge_dedup_index, init_db, init_in_memory_db,
+    knowledge_dedup_duplicate_groups, open_database, open_in_memory, reconcile_orphaned_jobs,
+    reconcile_orphaned_jobs_report,
 };
 pub use dto::{
     ExperimentRecordDTO, FeatureMap, JobStatus, JobStatusResponse, KnowledgeDependencyEdge,
     KnowledgeExportBundle, KnowledgeGraphResponse, KnowledgeImportResponse, KnowledgeSearchMatch,
     KnowledgeSearchRequest, KnowledgeSearchResponse, NewExperiment, NewOperatorExecution,
-    OperatorExecutionDTO,
+    OperatorExecutionAggregate, OperatorExecutionDTO, PruneReport,
 };
 pub use error::{KnowledgeError, Result};
 pub use repository::{

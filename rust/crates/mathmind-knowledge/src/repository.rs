@@ -23,7 +23,7 @@ use crate::dto::{
     ExperimentRecordDTO, FeatureMap, JobStatus, JobStatusResponse, KnowledgeDependencyEdge,
     KnowledgeExportBundle, KnowledgeGraphResponse, KnowledgeImportResponse, KnowledgeSearchMatch,
     KnowledgeSearchRequest, KnowledgeSearchResponse, NewExperiment, NewOperatorExecution,
-    OperatorExecutionDTO,
+    OperatorExecutionAggregate, OperatorExecutionDTO, PruneReport,
 };
 use crate::error::{KnowledgeError, Result};
 use crate::ids::new_id;
@@ -590,6 +590,52 @@ fn insert_artifact(conn: &Connection, artifact: &VerificationArtifactDTO) -> Res
     Ok(())
 }
 
+/// Reject artifacts whose stored flags are mutually inconsistent.
+///
+/// `verified = true` is a promotion oracle, so it may only be persisted
+/// together with a clean Lean 4 record: exit code 0, no `sorry`, no forbidden
+/// constructs, no unintended axioms and a matched statement (W22-K-02).
+/// Unverified artifacts are kept as diagnostics and may record failures.
+fn validate_artifact_consistency(artifact: &VerificationArtifactDTO) -> Result<()> {
+    if !artifact.verified {
+        return Ok(());
+    }
+    let mut problems: Vec<String> = Vec::new();
+    if artifact.backend != "lean4" {
+        problems.push(format!("backend {:?} is not 'lean4'", artifact.backend));
+    }
+    if artifact.exit_code != 0 {
+        problems.push(format!("exit_code is {}", artifact.exit_code));
+    }
+    if artifact.has_sorry {
+        problems.push("has_sorry is true".to_owned());
+    }
+    if !artifact.forbidden_constructs.is_empty() {
+        problems.push(format!(
+            "forbidden constructs {:?}",
+            artifact.forbidden_constructs
+        ));
+    }
+    if !artifact.unintended_axioms.is_empty() {
+        problems.push(format!(
+            "unintended axioms {:?}",
+            artifact.unintended_axioms
+        ));
+    }
+    if !artifact.statement_matched {
+        problems.push("statement_matched is false".to_owned());
+    }
+    if !problems.is_empty() {
+        return Err(MathMindError::verification(format!(
+            "VerificationArtifact {:?} claims verified=true but is internally inconsistent: {}.",
+            artifact.id,
+            problems.join("; ")
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn dependency_exists(conn: &Connection, dependency_id: &str) -> Result<bool> {
     Ok(conn
         .query_row(
@@ -764,6 +810,51 @@ where
     fn verify(&self, request: &LeanVerifyRequest) -> Result<VerificationArtifactDTO> {
         self(request)
     }
+}
+
+/// Build the local re-verification request for one imported VERIFIED item.
+///
+/// Returns `None` when the bundle carries no Lean source, or no theorem name /
+/// expected statement to bind the request to.
+fn bundle_reverification_request(
+    item: &KnowledgeItemDTO,
+    artifact_map: &HashMap<&str, &VerificationArtifactDTO>,
+) -> Option<LeanVerifyRequest> {
+    let original_artifact = item
+        .verification_artifact_id
+        .as_deref()
+        .and_then(|id| artifact_map.get(id).copied());
+    let lean_source = item
+        .payload
+        .get("lean_source")
+        .and_then(Value::as_str)
+        .filter(|source| !source.trim().is_empty())?;
+    let theorem_name = item
+        .payload
+        .get("theorem_name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| original_artifact.map(|artifact| artifact.theorem_name.clone()))
+        .unwrap_or_default();
+    let expected_statement = item
+        .payload
+        .get("expected_statement")
+        .and_then(Value::as_str)
+        .filter(|statement| !statement.is_empty())
+        .map(str::to_owned)
+        .or_else(|| original_artifact.map(|artifact| artifact.expected_statement.clone()))
+        .unwrap_or_default();
+    if theorem_name.is_empty() || expected_statement.is_empty() {
+        return None;
+    }
+    Some(LeanVerifyRequest {
+        lean_source: lean_source.to_owned(),
+        theorem_name,
+        expected_statement,
+        knowledge_item_id: Some(item.id.clone()),
+        timeout_s: 30.0,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,6 +1156,14 @@ impl KnowledgeRepository {
         // the authoritative statement instead of carrying a potentially
         // misleading client-supplied alias into a verified item.
         let canonical_form = source.statement_text.trim().to_owned();
+        // The candidate's fingerprint may describe a different alias, so
+        // recompute it from the verified statement and domain (W22-K-09).
+        let structural_fingerprint =
+            compute_structural_fingerprint(&canonical_form, &source.domain);
+        // The reproducibility record must describe the promoted item, not the
+        // candidate it came from (W22-K-09).
+        let mut reproducibility = source.reproducibility.clone();
+        reproducibility.verification_status = VerificationStatus::Verified;
         enforce_epistemic_invariants(
             &tx,
             KnowledgeTier::VerifiedKnowledge,
@@ -1095,9 +1194,9 @@ impl KnowledgeRepository {
                 VerificationStatus::Verified.as_str(),
                 source.statement_text,
                 canonical_form,
-                source.structural_fingerprint,
+                structural_fingerprint,
                 serde_json::to_string(&source.payload)?,
-                serde_json::to_string(&source.reproducibility)?,
+                serde_json::to_string(&reproducibility)?,
                 verification_artifact_id,
                 i64::try_from(version).map_err(|_| MathMindError::validation(
                     "version does not fit in SQLite INTEGER"
@@ -1137,8 +1236,7 @@ impl KnowledgeRepository {
             ],
         )?;
         tx.execute(
-            "UPDATE verification_artifacts SET knowledge_item_id = ?1
-             WHERE id = ?2 AND (knowledge_item_id IS NULL OR knowledge_item_id = '')",
+            "UPDATE verification_artifacts SET knowledge_item_id = ?1 WHERE id = ?2",
             params![new_item_id, verification_artifact_id],
         )?;
         tx.commit()?;
@@ -1151,9 +1249,9 @@ impl KnowledgeRepository {
             verification_status: VerificationStatus::Verified,
             statement_text: source.statement_text,
             canonical_form,
-            structural_fingerprint: source.structural_fingerprint,
+            structural_fingerprint,
             payload: source.payload,
-            reproducibility: source.reproducibility,
+            reproducibility,
             verification_artifact_id: Some(verification_artifact_id.to_owned()),
             version,
             parent_version_id: Some(source.id),
@@ -1558,18 +1656,50 @@ impl KnowledgeRepository {
             .into());
         }
 
-        let tx = self.conn.transaction()?;
         let artifact_map: HashMap<&str, &VerificationArtifactDTO> = bundle
             .verification_artifacts
             .iter()
             .map(|artifact| (artifact.id.as_str(), artifact))
             .collect();
 
+        // Local Lean re-verification is a long external process, so it runs
+        // BEFORE the write transaction is opened: the SQLite write lock (and
+        // the repository mutex) must never be held for minutes (W22-K-03).
+        // Errors downgrade the affected item instead of aborting the whole
+        // import (W22-K-11).
+        let mut reverified_artifacts: HashMap<String, VerificationArtifactDTO> = HashMap::new();
+        let mut reverification_errors: HashMap<String, String> = HashMap::new();
+        if let Some(verifier) = lean_verifier {
+            for item in &bundle.items {
+                if item.tier != KnowledgeTier::VerifiedKnowledge
+                    || item_exists(&self.conn, &item.id)?
+                {
+                    continue;
+                }
+                let Some(request) = bundle_reverification_request(item, &artifact_map) else {
+                    continue;
+                };
+                match verifier.verify(&request) {
+                    Ok(artifact) => {
+                        reverified_artifacts.insert(item.id.clone(), artifact);
+                    }
+                    Err(error) => {
+                        reverification_errors.insert(item.id.clone(), error.to_string());
+                    }
+                }
+            }
+        }
+
+        let tx = self.conn.transaction()?;
+
         let mut imported_count = 0_usize;
         let mut skipped_count = 0_usize;
         let mut downgraded_ids: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         let mut imported_ids: Vec<String> = Vec::new();
+        // Items actually inserted by THIS call; bundle dependency edges are
+        // only trusted between two of them.
+        let mut actually_imported_ids: HashSet<String> = HashSet::new();
         let mut id_remap: HashMap<String, String> = HashMap::new();
         let mut imported_dedup_keys: HashSet<(String, String, String, u64)> = HashSet::new();
 
@@ -1586,66 +1716,31 @@ impl KnowledgeRepository {
             let mut payload = item.payload.clone();
 
             if item.tier == KnowledgeTier::VerifiedKnowledge {
-                let original_artifact = item
-                    .verification_artifact_id
-                    .as_deref()
-                    .and_then(|id| artifact_map.get(id).copied());
-                let lean_source = payload
-                    .get("lean_source")
-                    .and_then(Value::as_str)
-                    .filter(|source| !source.trim().is_empty());
-                let theorem_name = payload
-                    .get("theorem_name")
-                    .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| original_artifact.map(|artifact| artifact.theorem_name.clone()))
-                    .unwrap_or_default();
-                let expected_statement = payload
-                    .get("expected_statement")
-                    .and_then(Value::as_str)
-                    .filter(|statement| !statement.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        original_artifact.map(|artifact| artifact.expected_statement.clone())
-                    })
-                    .unwrap_or_default();
-
                 let mut reverified = false;
-                if let (Some(lean_source), Some(verifier)) = (lean_source, lean_verifier) {
-                    if !theorem_name.is_empty() && !expected_statement.is_empty() {
-                        let request = LeanVerifyRequest {
-                            lean_source: lean_source.to_owned(),
-                            theorem_name,
-                            expected_statement,
-                            knowledge_item_id: Some(item.id.clone()),
-                            timeout_s: 30.0,
-                        };
-                        let local_artifact = verifier.verify(&request)?;
-                        let allowed_axioms = local_artifact
-                            .axioms_used
-                            .iter()
-                            .all(|axiom| ALLOWED_STANDARD_AXIOMS.contains(&axiom.as_str()));
-                        let claim_matches = statement_matches_claim(
-                            &local_artifact.expected_statement,
-                            &item.statement_text,
-                            Some(&item.canonical_form),
-                        );
-                        if local_artifact.verified
-                            && local_artifact.exit_code == 0
-                            && !local_artifact.has_sorry
-                            && local_artifact.unintended_axioms.is_empty()
-                            && local_artifact.forbidden_constructs.is_empty()
-                            && local_artifact.statement_matched
-                            && allowed_axioms
-                            && claim_matches
-                        {
-                            if !artifact_exists(&tx, &local_artifact.id)? {
-                                insert_artifact(&tx, &local_artifact)?;
-                            }
-                            reverified = true;
-                            target_artifact_id = Some(local_artifact.id);
+                if let Some(local_artifact) = reverified_artifacts.get(&item.id) {
+                    let allowed_axioms = local_artifact
+                        .axioms_used
+                        .iter()
+                        .all(|axiom| ALLOWED_STANDARD_AXIOMS.contains(&axiom.as_str()));
+                    let claim_matches = statement_matches_claim(
+                        &local_artifact.expected_statement,
+                        &item.statement_text,
+                        Some(&item.canonical_form),
+                    );
+                    if local_artifact.verified
+                        && local_artifact.exit_code == 0
+                        && !local_artifact.has_sorry
+                        && local_artifact.unintended_axioms.is_empty()
+                        && local_artifact.forbidden_constructs.is_empty()
+                        && local_artifact.statement_matched
+                        && allowed_axioms
+                        && claim_matches
+                    {
+                        if !artifact_exists(&tx, &local_artifact.id)? {
+                            insert_artifact(&tx, local_artifact)?;
                         }
+                        reverified = true;
+                        target_artifact_id = Some(local_artifact.id.clone());
                     }
                 }
 
@@ -1658,11 +1753,19 @@ impl KnowledgeRepository {
                         "downgraded_from".to_owned(),
                         Value::String(KnowledgeTier::VerifiedKnowledge.as_str().to_owned()),
                     );
-                    warnings.push(format!(
-                        "Item {:?} ({}) downgraded to CANDIDATE_KNOWLEDGE: \
-                         local Lean 4 re-verification failed or source unavailable.",
-                        item.id, item.title
-                    ));
+                    if let Some(error) = reverification_errors.get(&item.id) {
+                        warnings.push(format!(
+                            "Item {:?} ({}) downgraded to CANDIDATE_KNOWLEDGE: \
+                             local Lean verifier error: {error}",
+                            item.id, item.title
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "Item {:?} ({}) downgraded to CANDIDATE_KNOWLEDGE: \
+                             local Lean 4 re-verification failed or source unavailable.",
+                            item.id, item.title
+                        ));
+                    }
                 }
             }
 
@@ -1771,11 +1874,26 @@ impl KnowledgeRepository {
                 }
             }
             id_remap.insert(item.id.clone(), item.id.clone());
+            actually_imported_ids.insert(item.id.clone());
             imported_ids.push(item.id.clone());
             imported_count += 1;
         }
 
         for dependency in &bundle.dependencies {
+            // Only edges whose BOTH endpoints were imported by this call are
+            // trusted. Otherwise an untrusted bundle could inject REFUTES
+            // edges (or cycles) between pre-existing local items and rewrite
+            // their provenance graph (W22-K-01).
+            if !actually_imported_ids.contains(&dependency.source_id)
+                || !actually_imported_ids.contains(&dependency.target_id)
+            {
+                warnings.push(format!(
+                    "Dependency {:?} ({} -> {}) skipped: both endpoints must be \
+                     imported by this bundle.",
+                    dependency.id, dependency.source_id, dependency.target_id
+                ));
+                continue;
+            }
             let (Some(source_id), Some(target_id)) = (
                 id_remap.get(&dependency.source_id),
                 id_remap.get(&dependency.target_id),
@@ -1814,11 +1932,13 @@ impl KnowledgeRepository {
     // Verification artifacts, experiments, operator executions & jobs
     // ------------------------------------------------------------------
 
-    /// Persist a verification artifact.
+    /// Persist a verification artifact after validating its internal
+    /// consistency (`verified` implies a clean Lean 4 record).
     pub fn save_verification_artifact(
         &mut self,
         artifact: &VerificationArtifactDTO,
     ) -> Result<VerificationArtifactDTO> {
+        validate_artifact_consistency(artifact)?;
         insert_artifact(&self.conn, artifact)?;
         Ok(artifact.clone())
     }
@@ -1941,6 +2061,77 @@ impl KnowledgeRepository {
             map_operator_row,
         )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Aggregate operator telemetry per `(operator_name, problem_class)` in
+    /// SQL, without loading execution rows or their reproducibility JSON.
+    pub fn operator_execution_aggregates(&self) -> Result<Vec<OperatorExecutionAggregate>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT operator_name, problem_class, COUNT(*),
+                    COALESCE(SUM(success), 0), COALESCE(SUM(verified_yield), 0),
+                    COALESCE(SUM(refuted), 0), COALESCE(AVG(duration_ms), 0.0),
+                    COALESCE(AVG(cost_score), 0.0)
+             FROM operator_executions
+             GROUP BY operator_name, problem_class
+             ORDER BY operator_name, problem_class",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(OperatorExecutionAggregate {
+                operator_name: row.get(0)?,
+                problem_class: row.get(1)?,
+                executions: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                successes: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                verified_yields: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                refuted: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                mean_duration_ms: row.get(6)?,
+                mean_cost_score: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Prune append-only history, keeping the newest `keep_latest` rows of
+    /// `operator_executions` and `experiments`, and unreferenced verification
+    /// artifacts. Artifacts bound to (or referenced by) a knowledge item are
+    /// always kept. The WAL is checkpointed when anything was deleted
+    /// (W22-K-07).
+    pub fn prune_history(&mut self, keep_latest: usize) -> Result<PruneReport> {
+        let keep = i64::try_from(keep_latest).unwrap_or(i64::MAX);
+        let tx = self.conn.transaction()?;
+        let operator_executions = tx.execute(
+            "DELETE FROM operator_executions WHERE id NOT IN (
+                 SELECT id FROM operator_executions
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?1)",
+            params![keep],
+        )?;
+        let experiments = tx.execute(
+            "DELETE FROM experiments WHERE id NOT IN (
+                 SELECT id FROM experiments
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?1)",
+            params![keep],
+        )?;
+        let verification_artifacts = tx.execute(
+            "DELETE FROM verification_artifacts
+             WHERE knowledge_item_id IS NULL
+               AND id NOT IN (
+                   SELECT verification_artifact_id FROM knowledge_items
+                   WHERE verification_artifact_id IS NOT NULL)
+               AND id NOT IN (
+                   SELECT id FROM verification_artifacts
+                   ORDER BY created_at DESC, rowid DESC LIMIT ?1)",
+            params![keep],
+        )?;
+        tx.commit()?;
+
+        let report = PruneReport {
+            operator_executions,
+            experiments,
+            verification_artifacts,
+        };
+        if !report.is_empty() {
+            db::checkpoint(&self.conn)?;
+        }
+        Ok(report)
     }
 
     /// Create an asynchronous job owned by this process.

@@ -8,9 +8,9 @@ use mathmind_core::{
     ReproducibilityMetadata, VerificationArtifactDTO, VerificationStatus,
 };
 use mathmind_knowledge::{
-    JobStatus, KnowledgeError, KnowledgeRepository, KnowledgeSearchRequest, NewExperiment,
-    NewOperatorExecution, compute_bundle_checksum, compute_structural_fingerprint,
-    reconcile_orphaned_jobs,
+    JobStatus, KnowledgeDependencyEdge, KnowledgeError, KnowledgeExportBundle, KnowledgeRepository,
+    KnowledgeSearchRequest, NewExperiment, NewOperatorExecution, compute_bundle_checksum,
+    compute_structural_fingerprint, reconcile_orphaned_jobs,
 };
 use serde_json::json;
 
@@ -305,9 +305,11 @@ fn artifact_must_prove_the_claim_statement() {
 fn verified_artifact_must_be_lean4_and_strictly_bound() {
     let mut repo = repo();
 
-    // A non-Lean backend can never certify VERIFIED_KNOWLEDGE.
+    // A non-Lean backend can never certify VERIFIED_KNOWLEDGE. It may only
+    // persist an unverified diagnostic artifact (W22-K-02).
     let mut foreign = artifact("va_foreign", "x + 0 = x");
     foreign.backend = "sympy".to_owned();
+    foreign.verified = false;
     repo.save_verification_artifact(&foreign).unwrap();
     let error = repo
         .create_item(&verified_request("x + 0 = x", &foreign.id, None))
@@ -426,7 +428,14 @@ fn deduplication_versioning_and_dag_traversal() {
 #[test]
 fn promotion_creates_a_verified_version() {
     let mut repo = repo();
-    let source = repo.create_item(&candidate_request("q + 0 = q")).unwrap();
+    let source = repo
+        .create_item(&KnowledgeCreateRequest {
+            // A stale alias and client fingerprint must not survive promotion.
+            canonical_form: Some("q alias".to_owned()),
+            structural_fingerprint: Some("client-supplied".to_owned()),
+            ..candidate_request("q + 0 = q")
+        })
+        .unwrap();
     let good = artifact("va_promote", "q + 0 = q");
     repo.save_verification_artifact(&good).unwrap();
 
@@ -438,6 +447,23 @@ fn promotion_creates_a_verified_version() {
     assert_eq!(promoted.parent_version_id, Some(source.id.clone()));
     assert_eq!(promoted.canonical_form, "q + 0 = q");
     assert_eq!(promoted.verification_artifact_id, Some(good.id.clone()));
+    // The fingerprint is recomputed from the verified statement and the
+    // reproducibility record reflects the promoted status (W22-K-09).
+    assert_eq!(
+        promoted.structural_fingerprint,
+        compute_structural_fingerprint("q + 0 = q", "algebra")
+    );
+    assert_eq!(
+        promoted.reproducibility.verification_status,
+        VerificationStatus::Verified
+    );
+    // The artifact is rebound to the new verified item, not left on the parent.
+    assert_eq!(
+        repo.get_verification_artifact(&good.id)
+            .unwrap()
+            .knowledge_item_id,
+        Some(promoted.id.clone())
+    );
 
     let graph = repo.get_dependency_graph(&promoted.id).unwrap();
     assert_eq!(
@@ -697,6 +723,130 @@ fn export_is_checksummed_and_import_is_never_trusted() {
 }
 
 #[test]
+fn import_never_injects_dependency_edges_between_preexisting_items() {
+    let mut target = repo();
+    let a = target.create_item(&candidate_request("a = a")).unwrap();
+    let b = target.create_item(&candidate_request("b = b")).unwrap();
+
+    // A bundle that merely *names* existing items plus a REFUTES edge passes
+    // the (unkeyed) checksum, but must not rewrite their provenance graph.
+    let mut malicious = KnowledgeExportBundle {
+        bundle_version: "1.0".to_owned(),
+        exported_at: "2026-12-20T00:00:00.000000+00:00".to_owned(),
+        checksum_sha256: String::new(),
+        items: vec![a.clone(), b.clone()],
+        dependencies: vec![KnowledgeDependencyEdge {
+            id: "kd_injected".to_owned(),
+            source_id: a.id.clone(),
+            target_id: b.id.clone(),
+            relation_type: "REFUTES".to_owned(),
+            metadata: JsonMap::new(),
+            created_at: "2026-12-20T00:00:00.000000+00:00".to_owned(),
+        }],
+        verification_artifacts: Vec::new(),
+    };
+    malicious.checksum_sha256 = compute_bundle_checksum(
+        &malicious.bundle_version,
+        &malicious.items,
+        &malicious.dependencies,
+        &malicious.verification_artifacts,
+    )
+    .unwrap();
+
+    let response = target.import_bundle(&malicious, None).unwrap();
+    assert_eq!(response.imported_count, 0);
+    assert_eq!(response.skipped_count, 2);
+    assert!(
+        response
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("kd_injected")),
+        "expected a warning about the skipped edge: {:?}",
+        response.warnings
+    );
+    let injected: i64 = target
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM knowledge_dependencies WHERE id = 'kd_injected'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(injected, 0);
+
+    // Edges between items that ARE imported by this call are still accepted.
+    let mut source = repo();
+    let c = source.create_item(&candidate_request("c = c")).unwrap();
+    let d = source.create_item(&candidate_request("d = d")).unwrap();
+    let mut legitimate = source.export_bundle(None).unwrap();
+    legitimate.dependencies.push(KnowledgeDependencyEdge {
+        id: "kd_legit".to_owned(),
+        source_id: c.id.clone(),
+        target_id: d.id.clone(),
+        relation_type: "DEPENDS_ON".to_owned(),
+        metadata: JsonMap::new(),
+        created_at: "2026-12-20T00:00:00.000000+00:00".to_owned(),
+    });
+    legitimate.checksum_sha256 = compute_bundle_checksum(
+        &legitimate.bundle_version,
+        &legitimate.items,
+        &legitimate.dependencies,
+        &legitimate.verification_artifacts,
+    )
+    .unwrap();
+    let response = target.import_bundle(&legitimate, None).unwrap();
+    assert_eq!(response.imported_count, 2);
+    let imported_edge: i64 = target
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM knowledge_dependencies WHERE id = 'kd_legit'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(imported_edge, 1);
+}
+
+#[test]
+fn verified_artifact_claims_must_be_internally_consistent() {
+    let mut repo = repo();
+
+    // Unverified artifacts are diagnostics: they may record sorry, a failing
+    // exit code, or a forbidden construct.
+    let mut diagnostic = artifact("va_diagnostic", "1 = 2");
+    diagnostic.verified = false;
+    diagnostic.has_sorry = true;
+    diagnostic.exit_code = 1;
+    diagnostic.statement_matched = false;
+    repo.save_verification_artifact(&diagnostic).unwrap();
+
+    // `verified = true` together with any contradicting flag is rejected.
+    type ArtifactMutation = fn(&mut VerificationArtifactDTO);
+    let inconsistent: Vec<(&str, ArtifactMutation)> = vec![
+        ("va_bad_exit", |a| a.exit_code = 1),
+        ("va_bad_sorry", |a| a.has_sorry = true),
+        ("va_bad_backend", |a| a.backend = "sympy".to_owned()),
+        ("va_bad_statement", |a| a.statement_matched = false),
+        ("va_bad_forbidden", |a| {
+            a.forbidden_constructs = vec!["sorry".to_owned()];
+        }),
+        ("va_bad_axioms", |a| {
+            a.unintended_axioms = vec!["sorryAx".to_owned()];
+        }),
+    ];
+    for (id, mutate) in inconsistent {
+        let mut bad = artifact(id, "1 = 1");
+        mutate(&mut bad);
+        let error = repo.save_verification_artifact(&bad).unwrap_err();
+        assert_domain_code(&error, "VERIFICATION_ERROR");
+    }
+
+    // The clean artifact still persists.
+    repo.save_verification_artifact(&artifact("va_clean", "1 = 1"))
+        .unwrap();
+}
+
+#[test]
 fn bundle_checksum_matches_python_canonical_json() {
     // Fixed DTO content, fully deterministic (including timestamps). The
     // expected digest was computed with CPython's
@@ -860,10 +1010,118 @@ fn job_experiment_and_operator_crud() {
     assert!(!executions[0].verified_yield);
     assert_eq!(executions[0].duration_ms, 12.5);
 
+    // SQL aggregates summarize telemetry without loading the execution rows.
+    let execution =
+        |operator: &str, class: &str, success, duration_ms, refuted| NewOperatorExecution {
+            operator_name: operator.to_owned(),
+            problem_class: class.to_owned(),
+            verification_status: VerificationStatus::Experimental,
+            success,
+            verified_yield: false,
+            refuted,
+            duration_ms,
+            cost_score: 0.5,
+            input_summary: "summary".to_owned(),
+            reproducibility: reproducibility(),
+        };
+    repo.record_operator_execution(&execution(
+        "analyze_structure",
+        "polynomial_algebra",
+        false,
+        7.5,
+        true,
+    ))
+    .unwrap();
+    repo.record_operator_execution(&execution(
+        "search_representations",
+        "linear_algebra",
+        true,
+        3.0,
+        false,
+    ))
+    .unwrap();
+    let aggregates = repo.operator_execution_aggregates().unwrap();
+    assert_eq!(aggregates.len(), 2);
+    let structure = aggregates
+        .iter()
+        .find(|aggregate| aggregate.operator_name == "analyze_structure")
+        .unwrap();
+    assert_eq!(structure.problem_class, "polynomial_algebra");
+    assert_eq!(structure.executions, 2);
+    assert_eq!(structure.successes, 1);
+    assert_eq!(structure.verified_yields, 0);
+    assert_eq!(structure.refuted, 1);
+    assert!((structure.mean_duration_ms - 10.0).abs() < 1e-9);
+    assert!((structure.mean_cost_score - 0.375).abs() < 1e-9);
+
     // Tier counts include every tier.
     let counts = repo.get_tier_counts().unwrap();
     assert_eq!(counts.len(), 4);
     assert!(counts.values().all(|count| *count == 0));
+}
+
+#[test]
+fn history_pruning_keeps_newest_rows_and_referenced_artifacts() {
+    let mut repo = repo();
+
+    // One artifact referenced by a verified item, two unbound ones.
+    let bound = artifact("va_bound", "s = s");
+    repo.save_verification_artifact(&bound).unwrap();
+    repo.create_item(&verified_request("s = s", &bound.id, None))
+        .unwrap();
+    repo.save_verification_artifact(&artifact("va_unbound_old", "1 = 1"))
+        .unwrap();
+    repo.save_verification_artifact(&artifact("va_unbound_new", "2 = 2"))
+        .unwrap();
+
+    let experiment = |id: &str| NewExperiment {
+        experiment_type: "symbolic_sweep".to_owned(),
+        expression: id.to_owned(),
+        parameters: JsonMap::new(),
+        predicate: None,
+        seed: None,
+        verification_status: VerificationStatus::Experimental,
+        summary: JsonMap::new(),
+        reproducibility: reproducibility(),
+        experiment_id: Some(id.to_owned()),
+    };
+    repo.save_experiment(&experiment("exp_old")).unwrap();
+    repo.save_experiment(&experiment("exp_new")).unwrap();
+
+    for index in 0..3 {
+        repo.record_operator_execution(&NewOperatorExecution {
+            operator_name: format!("op{index}"),
+            problem_class: "class".to_owned(),
+            verification_status: VerificationStatus::Experimental,
+            success: true,
+            verified_yield: false,
+            refuted: false,
+            duration_ms: 1.0,
+            cost_score: 0.1,
+            input_summary: "s".to_owned(),
+            reproducibility: reproducibility(),
+        })
+        .unwrap();
+    }
+
+    let report = repo.prune_history(1).unwrap();
+    assert_eq!(report.operator_executions, 2);
+    assert_eq!(report.experiments, 1);
+    // The bound artifact is protected; only the oldest unbound one is pruned.
+    assert_eq!(report.verification_artifacts, 1);
+
+    let executions = repo.list_operator_executions(10).unwrap();
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].operator_name, "op2");
+    let experiments = repo.list_experiments(10).unwrap();
+    assert_eq!(experiments.len(), 1);
+    assert_eq!(experiments[0].id, "exp_new");
+    assert!(repo.get_verification_artifact("va_bound").is_ok());
+    assert!(repo.get_verification_artifact("va_unbound_new").is_ok());
+    assert!(repo.get_verification_artifact("va_unbound_old").is_err());
+
+    // Nothing left to prune.
+    assert!(repo.prune_history(10).unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------------------

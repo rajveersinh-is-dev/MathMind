@@ -284,6 +284,48 @@ pub struct NewOperatorExecution {
     pub reproducibility: ReproducibilityMetadata,
 }
 
+/// Aggregated learning telemetry for one `(operator, problem class)` pair.
+///
+/// Computed in SQL so callers never load every execution row (with its full
+/// reproducibility JSON) just to compute counts and means.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OperatorExecutionAggregate {
+    /// Operator that ran.
+    pub operator_name: String,
+    /// Problem class it ran on.
+    pub problem_class: String,
+    /// Number of recorded executions.
+    pub executions: u64,
+    /// Executions that succeeded.
+    pub successes: u64,
+    /// Executions that produced verified knowledge.
+    pub verified_yields: u64,
+    /// Executions that refuted a claim.
+    pub refuted: u64,
+    /// Mean duration in milliseconds.
+    pub mean_duration_ms: f64,
+    /// Mean abstract cost score.
+    pub mean_cost_score: f64,
+}
+
+/// Counts of rows removed by [`crate::KnowledgeRepository::prune_history`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Operator execution rows deleted.
+    pub operator_executions: usize,
+    /// Experiment rows deleted.
+    pub experiments: usize,
+    /// Unreferenced verification artifact rows deleted.
+    pub verification_artifacts: usize,
+}
+
+impl PruneReport {
+    /// Whether nothing was pruned.
+    pub const fn is_empty(&self) -> bool {
+        self.operator_executions == 0 && self.experiments == 0 && self.verification_artifacts == 0
+    }
+}
+
 /// Lifecycle state of an asynchronous job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
