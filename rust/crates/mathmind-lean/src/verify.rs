@@ -7,7 +7,10 @@
 //! 2. Lean-authoritative provenance probe plus an isolated audit file;
 //! 3. sentinel-isolated `#print axioms` audit with the exact theorem name;
 //! 4. statement comparison against a clean-context elaboration of the expected
-//!    statement (`pp.explicit`/`pp.universes`/`pp.proofs` on, notation off).
+//!    statement (`pp.explicit`/`pp.universes`/`pp.proofs` on, notation off),
+//!    backed by a kernel-level binding probe: the expected statement is
+//!    elaborated before the source and the theorem must inhabit it with the
+//!    bare theorem constant as proof term (no coercion wrapper).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,12 +19,12 @@ use mathmind_core::schemas::{JsonMap, LeanVerifyRequest, VerificationArtifactDTO
 use serde_json::Value;
 
 use crate::process::{
-    CancellationToken, LeanError, LeanToolchain, acquire_lean_slot, max_concurrent_lean_runs,
-    remove_temporary_files, run_lean_process,
+    CancellationToken, LEAN_KERNEL_TRUST_FLAGS, LeanError, LeanToolchain, acquire_lean_slot,
+    max_concurrent_lean_runs, remove_temporary_files, run_lean_process,
 };
 use crate::scanner::{
     ALLOWED_STANDARD_AXIOMS, ScanResult, declared_names, extract_import_modules,
-    scan_forbidden_constructs_with_mathlib, validate_theorem_name,
+    scan_forbidden_constructs_with_mathlib, strip_lean_comments, validate_theorem_name,
 };
 use crate::statement::{
     audit_output_tail, axioms_output_segment, normalize_lean_statement, parse_axioms_output,
@@ -68,15 +71,27 @@ impl LeanConfig {
         Ok(config)
     }
 
-    /// Honest Mathlib probe: the workspace must really contain a cached
-    /// `.lake/packages/mathlib`.
+    /// Honest Mathlib probe for an explicit workspace path: the workspace must
+    /// really contain a cached `.lake/packages/mathlib`.
     #[must_use]
-    pub fn mathlib_available(&self) -> bool {
-        self.lean_workspace
+    pub fn mathlib_available_in(workspace: &Path) -> bool {
+        workspace
             .join(".lake")
             .join("packages")
             .join("mathlib")
             .is_dir()
+    }
+
+    /// Honest Mathlib probe for this configuration's workspace.
+    ///
+    /// The configured path is made absolute first so a relative workspace is
+    /// resolved against the current directory exactly once, independently of
+    /// any later `current_dir` change for a child process (W22-L-02).
+    #[must_use]
+    pub fn mathlib_available(&self) -> bool {
+        let workspace = std::path::absolute(&self.lean_workspace)
+            .unwrap_or_else(|_| self.lean_workspace.clone());
+        Self::mathlib_available_in(&workspace)
     }
 
     fn environment_snapshot(&self) -> JsonMap {
@@ -267,6 +282,147 @@ fn expected_term_for_clean_check(
     Some(term)
 }
 
+/// Whether a clean-context signature can be embedded verbatim as Lean syntax.
+///
+/// The signature is produced by Lean's pretty-printer, but it is still treated
+/// as untrusted text: it must be a single line without a command separator
+/// (`#`) and without comment markers outside string literals.
+fn embeddable_expected_signature(signature: &str) -> bool {
+    !signature.is_empty()
+        && !signature.contains(['\n', '\r', '#'])
+        && strip_lean_comments(signature) == signature
+}
+
+/// Random expected-statement and kernel-probe declaration names.
+fn kernel_probe_names() -> (String, String) {
+    let token = random_token();
+    (
+        format!("_mathmind_expected_{}", &token[..16]),
+        format!("_mathmind_kernel_probe_{}", &token[16..]),
+    )
+}
+
+/// Drop the leading `import` block from `source`.
+///
+/// The kernel-probe file re-emits the imports itself (they must precede the
+/// expected-statement definition), so the embedded source must not repeat
+/// them. The analysis runs on the comment-free text, whose line numbering
+/// matches the original, so comments between imports are dropped with them.
+fn strip_import_block(source: &str) -> String {
+    let stripped = strip_lean_comments(source);
+    let analysed: Vec<&str> = stripped.lines().collect();
+    let original: Vec<&str> = source.lines().collect();
+    let mut index = 0;
+    let mut in_import = false;
+    while index < analysed.len() {
+        let trimmed = analysed[index].trim();
+        if trimmed.is_empty() {
+            index += 1;
+            continue;
+        }
+        if in_import && is_module_name_line(trimmed) {
+            index += 1;
+            continue;
+        }
+        in_import = false;
+        if trimmed == "import" {
+            in_import = true;
+            index += 1;
+            continue;
+        }
+        if trimmed
+            .strip_prefix("import")
+            .is_some_and(|rest| rest.starts_with([' ', '\t']))
+        {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    original[index.min(original.len())..].join("\n")
+}
+
+/// Whether `line` consists of dotted Lean module-name segments only.
+fn is_module_name_line(line: &str) -> bool {
+    !line.is_empty()
+        && line
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '.'))
+        && line
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// Build the kernel-level binding probe file.
+///
+/// The expected statement (already validated in a clean, imports-only
+/// context) is elaborated *before* the submitted source into a definition, so
+/// no source-declared name, `open` or namespace can change its meaning. The
+/// submitted theorem must then inhabit that exact definition, and `#print`
+/// must show the proof term is the bare theorem constant - a coercion wrapper
+/// inserted by a source-declared instance is visible and rejected.
+fn kernel_probe_source(
+    import_modules: &[String],
+    lean_source: &str,
+    theorem_name: &str,
+    expected_signature: &str,
+    expected_name: &str,
+    probe_name: &str,
+) -> String {
+    let mut lines: Vec<String> = import_modules
+        .iter()
+        .map(|module| format!("import {module}"))
+        .collect();
+    lines.push(format!(
+        "def _root_.{expected_name} : Prop := ({expected_signature})"
+    ));
+    lines.push(String::new());
+    lines.push(strip_import_block(lean_source).trim_end().to_owned());
+    lines.push(String::new());
+    lines.push(format!(
+        "theorem _root_.{probe_name} : _root_.{expected_name} := @_root_.{theorem_name}"
+    ));
+    lines.push("set_option pp.fullNames true in".to_owned());
+    lines.push(format!("#print _root_.{probe_name}"));
+    lines.join("\n") + "\n"
+}
+
+/// Proof body printed by `#print` for the kernel-probe theorem.
+///
+/// The `#print` command is the last command of the probe file, so everything
+/// after the header's `:=` belongs to the body.
+fn parse_print_body(stdout: &str, probe_name: &str) -> Option<String> {
+    let header = format!("theorem {probe_name}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    let start = lines.iter().position(|line| {
+        line.trim_start()
+            .strip_prefix(&header)
+            .is_some_and(|rest| rest.starts_with([' ', ':']))
+    })?;
+    let first = lines[start];
+    let assignment = first.find(":=")?;
+    let mut body = first[assignment + 2..].trim().to_owned();
+    for line in &lines[start + 1..] {
+        body.push(' ');
+        body.push_str(line.trim());
+    }
+    let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!body.is_empty()).then_some(body)
+}
+
+/// Whether a printed proof body is exactly the theorem constant.
+///
+/// Accepted spellings: `Foo.t`, `@Foo.t`, `_root_.Foo.t` and `@_root_.Foo.t`.
+/// Anything else - in particular a coercion application such as
+/// `instCoeTrueEq._proof_1 t` - is rejected.
+fn printed_body_is_theorem(body: &str, theorem_name: &str) -> bool {
+    let body = body.trim();
+    let body = body.strip_prefix('@').unwrap_or(body);
+    let body = body.strip_prefix("_root_.").unwrap_or(body);
+    body == theorem_name
+}
+
 /// Run the full 4-stage audit.
 pub fn verify_lean_code(
     request: &LeanVerifyRequest,
@@ -288,6 +444,13 @@ pub fn verify_lean_code_with_cancellation(
         token.raise_if_cancelled()?;
     }
     request.validate()?;
+
+    // W22-L-02: resolve the workspace once against the caller's current
+    // directory, before any child process runs with a different cwd. Every
+    // temp path, command and child cwd below uses this absolute path, so a
+    // relative `lean_workspace` (the shipped default) is no longer resolved a
+    // second time inside the child.
+    let workspace = std::path::absolute(&config.lean_workspace)?;
 
     let expected = request.expected_statement.trim();
     let raw_name = request.theorem_name.trim();
@@ -328,7 +491,7 @@ pub fn verify_lean_code_with_cancellation(
         ));
     }
 
-    let mathlib_available = config.mathlib_available();
+    let mathlib_available = LeanConfig::mathlib_available_in(&workspace);
     let scan: ScanResult =
         scan_forbidden_constructs_with_mathlib(&request.lean_source, mathlib_available);
     if !scan.forbidden.is_empty() {
@@ -368,13 +531,12 @@ pub fn verify_lean_code_with_cancellation(
     let _slot = acquire_lean_slot(cancellation)?;
 
     let timeout = timeout_duration(request.timeout_s);
-    let tmp_dir = config.lean_workspace.join(".tmp_checks");
+    let tmp_dir = workspace.join(".tmp_checks");
     std::fs::create_dir_all(&tmp_dir)?;
     let mut temp_files = TempFiles { paths: Vec::new() };
 
-    let command_for = |source: &Path| -> Option<Vec<String>> {
-        toolchain.command_for(&config.lean_workspace, source)
-    };
+    let command_for =
+        |source: &Path| -> Option<Vec<String>> { toolchain.command_for(&workspace, source) };
 
     // Stage 2a: Lean-authoritative provenance. The target must not already
     // exist in the environment of the source's imports.
@@ -398,7 +560,7 @@ pub fn verify_lean_code_with_cancellation(
     };
     let probe = run_lean_process(
         &probe_cmd,
-        &config.lean_workspace,
+        &workspace,
         timeout,
         config.max_output_bytes,
         cancellation,
@@ -452,7 +614,7 @@ pub fn verify_lean_code_with_cancellation(
     };
     let run = run_lean_process(
         &audit_cmd,
-        &config.lean_workspace,
+        &workspace,
         timeout,
         config.max_output_bytes,
         cancellation,
@@ -509,7 +671,7 @@ pub fn verify_lean_code_with_cancellation(
         if let Some(clean_cmd) = command_for(&clean_file) {
             let clean = run_lean_process(
                 &clean_cmd,
-                &config.lean_workspace,
+                &workspace,
                 timeout,
                 config.max_output_bytes,
                 cancellation,
@@ -559,12 +721,78 @@ pub fn verify_lean_code_with_cancellation(
         }
     }
 
+    // Stage 4c: kernel-level binding probe. The expected statement is
+    // elaborated before the source (so no source declaration, `open` or
+    // namespace can alter its meaning), the theorem must inhabit it, and
+    // `#print` must show the bare theorem constant as the proof term.
+    let mut kernel_probe: Option<bool> = None;
+    if let Some(clean) = clean_sig
+        .as_deref()
+        .filter(|signature| embeddable_expected_signature(signature))
+    {
+        let (expected_name, probe_name) = kernel_probe_names();
+        let probe_source = kernel_probe_source(
+            &extract_import_modules(&request.lean_source),
+            &request.lean_source,
+            &theorem_name,
+            clean,
+            &expected_name,
+            &probe_name,
+        );
+        let probe_file = temp_files.track(tmp_dir.join(format!("kernel_{}.lean", random_token())));
+        std::fs::write(&probe_file, probe_source)?;
+        if let Some(probe_cmd) = command_for(&probe_file) {
+            let probe = run_lean_process(
+                &probe_cmd,
+                &workspace,
+                timeout,
+                config.max_output_bytes,
+                cancellation,
+            )?;
+            let passed = probe.exit_code == 0
+                && parse_print_body(&probe.stdout, &probe_name)
+                    .is_some_and(|body| printed_body_is_theorem(&body, &theorem_name));
+            if !passed {
+                stderr = format!(
+                    "{stderr}\nKernel binding probe failed: the theorem does not \
+                     definitionally inhabit the expected statement. {}",
+                    probe.stderr.trim()
+                )
+                .trim()
+                .to_owned();
+            }
+            kernel_probe = Some(passed);
+        }
+    }
+    // A validated expected term always demands a passing kernel probe; when
+    // the expected statement never elaborated cleanly there is nothing for
+    // the probe to bind against and the textual audit decides alone.
+    if clean_sig.is_some() && kernel_probe.is_none() {
+        stderr = format!(
+            "{stderr}\nKernel binding probe could not be attempted for the \
+             validated expected statement."
+        )
+        .trim()
+        .to_owned();
+    }
+    let kernel_probe_ok = clean_sig.is_none() || kernel_probe == Some(true);
+
     let verified = exit_code == 0
         && !has_sorry
         && scan.forbidden.is_empty()
         && axiom_resolved
         && unintended_axioms.is_empty()
-        && statement_matched;
+        && statement_matched
+        && kernel_probe_ok;
+
+    let mut environment = config.environment_snapshot();
+    if let Some(probe) = kernel_probe {
+        environment.insert("kernel_probe".to_owned(), Value::Bool(probe));
+    }
+    environment.insert(
+        "lean_kernel_trust_flags".to_owned(),
+        Value::String(LEAN_KERNEL_TRUST_FLAGS.join(" ")),
+    );
 
     Ok(VerificationArtifactDTO {
         id: artifact_id(),
@@ -581,7 +809,7 @@ pub fn verify_lean_code_with_cancellation(
         unintended_axioms,
         statement_matched,
         verified,
-        environment: config.environment_snapshot(),
+        environment,
         created_at: utc_now_iso(),
     })
 }
@@ -667,6 +895,99 @@ mod tests {
         assert!(source.contains("#check (\"__stmt__\" : _root_.String)"));
         assert!(source.contains("#check (1 = 1)"));
         assert!(source.ends_with("end\n"));
+    }
+
+    #[test]
+    fn expected_signature_embeddability_rejects_injection() {
+        assert!(embeddable_expected_signature("@Eq.{1} Nat 1 1"));
+        assert!(embeddable_expected_signature("∀ (n : Nat), n = n"));
+        assert!(!embeddable_expected_signature(""));
+        assert!(!embeddable_expected_signature("1 = 1\n#eval 0"));
+        assert!(!embeddable_expected_signature("1 = 1 #eval 0"));
+        assert!(!embeddable_expected_signature("1 = 1 -- comment"));
+        // Comment markers inside literals are harmless.
+        assert!(embeddable_expected_signature("@Eq String \"--\" \"--\""));
+    }
+
+    #[test]
+    fn strips_leading_import_block_only() {
+        assert_eq!(
+            strip_import_block("import Init.Prelude\ntheorem t : True := trivial\n"),
+            "theorem t : True := trivial"
+        );
+        // Multi-line imports and comments between imports disappear together.
+        assert_eq!(
+            strip_import_block(
+                "import\n  Mathlib.Data.Nat.Basic\n-- dropped\nimport Init.Prelude\ntheorem t : True := trivial\n"
+            ),
+            "theorem t : True := trivial"
+        );
+        // Content after the import block is untouched.
+        assert_eq!(
+            strip_import_block("import Init.Prelude\nopen Nat\n#check 1\n"),
+            "open Nat\n#check 1"
+        );
+        // No import block: the source is unchanged.
+        assert_eq!(
+            strip_import_block("theorem t : True := trivial\n"),
+            "theorem t : True := trivial"
+        );
+    }
+
+    #[test]
+    fn kernel_probe_source_orders_expected_definition_before_source() {
+        let source = kernel_probe_source(
+            &["Init.Prelude".to_owned()],
+            "import Init.Prelude\ntheorem t : 1 = 1 := rfl\n",
+            "t",
+            "@Eq.{1} Nat 1 1",
+            "_mm_exp",
+            "_mm_probe",
+        );
+        let def_pos = source
+            .find("def _root_._mm_exp : Prop := (@Eq.{1} Nat 1 1)")
+            .unwrap();
+        let source_pos = source.find("theorem t : 1 = 1 := rfl").unwrap();
+        let probe_pos = source
+            .find("theorem _root_._mm_probe : _root_._mm_exp := @_root_.t")
+            .unwrap();
+        let print_pos = source.find("#print _root_._mm_probe").unwrap();
+        assert!(source.starts_with("import Init.Prelude\n"));
+        assert!(def_pos < source_pos && source_pos < probe_pos && probe_pos < print_pos);
+        // The source's own import is not repeated after the definition.
+        assert_eq!(source.matches("import Init.Prelude").count(), 1);
+    }
+
+    #[test]
+    fn parses_printed_probe_body_and_requires_bare_constant() {
+        let stdout = "theorem _mm_probe : _mm_exp :=\nFoo.myThm\n";
+        assert_eq!(
+            parse_print_body(stdout, "_mm_probe"),
+            Some("Foo.myThm".to_owned())
+        );
+        assert_eq!(parse_print_body("no print here", "_mm_probe"), None);
+
+        assert!(printed_body_is_theorem("Foo.myThm", "Foo.myThm"));
+        assert!(printed_body_is_theorem("@Foo.myThm", "Foo.myThm"));
+        assert!(printed_body_is_theorem("_root_.Foo.myThm", "Foo.myThm"));
+        assert!(printed_body_is_theorem("@_root_.Foo.myThm", "Foo.myThm"));
+        assert!(!printed_body_is_theorem(
+            "instCoeTrueEq._proof_1 Foo.myThm",
+            "Foo.myThm"
+        ));
+        assert!(!printed_body_is_theorem("Foo.other", "Foo.myThm"));
+        assert!(!printed_body_is_theorem("", "Foo.myThm"));
+    }
+
+    #[test]
+    fn kernel_probe_names_are_unique_and_distinct() {
+        let (a, b) = kernel_probe_names();
+        let (c, d) = kernel_probe_names();
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, d);
+        assert!(a.starts_with("_mathmind_expected_"));
+        assert!(b.starts_with("_mathmind_kernel_probe_"));
     }
 
     #[test]

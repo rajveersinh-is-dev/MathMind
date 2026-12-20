@@ -21,6 +21,12 @@ pub const MAX_CONCURRENT_LEAN_ENV: &str = "MATHMIND_MAX_CONCURRENT_LEAN";
 /// Default cap on captured Lean output bytes.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 262_144;
 
+/// Flags that force Lean's kernel to check every imported module.
+///
+/// `-t 0` (`--trust=0`) refuses to trust macros in imported modules and
+/// type-checks all imported modules, closing the "trust the olean" gap.
+pub const LEAN_KERNEL_TRUST_FLAGS: &[&str] = &["-t", "0"];
+
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const CANCELLATION_POLL: Duration = Duration::from_millis(50);
 const TERMINATION_WAIT: Duration = Duration::from_secs(2);
@@ -295,6 +301,20 @@ struct OutputBudget {
     exceeded: AtomicBool,
 }
 
+/// Longest prefix of `bytes` that is at most `max` bytes and ends on a UTF-8
+/// character boundary.
+///
+/// Used before `from_utf8_lossy`: truncating the converted `String` (or byte
+/// slicing it) panics when the cap lands inside a multi-byte character, which
+/// Lean output (∀, →, the submitted Unicode source) makes routine (W22-L-04).
+fn utf8_prefix(bytes: &[u8], max: usize) -> &[u8] {
+    let mut end = max.min(bytes.len());
+    while end > 0 && end < bytes.len() && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
 fn reserve(budget: &AtomicUsize, wanted: usize) -> usize {
     let mut current = budget.load(Ordering::Relaxed);
     loop {
@@ -410,9 +430,14 @@ pub fn run_lean_process(
     let Some(executable) = command.first() else {
         return Ok(LeanRunOutput::failure("Empty Lean command."));
     };
+    // W22-L-02: resolve a relative cwd against the caller's directory here,
+    // once. Relative paths inside the command (in particular the source file)
+    // then resolve against a stable absolute root instead of depending on how
+    // the child interprets its own working directory.
+    let cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let mut cmd = Command::new(executable);
     cmd.args(&command[1..])
-        .current_dir(cwd)
+        .current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -550,10 +575,13 @@ pub fn run_lean_process(
     let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     let total = stdout_bytes.len() + stderr_bytes.len();
     if output_exceeded || total > max_output_bytes {
-        stdout.truncate(max_output_bytes);
+        // Truncate the raw byte buffers on a UTF-8 boundary *before* the lossy
+        // conversion; `String::truncate` and byte slicing both panic when the
+        // cap lands inside a multi-byte character.
+        stdout = String::from_utf8_lossy(utf8_prefix(&stdout_bytes, max_output_bytes)).into_owned();
         stderr = format!(
             "{}\nLean output exceeded {max_output_bytes} bytes.",
-            &stderr[..stderr.len().min(max_output_bytes)]
+            String::from_utf8_lossy(utf8_prefix(&stderr_bytes, max_output_bytes))
         );
         return Ok(LeanRunOutput {
             exit_code: 1,
@@ -676,23 +704,41 @@ impl LeanToolchain {
 
     /// Build the Lean command for `source`, using `lake env lean` when the
     /// workspace is a Lake project.
+    ///
+    /// The kernel trust flags ([`LEAN_KERNEL_TRUST_FLAGS`]) are always passed
+    /// before the source file. A relative `source` is joined onto `workspace`
+    /// first (W22-L-02): [`run_lean_process`] runs the child with `workspace`
+    /// as cwd, so passing the path through verbatim would resolve it a second
+    /// time and look for `<workspace>/<workspace>/...`.
     #[must_use]
     pub fn command_for(&self, workspace: &Path, source: &Path) -> Option<Vec<String>> {
-        if let Some(lake) = &self.lake {
+        let source = if source.is_absolute() {
+            source.to_path_buf()
+        } else {
+            workspace.join(source)
+        };
+        let mut command: Vec<String> = if let Some(lake) = &self.lake {
             if workspace.join("lakefile.toml").is_file()
                 || workspace.join("lakefile.lean").is_file()
             {
-                return Some(vec![
+                vec![
                     lake.display().to_string(),
                     "env".to_owned(),
                     "lean".to_owned(),
-                    source.display().to_string(),
-                ]);
+                ]
+            } else {
+                vec![self.lean.as_ref()?.display().to_string()]
             }
-        }
-        self.lean
-            .as_ref()
-            .map(|lean| vec![lean.display().to_string(), source.display().to_string()])
+        } else {
+            vec![self.lean.as_ref()?.display().to_string()]
+        };
+        command.extend(
+            LEAN_KERNEL_TRUST_FLAGS
+                .iter()
+                .map(|flag| (*flag).to_owned()),
+        );
+        command.push(source.display().to_string());
+        Some(command)
     }
 }
 
@@ -866,6 +912,95 @@ mod tests {
         assert!(!path.exists());
         // Missing files are not an error.
         remove_temporary_files(std::slice::from_ref(&path));
+    }
+
+    #[test]
+    fn command_for_forces_kernel_trust_checking() {
+        let dir = std::env::temp_dir().join(format!(
+            "mathmind_lean_cmd_{}_{}",
+            std::process::id(),
+            crate::token::random_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lakefile.toml"), "").unwrap();
+        let toolchain = LeanToolchain {
+            lean: Some(PathBuf::from("lean")),
+            lake: Some(PathBuf::from("lake")),
+        };
+        let command = toolchain
+            .command_for(&dir, Path::new("audit.lean"))
+            .unwrap();
+        assert_eq!(command[0], "lake");
+        assert_eq!(command[1], "env");
+        assert_eq!(command[2], "lean");
+        assert_eq!(command[3], "-t");
+        assert_eq!(command[4], "0");
+        // A relative source is joined onto the workspace (W22-L-02).
+        assert_eq!(
+            Path::new(command.last().unwrap().as_str()),
+            dir.join("audit.lean")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Without a Lake project the plain lean executable is used, still with
+        // the kernel trust flags.
+        let bare = LeanToolchain {
+            lean: Some(PathBuf::from("lean")),
+            lake: None,
+        };
+        let command = bare
+            .command_for(Path::new("no_such_workspace"), Path::new("audit.lean"))
+            .unwrap();
+        assert_eq!(command[..3].join(" "), "lean -t 0");
+        assert_eq!(
+            Path::new(command[3].as_str()),
+            Path::new("no_such_workspace").join("audit.lean")
+        );
+
+        // An absolute source is passed through untouched.
+        let absolute = dir.join("absolute.lean");
+        let command = bare
+            .command_for(Path::new("no_such_workspace"), &absolute)
+            .unwrap();
+        assert_eq!(Path::new(command.last().unwrap().as_str()), absolute);
+    }
+
+    #[test]
+    fn utf8_prefix_never_splits_a_character() {
+        let text = "∀x → «é»";
+        let bytes = text.as_bytes();
+        for max in 0..=bytes.len() + 2 {
+            let prefix = utf8_prefix(bytes, max);
+            assert!(prefix.len() <= max.min(bytes.len()));
+            let decoded = std::str::from_utf8(prefix).expect("prefix must stay valid UTF-8");
+            assert!(
+                text.starts_with(decoded),
+                "{decoded:?} is not a prefix of {text:?}"
+            );
+        }
+        assert_eq!(utf8_prefix(bytes, bytes.len() + 10), bytes);
+    }
+
+    #[test]
+    fn relative_cwd_is_resolved_before_spawning() {
+        #[cfg(windows)]
+        let command = shell_command("cd");
+        #[cfg(not(windows))]
+        let command = shell_command("pwd");
+        let out = run_lean_process(
+            &command,
+            Path::new("."),
+            Duration::from_secs(30),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        let printed = out.stdout.trim();
+        assert!(
+            Path::new(printed).is_absolute(),
+            "child printed a non-absolute cwd: {printed:?}"
+        );
     }
 
     #[test]

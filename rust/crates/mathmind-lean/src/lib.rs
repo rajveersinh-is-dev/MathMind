@@ -3,7 +3,8 @@
 //! A Rust port of `backend/mathmind/verification/lean_backend.py`:
 //!
 //! - [`scanner`]: Stage-1 comment/raw-string/guillemet-aware lexical audit with a
-//!   forbidden-construct deny-list and a safe import allowlist.
+//!   forbidden-construct deny-list, a strict attribute allowlist and a safe
+//!   import allowlist.
 //! - [`statement`]: statement normalization plus parsing of Lean's `#check` and
 //!   `#print axioms` output.
 //! - [`process`]: bounded-concurrency Lean process execution with a timeout, an
@@ -23,16 +24,17 @@ pub mod token;
 pub mod verify;
 
 pub use process::{
-    CancellationToken, DEFAULT_MAX_CONCURRENT_LEAN, DEFAULT_MAX_OUTPUT_BYTES, LeanError,
-    LeanRunOutput, LeanSlot, LeanToolchain, MAX_CONCURRENT_LEAN_ENV, Semaphore, acquire_lean_slot,
-    default_max_output_bytes, max_concurrent_lean_runs, remove_temporary_files, resolve_executable,
-    run_lean_process,
+    CancellationToken, DEFAULT_MAX_CONCURRENT_LEAN, DEFAULT_MAX_OUTPUT_BYTES,
+    LEAN_KERNEL_TRUST_FLAGS, LeanError, LeanRunOutput, LeanSlot, LeanToolchain,
+    MAX_CONCURRENT_LEAN_ENV, Semaphore, acquire_lean_slot, default_max_output_bytes,
+    max_concurrent_lean_runs, remove_temporary_files, resolve_executable, run_lean_process,
 };
 pub use scanner::{
-    ALLOWED_IMPORT_ROOTS, ALLOWED_MATHLIB_MODULE_PREFIXES, ALLOWED_STANDARD_AXIOMS,
-    FORBIDDEN_DOTTED_IDENTIFIERS, FORBIDDEN_KEYWORDS, ScanResult, declared_names,
-    extract_import_modules, is_allowed_import, mask_lean_literals, scan_forbidden_constructs,
-    scan_forbidden_constructs_with_mathlib, strip_lean_comments, validate_theorem_name,
+    ALLOWED_ATTRIBUTES, ALLOWED_IMPORT_ROOTS, ALLOWED_MATHLIB_MODULE_PREFIXES,
+    ALLOWED_STANDARD_AXIOMS, FORBIDDEN_DOTTED_IDENTIFIERS, FORBIDDEN_KEYWORDS, ScanResult,
+    declared_names, extract_import_modules, is_allowed_import, mask_lean_literals,
+    scan_forbidden_constructs, scan_forbidden_constructs_with_mathlib, strip_lean_comments,
+    validate_theorem_name,
 };
 pub use statement::{
     audit_output_tail, axioms_output_segment, normalize_lean_statement, parse_axioms_output,

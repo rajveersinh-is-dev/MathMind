@@ -65,12 +65,60 @@ pub const FORBIDDEN_KEYWORDS: &[&str] = &[
     "run_tac",
     "initialize",
     "builtin_initialize",
+    // Initializers registered by attribute rather than by the `initialize`
+    // command. `@[init]` compiles today (its initializer only runs in importing
+    // modules), so the deny-list must not depend on that subtlety.
+    "init",
+    "builtin_init",
     "addDecl",
 ];
 
 /// Fully-qualified identifiers that can bypass the kernel or the compiler.
 pub const FORBIDDEN_DOTTED_IDENTIFIERS: &[&str] =
     &["Lean.ofReduceBool", "Lean.trustCompiler", "Lean.addDecl"];
+
+/// Attributes accepted on submitted declarations (strict allowlist).
+///
+/// Only benign annotations that cannot install parsers, formatters,
+/// parenthesizers, delaborators, macros, elaborators or tactics are listed.
+/// Every attribute name found in an `@[...]` block or an `attribute [...]`
+/// command is checked against this list; anything unknown - in particular any
+/// metaprogramming attribute registered by an imported module - is rejected.
+pub const ALLOWED_ATTRIBUTES: &[&str] = &[
+    // Elaboration/definitional-status hints.
+    "reducible",
+    "irreducible",
+    "semireducible",
+    // Compiler hints (never consulted by the kernel).
+    "inline",
+    "noinline",
+    // Congruence/elimination metadata used by the equation compiler.
+    "match_pattern",
+    "congr",
+    "elab_as_elim",
+    "induction_eliminator",
+    "cases_eliminator",
+    "recursor",
+    // Extensionality and rewriting hints.
+    "ext",
+    "refl",
+    "symm",
+    "trans",
+    "norm_cast",
+    "push_cast",
+    // Automation sets.
+    "aesop",
+    "grind",
+    // Documentation/deprecation metadata.
+    "deprecated",
+    "doc",
+    "builtin_doc",
+    "inherit_doc",
+    // Linter suppression (never changes elaborated terms).
+    "nolint",
+    // The simplification set.
+    "simp",
+];
 
 /// Result of the Stage-1 scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -95,6 +143,16 @@ fn is_ident_char(c: char) -> bool {
 
 fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Whether `c` can be the *left* neighbour of a Lean keyword while still being
+/// part of the same identifier.
+///
+/// Letters, `_` and primes continue an identifier (`xrun_cmd` is one
+/// identifier), but a digit does not: Lean lexes `1run_cmd` as the numeral `1`
+/// followed by the command `run_cmd`, so digits must not hide a keyword.
+fn continues_ident_left(c: char) -> bool {
+    c.is_alphabetic() || c == '_' || c == '\''
 }
 
 /// Exclusive end of a raw string starting at `chars[i] == 'r'`, if any.
@@ -332,9 +390,11 @@ pub fn mask_lean_literals(source: &str) -> String {
     out
 }
 
-/// Find a keyword with the boundary rules of the Python audit.
+/// Find a keyword with Lean-like token boundaries.
 ///
-/// Left boundary: not `[A-Za-z0-9_]`; right boundary: not `[A-Za-z0-9_']`.
+/// Left boundary: the preceding character must not continue an identifier
+/// ([`continues_ident_left`]), so a digit before the keyword cannot hide it;
+/// right boundary: not `[A-Za-z0-9_']`.
 fn contains_keyword(haystack: &str, needle: &str) -> bool {
     let mut start = 0;
     while let Some(pos) = haystack.get(start..).and_then(|s| s.find(needle)) {
@@ -342,7 +402,7 @@ fn contains_keyword(haystack: &str, needle: &str) -> bool {
         let before_ok = haystack[..idx]
             .chars()
             .next_back()
-            .is_none_or(|c| !is_word_char(c));
+            .is_none_or(|c| !continues_ident_left(c));
         let after = idx + needle.len();
         let after_ok = haystack[after..]
             .chars()
@@ -404,17 +464,15 @@ fn contains_token_sequence(text: &str, first: &str, middle: &str, last: &str) ->
 }
 
 /// Hash commands, tolerating arbitrary whitespace between `#` and the name.
+///
+/// This only labels the offending command for the rejection message: every
+/// residual `#` is rejected by [`scan_forbidden_constructs_with_mathlib`]
+/// regardless of what precedes it, so no left-boundary check is needed here
+/// (and none may be applied - `1#eval` and `x#eval` are real Lean commands).
 fn hash_command_tags(text: &str) -> Vec<String> {
     const COMMANDS: &[&str] = &["eval", "reduce", "check", "print", "compile"];
     let mut tags = Vec::new();
     for (idx, _) in text.match_indices('#') {
-        let before_ok = text[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_word_char(c));
-        if !before_ok {
-            continue;
-        }
         let rest = &text[idx + 1..];
         let trimmed = rest.trim_start();
         for command in COMMANDS {
@@ -437,46 +495,95 @@ fn tokenize_word(content: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Attribute tags that could install parsers, pretty-printers or elaborators.
-fn attribute_tags(text: &str) -> Vec<&'static str> {
-    let mut tags = Vec::new();
-    let mut open = 0;
-    while let Some(start) = text[open..].find('[') {
-        let start = open + start;
-        let Some(end_rel) = text[start + 1..].find(']') else {
-            break;
+/// Index of the `]` matching the `[` at `open`, honoring nesting.
+fn matching_bracket(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, c) in chars.iter().enumerate().skip(open) {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split an attribute block's content on top-level commas.
+///
+/// Nested `(...)`, `{...}` and `[...]` groups (attribute arguments such as
+/// `@[aesop safe [constructors]]`) stay attached to their entry.
+fn split_attribute_entries(content: &[char]) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for &c in content {
+        match c {
+            '(' | '{' | '[' => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' | '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                current.push(c);
+            }
+            ',' if depth == 0 => entries.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    entries.push(current);
+    entries
+}
+
+/// Attribute names applied by every `@[...]` block and `attribute [...]`
+/// command in `text`, in source order.
+///
+/// `text` must already be comment-stripped and literal-masked. Entry modifiers
+/// (`local`, `scoped`, removal `-`) are skipped; the first remaining word is
+/// the attribute name. An entry holding a quoted identifier (`«...»`, masked)
+/// is reported as `quoted_name` so it can never slip through unnoticed.
+fn applied_attribute_names(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let open = if chars[i] == '@' && chars.get(i + 1) == Some(&'[') {
+            Some(i + 1)
+        } else if word_end_at(&chars, i, "attribute").is_some() {
+            let next = skip_whitespace(&chars, i + "attribute".len());
+            (chars.get(next) == Some(&'[')).then_some(next)
+        } else {
+            None
         };
-        let content = &text[start + 1..start + 1 + end_rel];
-        for token in tokenize_word(content) {
-            if token == "app_unexpander" && !tags.contains(&"app_unexpander") {
-                tags.push("app_unexpander");
+        let Some(open) = open else {
+            i += 1;
+            continue;
+        };
+        let (content, next) = match matching_bracket(&chars, open) {
+            Some(close) => (&chars[open + 1..close], close + 1),
+            // Unterminated block: audit the remainder rather than ignoring it.
+            None => (&chars[open + 1..], chars.len()),
+        };
+        for entry in split_attribute_entries(content) {
+            if entry.contains('«') {
+                names.push("quoted_name".to_owned());
+                continue;
             }
-            if token == "delab" && !tags.contains(&"delab") {
-                tags.push("delab");
-            }
-            if token.starts_with("pp_") && !tags.contains(&"pp_attribute") {
-                tags.push("pp_attribute");
-            }
-            if matches!(
-                token,
-                "command_elab" | "term_elab" | "tactic_elab" | "macro_elab"
-            ) && !tags.contains(&"elab_attribute")
+            let tokens = tokenize_word(&entry);
+            if let Some(name) = tokens
+                .iter()
+                .find(|token| !matches!(**token, "local" | "scoped"))
             {
-                tags.push("elab_attribute");
-            }
-            if token.ends_with("parser") && !tags.contains(&"parser_attribute") {
-                tags.push("parser_attribute");
-            }
-            if token.ends_with("formatter") && !tags.contains(&"formatter_attribute") {
-                tags.push("formatter_attribute");
-            }
-            if token.ends_with("parenthesizer") && !tags.contains(&"parenthesizer_attribute") {
-                tags.push("parenthesizer_attribute");
+                names.push((*name).to_owned());
             }
         }
-        open = start + 1 + end_rel + 1;
+        i = next;
     }
-    tags
+    names
 }
 
 /// Collect every imported module name, across newlines, in source order.
@@ -560,6 +667,17 @@ pub fn scan_forbidden_constructs_with_mathlib(
     let masked = mask_lean_literals(&strip_lean_comments(lean_source));
     let mut forbidden: Vec<String> = Vec::new();
 
+    // W22-L-01: every `#` that survives comment stripping and literal masking
+    // introduces a Lean command (or an array-literal/operator token). The audit
+    // itself appends the only hash commands this verifier needs, so submitted
+    // source has no legitimate use for one - and rejecting the raw character
+    // closes `#eval`, `#reduce`, `#check`, `#print` and `#compile` regardless of
+    // token adjacency (`1#eval`, `x#eval`, `# eval`). Array literals `#[...]`
+    // are rejected as well: conservative by design.
+    if masked.contains('#') && !forbidden.iter().any(|f| f == "#") {
+        forbidden.push("#".to_owned());
+    }
+
     for keyword in FORBIDDEN_KEYWORDS {
         if contains_keyword(&masked, keyword) && !forbidden.iter().any(|f| f == keyword) {
             forbidden.push((*keyword).to_owned());
@@ -591,9 +709,12 @@ pub fn scan_forbidden_constructs_with_mathlib(
         }
     }
 
-    for tag in attribute_tags(&masked) {
-        if !forbidden.iter().any(|f| f == tag) {
-            forbidden.push(tag.to_owned());
+    for name in applied_attribute_names(&masked) {
+        if !ALLOWED_ATTRIBUTES.contains(&name.as_str()) {
+            let tag = format!("attribute:{name}");
+            if !forbidden.contains(&tag) {
+                forbidden.push(tag);
+            }
         }
     }
 
@@ -824,22 +945,28 @@ mod tests {
                 "debug.skipKernelTC",
                 "set_option debug.skipKernelTC true\ntheorem t : 1 = 1 := rfl",
             ),
-            ("app_unexpander", "@[app_unexpander foo] def bar : Nat := 0"),
-            ("delab", "@[delab foo] def bar : Nat := 0"),
-            ("pp_attribute", "@[pp_foo] def bar : Nat := 0"),
-            ("elab_attribute", "@[command_elab foo] def bar : Nat := 0"),
-            ("parser_attribute", "@[term_parser] def bar : Nat := 0"),
-            ("formatter_attribute", "@[formatter foo] def bar : Nat := 0"),
             (
-                "parenthesizer_attribute",
+                "attribute:app_unexpander",
+                "@[app_unexpander foo] def bar : Nat := 0",
+            ),
+            ("attribute:delab", "@[delab foo] def bar : Nat := 0"),
+            ("attribute:pp_foo", "@[pp_foo] def bar : Nat := 0"),
+            (
+                "attribute:command_elab",
+                "@[command_elab foo] def bar : Nat := 0",
+            ),
+            ("attribute:term_parser", "@[term_parser] def bar : Nat := 0"),
+            ("attribute:formatter", "@[formatter foo] def bar : Nat := 0"),
+            (
+                "attribute:parenthesizer",
                 "@[parenthesizer foo] def bar : Nat := 0",
             ),
             (
-                "parenthesizer_attribute",
+                "attribute:category_parenthesizer",
                 "@[category_parenthesizer foo] def bar : Nat := 0",
             ),
             (
-                "formatter_attribute",
+                "attribute:combinator_formatter",
                 "@[combinator_formatter foo] def bar : Nat := 0",
             ),
             ("bv_decide", "theorem t : 1 + 1 = 2 := by bv_decide"),
@@ -867,6 +994,164 @@ mod tests {
                 assert!(result.has_sorry, "{expected} should set has_sorry");
             }
         }
+    }
+
+    #[test]
+    fn rejects_residual_hash_and_adjacent_hash_commands() {
+        // W22-L-01: `#` directly after a word character is still a Lean command
+        // (`1#eval` and `x#eval` execute), and every hash command is rejected
+        // regardless of adjacency or spacing.
+        for (expected, snippet) in [
+            (
+                "#",
+                "def x := 1#eval IO.println \"ran\"\ntheorem t : True := trivial",
+            ),
+            (
+                "#",
+                "def x := 1\ndef y := x#eval IO.println \"ran\"\ntheorem t : True := trivial",
+            ),
+            ("#reduce", "#reduce 1 + 1\ntheorem t : True := trivial"),
+            ("#check", "#check Nat\ntheorem t : True := trivial"),
+            (
+                "#print",
+                "#print axioms Nat.add\ntheorem t : True := trivial",
+            ),
+            ("#compile", "#compile 1\ntheorem t : True := trivial"),
+            ("#eval", "# eval 1\ntheorem t : True := trivial"),
+            // Consequence of rejecting every raw `#`: array literals too.
+            (
+                "#",
+                "def a : Array Nat := #[1, 2]\ntheorem t : True := trivial",
+            ),
+        ] {
+            let result = scan_forbidden_constructs_with_mathlib(snippet, false);
+            assert!(
+                result.forbidden.iter().any(|f| f == expected),
+                "expected {expected} in {:?} for {snippet}",
+                result.forbidden
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_command_keywords_without_adjacency_bypasses() {
+        // W22-L-01/W22-L-05: prefixed and digit-adjacent forms must be caught,
+        // and prefixed attribute forms must be rejected by the allowlist.
+        for (expected, snippet) in [
+            (
+                "run_cmd",
+                "def x := 1run_cmd pure ()\ntheorem t : True := trivial",
+            ),
+            ("run_cmd", "run_cmd pure ()\ntheorem t : True := trivial"),
+            (
+                "run_tac",
+                "def x := 1run_tac skip\ntheorem t : True := trivial",
+            ),
+            (
+                "elab",
+                "elab \"foo\" : term => pure (mkSorry [] false)\ntheorem t : True := trivial",
+            ),
+            (
+                "macro",
+                "macro \"foo\" : term => `(True)\ntheorem t : True := trivial",
+            ),
+            ("initialize", "initialize evil : IO Unit := pure ()"),
+            (
+                "builtin_initialize",
+                "builtin_initialize evil : IO Unit := pure ()",
+            ),
+            ("init", "@[init] def evilInit : IO Unit := pure ()"),
+            ("builtin_init", "builtin_init evil : IO Unit := pure ()"),
+            ("init", "init evil : IO Unit := pure ()"),
+            (
+                "attribute:builtin_term_elab",
+                "@[builtin_term_elab] def evil : Nat := 0",
+            ),
+            (
+                "attribute:builtin_command_elab",
+                "@[builtin_command_elab] def evil : Nat := 0",
+            ),
+            ("attribute:init", "@[init] def evil : Nat := 0"),
+        ] {
+            let result = scan_forbidden_constructs_with_mathlib(snippet, false);
+            assert!(
+                result.forbidden.iter().any(|f| f == expected),
+                "expected {expected} in {:?} for {snippet}",
+                result.forbidden
+            );
+        }
+    }
+
+    #[test]
+    fn plain_identifiers_containing_denied_substrings_are_allowed() {
+        let src = "def initial : Nat := 0\n\
+                   def xrun_cmd : Nat := 0\n\
+                   def initialize_count : Nat := 0\n\
+                   theorem init_lemma : True := trivial\n\
+                   theorem t : True := trivial\n";
+        let result = scan_forbidden_constructs_with_mathlib(src, false);
+        assert!(result.forbidden.is_empty(), "{:?}", result.forbidden);
+    }
+
+    #[test]
+    fn allowed_attributes_pass_and_unknown_attributes_are_rejected() {
+        for attribute in ALLOWED_ATTRIBUTES {
+            let src =
+                format!("@[{attribute}] def decorated : Nat := 0\ntheorem t : True := trivial\n");
+            let result = scan_forbidden_constructs_with_mathlib(&src, false);
+            assert!(
+                result.forbidden.is_empty(),
+                "allowed attribute {attribute} rejected: {:?}",
+                result.forbidden
+            );
+        }
+
+        // Unknown attributes are rejected even when no deny-list mentions them.
+        for (expected, src) in [
+            ("attribute:pp_evil", "@[pp_evil] def d : Nat := 0"),
+            ("attribute:delab", "@[delab] def d : Nat := 0"),
+            ("attribute:my_macro", "@[my_macro] def d : Nat := 0"),
+            ("attribute:to_additive", "@[to_additive] def d : Nat := 0"),
+            ("attribute:quoted_name", "@[«simp»] def d : Nat := 0"),
+            ("attribute:pp_evil", "attribute [pp_evil] Nat.add"),
+            ("attribute:pp_evil", "@[simp, pp_evil] def d : Nat := 0"),
+        ] {
+            let result = scan_forbidden_constructs_with_mathlib(src, false);
+            assert!(
+                result.forbidden.iter().any(|f| f == expected),
+                "expected {expected} in {:?} for {src}",
+                result.forbidden
+            );
+        }
+
+        // Bracketed lemma lists are not attribute applications.
+        let lemma_list = scan_forbidden_constructs_with_mathlib(
+            "theorem t (n : Nat) : n = n := by simp [Nat.add_comm]",
+            false,
+        );
+        assert!(
+            lemma_list.forbidden.is_empty(),
+            "{:?}",
+            lemma_list.forbidden
+        );
+
+        // Attribute arguments may contain nested bracket groups...
+        let nested = scan_forbidden_constructs_with_mathlib(
+            "@[aesop safe [constructors]] def d : Nat := 0",
+            false,
+        );
+        assert!(nested.forbidden.is_empty(), "{:?}", nested.forbidden);
+
+        // ...and a dangerous attribute after such a group is still found.
+        let hidden = scan_forbidden_constructs_with_mathlib(
+            "@[aesop safe [constructors], pp_evil] def d : Nat := 0",
+            false,
+        );
+        assert!(
+            hidden.forbidden.iter().any(|f| f == "attribute:pp_evil"),
+            "{:?}",
+            hidden.forbidden
+        );
     }
 
     #[test]
