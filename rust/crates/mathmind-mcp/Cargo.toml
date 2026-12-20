@@ -1,0 +1,20 @@
+[package]
+name = "mathmind-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Model Context Protocol stdio server for MathMind"
+
+[dependencies]
+mathmind-core = { path = "../mathmind-core" }
+mathmind-knowledge = { path = "../mathmind-knowledge" }
+mathmind-lean = { path = "../mathmind-lean" }
+mathmind-orchestrator = { path = "../mathmind-orchestrator" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true
