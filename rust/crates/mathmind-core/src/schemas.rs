@@ -115,7 +115,22 @@ pub struct ReproducibilityMetadata {
     pub duration_ms: f64,
 }
 
-/// Resource limits enforced on every operator and orchestrator execution.
+/// Resource limits validated at the service boundary and applied on a
+/// best-effort basis by each execution backend.
+///
+/// Every field is range-checked by [`ResourceBudget::validate`], but
+/// enforcement is backend-dependent and not uniform:
+///
+/// - The Rust orchestrator enforces `max_wall_time_s`, `max_iterations` and
+///   `max_output_bytes`. It does not measure CPU time or peak memory, so
+///   `max_cpu_time_s` and `max_memory_mb` are advisory there (validated and
+///   propagated, never enforced).
+/// - The Lean backend enforces a wall-clock timeout and `max_output_bytes`
+///   (captured-output cap). Lean process memory is capped separately through
+///   `LeanConfig::max_memory_mb` (passed to Lean as `-M`); `max_iterations`
+///   has no meaning for a single Lean invocation.
+///
+/// Callers must not assume a field is enforced just because it is present.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResourceBudget {

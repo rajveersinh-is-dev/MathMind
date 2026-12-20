@@ -26,8 +26,8 @@ pub use enums::{
 };
 pub use errors::{ErrorKind, MathMindError};
 pub use expr::{
-    EvalContext, Expr, SandboxLevel, SandboxLimits, parse_bounded, parse_expression,
-    parse_sandboxed,
+    EvalContext, Expr, SandboxLevel, SandboxLimits, SimplifyCondition, SimplifyResult,
+    parse_bounded, parse_expression, parse_sandboxed, simplify, simplify_with_conditions,
 };
 pub use schemas::{
     CandidateResult, EvidenceItem, KnowledgeCreateRequest, KnowledgeItemDTO, LeanVerifyRequest,

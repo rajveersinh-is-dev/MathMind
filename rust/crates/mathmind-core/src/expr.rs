@@ -1289,6 +1289,14 @@ impl Expr {
     pub fn simplify(&self) -> Self {
         simplify(self)
     }
+
+    /// Simplify while recording the assumptions a rewrite relies on.
+    ///
+    /// Unlike [`Self::simplify`], this may cancel `u / u` to `1`, but only by
+    /// reporting the side condition `u != 0`.
+    pub fn simplify_with_conditions(&self) -> SimplifyResult {
+        simplify_with_conditions(self)
+    }
 }
 
 /// Apply local algebraic identities and exact constant folding.
@@ -1299,6 +1307,132 @@ pub fn simplify(expr: &Expr) -> Expr {
         Expr::Unary { op, operand } => simplify_unary(*op, simplify(operand)),
         Expr::Binary { op, lhs, rhs } => simplify_binary(*op, simplify(lhs), simplify(rhs)),
         Expr::Call { name, args } => simplify_call(name, args.iter().map(simplify).collect()),
+    }
+}
+
+/// A side condition under which a conditional simplification is valid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimplifyCondition {
+    /// The expression must be non-zero.
+    NonZero(Expr),
+}
+
+impl SimplifyCondition {
+    /// The expression constrained by this condition.
+    #[must_use]
+    pub fn expr(&self) -> &Expr {
+        match self {
+            Self::NonZero(expr) => expr,
+        }
+    }
+}
+
+impl fmt::Display for SimplifyCondition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonZero(expr) => write!(f, "{expr} != 0"),
+        }
+    }
+}
+
+/// Result of [`simplify_with_conditions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimplifyResult {
+    /// Simplified expression.
+    pub expr: Expr,
+    /// Assumptions under which `expr` equals the input.
+    ///
+    /// The list is deduplicated and ordered by first occurrence. It is a
+    /// sufficient set, not a minimal one: a rewrite inside a subexpression
+    /// keeps its condition even when the outer context makes it irrelevant
+    /// (for example `0 * (x / x)`).
+    pub conditions: Vec<SimplifyCondition>,
+}
+
+impl SimplifyResult {
+    /// Whether the rewrite needed no assumptions.
+    #[must_use]
+    pub fn is_unconditional(&self) -> bool {
+        self.conditions.is_empty()
+    }
+}
+
+fn merge_conditions(
+    target: &mut Vec<SimplifyCondition>,
+    source: impl IntoIterator<Item = SimplifyCondition>,
+) {
+    for condition in source {
+        if !target.contains(&condition) {
+            target.push(condition);
+        }
+    }
+}
+
+/// Simplify while tracking non-zero assumptions.
+///
+/// This is the conditional counterpart of [`simplify`]: it additionally
+/// cancels `u / u` to `1`, recording `u != 0` because the quotient is
+/// undefined at `u = 0`. Every other rewrite is unconditional. The plain
+/// [`simplify`] stays conservative and never cancels a symbolic quotient.
+pub fn simplify_with_conditions(expr: &Expr) -> SimplifyResult {
+    match expr {
+        Expr::Number(value) => SimplifyResult {
+            expr: Expr::Number(value.clone()),
+            conditions: Vec::new(),
+        },
+        Expr::Symbol(name) => SimplifyResult {
+            expr: Expr::Symbol(name.clone()),
+            conditions: Vec::new(),
+        },
+        Expr::Unary { op, operand } => {
+            let mut inner = simplify_with_conditions(operand);
+            inner.expr = simplify_unary(*op, inner.expr);
+            inner
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            let left = simplify_with_conditions(lhs);
+            let right = simplify_with_conditions(rhs);
+            let mut conditions = left.conditions;
+            merge_conditions(&mut conditions, right.conditions);
+            let simplified = simplify_binary(*op, left.expr.clone(), right.expr.clone());
+            // `u / u = 1` is only valid for `u != 0`. `simplify_binary`
+            // already cancelled literal non-zero quotients; anything still
+            // wrapped in a division needs the recorded assumption.
+            if *op == BinaryOp::Div
+                && left.expr == right.expr
+                && !is_zero(&left.expr)
+                && matches!(
+                    &simplified,
+                    Expr::Binary {
+                        op: BinaryOp::Div,
+                        ..
+                    }
+                )
+            {
+                merge_conditions(&mut conditions, [SimplifyCondition::NonZero(left.expr)]);
+                return SimplifyResult {
+                    expr: Expr::int(1),
+                    conditions,
+                };
+            }
+            SimplifyResult {
+                expr: simplified,
+                conditions,
+            }
+        }
+        Expr::Call { name, args } => {
+            let mut conditions = Vec::new();
+            let mut simplified_args = Vec::with_capacity(args.len());
+            for arg in args {
+                let result = simplify_with_conditions(arg);
+                merge_conditions(&mut conditions, result.conditions);
+                simplified_args.push(result.expr);
+            }
+            SimplifyResult {
+                expr: simplify_call(name, simplified_args),
+                conditions,
+            }
+        }
     }
 }
 
@@ -2957,6 +3091,91 @@ mod tests {
         assert_eq!(parsed("factorial(5)").simplify(), Expr::int(120));
         assert_eq!(parsed("gcd(12, 18)").simplify(), Expr::int(6));
         assert_eq!(parsed("max(3, 1/2, 2)").simplify(), Expr::int(3));
+    }
+
+    #[test]
+    fn conditional_simplification_cancels_with_non_zero_assumptions() {
+        // The conservative simplifier still refuses to cancel `x / x` ...
+        assert_eq!(parsed("x / x").simplify(), parsed("x / x"));
+
+        // ... while the conditional one cancels and records why it may.
+        let result = parsed("x / x").simplify_with_conditions();
+        assert_eq!(result.expr, Expr::int(1));
+        assert_eq!(
+            result.conditions,
+            vec![SimplifyCondition::NonZero(parsed("x"))]
+        );
+        assert!(!result.is_unconditional());
+
+        // The condition is exactly what makes the rewrite sound: the input
+        // is undefined at x = 0, the simplified form is not.
+        let original = parsed("x / x");
+        let at_zero = EvalContext::new().bind("x", q(0, 1));
+        assert!(original.evaluate_with(&at_zero).is_err());
+        assert_eq!(result.expr.evaluate_with(&at_zero).unwrap(), q(1, 1));
+        for x in [-3, 2, 7] {
+            assert_equivalent_at(&original, &result.expr, &[("x", x)]);
+        }
+
+        // Compound quotients record one condition per distinct factor.
+        let compound = parsed("(x + 1) / (x + 1) + y / y").simplify_with_conditions();
+        assert_eq!(compound.expr, Expr::int(2));
+        assert_eq!(compound.conditions.len(), 2);
+        assert!(
+            compound
+                .conditions
+                .contains(&SimplifyCondition::NonZero(parsed("x + 1")))
+        );
+        assert!(
+            compound
+                .conditions
+                .contains(&SimplifyCondition::NonZero(parsed("y")))
+        );
+
+        // Repeated assumptions are deduplicated.
+        let duplicate = parsed("x / x + x / x").simplify_with_conditions();
+        assert_eq!(duplicate.expr, Expr::int(2));
+        assert_eq!(duplicate.conditions.len(), 1);
+
+        // Conditions inside subexpressions survive an outer rewrite.
+        let nested = parsed("0 * (x / x)").simplify_with_conditions();
+        assert_eq!(nested.expr, Expr::int(0));
+        assert_eq!(
+            nested.conditions,
+            vec![SimplifyCondition::NonZero(parsed("x"))]
+        );
+
+        // A product quotient needs the whole product to be non-zero.
+        let product = parsed("(x * y) / (x * y)").simplify_with_conditions();
+        assert_eq!(product.expr, Expr::int(1));
+        assert_eq!(
+            product.conditions,
+            vec![SimplifyCondition::NonZero(parsed("x * y"))]
+        );
+    }
+
+    #[test]
+    fn conditional_simplification_keeps_unconditional_cases_unconditional() {
+        // Known non-zero constants need no assumption.
+        let literal = parsed("3 / 3").simplify_with_conditions();
+        assert_eq!(literal.expr, Expr::int(1));
+        assert!(literal.is_unconditional());
+
+        // `0 / 0` is not cancelled: its would-be condition is unsatisfiable.
+        let zero = parsed("0 / 0").simplify_with_conditions();
+        assert_eq!(zero.expr, parsed("0 / 0"));
+        assert!(zero.is_unconditional());
+
+        // Ordinary unconditional rewrites still apply.
+        assert_eq!(parsed("x + 0").simplify_with_conditions().expr, parsed("x"));
+        assert_eq!(parsed("--x").simplify_with_conditions().expr, parsed("x"));
+    }
+
+    #[test]
+    fn simplify_condition_display_and_accessor() {
+        let condition = SimplifyCondition::NonZero(parsed("x + 1"));
+        assert_eq!(condition.to_string(), "x + 1 != 0");
+        assert_eq!(condition.expr(), &parsed("x + 1"));
     }
 
     #[test]
