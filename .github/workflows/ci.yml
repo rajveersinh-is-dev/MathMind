@@ -7,6 +7,15 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+# Least privilege: CI only reads the repository.
+permissions:
+  contents: read
+
+# Superseded runs on the same ref are cancelled instead of burning minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 # Interpreter policy
 # ------------------
 # `.python-version` pins 3.15 and `pyproject.toml` declares
@@ -18,20 +27,27 @@ on:
 # * `backend-tests` does NOT install Lean.  Tests guarded by
 #   `resolve_lean_executable()` are *skipped* there; a skip is not a pass, and
 #   the Lean audit code is not exercised by that job.
-# * `lean-verification` installs elan through lean-action, builds the
-#   `lean_workspace` package (toolchain pinned by lean_workspace/lean-toolchain)
-#   and then runs the Lean-backed pytest modules, so the verifier itself is
-#   exercised with a real toolchain.
+# * `lean-verification` installs elan through lean-action, restores the
+#   Mathlib/`.lake` cache, builds the `lean_workspace` package (toolchain pinned
+#   by lean_workspace/lean-toolchain), and then runs both the Lean-backed pytest
+#   modules and the real-Lean Rust `mathmind-lean` tests (`cargo test
+#   -p mathmind-lean --tests`), so the verifier itself is exercised with a real
+#   toolchain and the "skipping: Lean not installed" early return cannot hide
+#   regressions in CI.
 # * Mathlib is a Lake dependency of `lean_workspace` (declared in
 #   lean_workspace/lakefile.toml, fetched into lean_workspace/.lake/packages);
 #   it is not vendored in the repository, and the toolchain is pinned by
-#   lean_workspace/lean-toolchain. Builds that do not need Mathlib still work
-#   against Lean core/Init/Std (see LIMITATIONS.md).
+#   lean_workspace/lean-toolchain. `lake exe cache get` downloads prebuilt
+#   Mathlib oleans so the job does not compile Mathlib from source; the
+#   `.lake` directory is cached across runs keyed on the toolchain and the Lake
+#   manifest. Builds that do not need Mathlib still work against Lean
+#   core/Init/Std (see LIMITATIONS.md).
 
 jobs:
   backend-tests:
     name: Backend Lint & Pytest (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +79,7 @@ jobs:
   lean-verification:
     name: Lean 4 Workspace & Verifier Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -76,8 +93,13 @@ jobs:
         uses: leanprover/lean-action@v1
         with:
           lake-package-directory: lean_workspace
+          # Toolchain setup only. The build runs below, after the Mathlib
+          # cache is restored, so lean-action must not build first.
+          build: false
           test: false
           lint: false
+          use-github-cache: false
+          use-mathlib-cache: false
 
       - name: Ensure elan bin is on PATH (Windows)
         if: runner.os == 'Windows'
@@ -88,12 +110,32 @@ jobs:
             Add-Content -Path $env:GITHUB_PATH -Value $elanBin
           }
 
+      - name: Cache the Lean workspace (.lake)
+        uses: actions/cache@v4
+        with:
+          path: lean_workspace/.lake
+          key: ${{ runner.os }}-lake-${{ hashFiles('lean_workspace/lean-toolchain', 'lean_workspace/lake-manifest.json') }}
+          restore-keys: |
+            ${{ runner.os }}-lake-
+
+      - name: Fetch prebuilt Mathlib cache (best effort)
+        working-directory: lean_workspace
+        shell: bash
+        run: |
+          if grep -q mathlib lakefile.toml 2>/dev/null; then
+            # A missing or unreachable cache must not fail the job: Lake then
+            # builds Mathlib from source (slow, but correct).
+            lake exe cache get || echo "::warning title=Mathlib cache::lake exe cache get failed; Lake will build from source."
+          else
+            echo "Mathlib is not a dependency; skipping lake exe cache get."
+          fi
+
       - name: Build MathMindLean standalone workspace
         working-directory: lean_workspace
         run: lake build
 
       # Python side of the verifier: the Lean-backed audit tests only run when
-      # a Lean executable is on PATH, which the step above guarantees.
+      # a Lean executable is on PATH, which the steps above guarantee.
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
         with:
@@ -114,9 +156,35 @@ jobs:
           tests/regression/test_wave2_repairs.py
           -q --tb=short
 
+      # The Rust `mathmind-lean` tests skip themselves when Lean is absent.
+      # This job installs Lean, so a skip here would silently hide regressions
+      # (W22-X-01); assert the toolchain is visible before running them.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Assert Lean is on PATH for the Rust tests
+        shell: bash
+        run: lean --version
+
+      - name: Cache cargo registry and target directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run real-Lean Rust mathmind-lean tests
+        working-directory: rust
+        run: cargo test -p mathmind-lean --tests -- --nocapture --test-threads=2
+
   rust-checks:
     name: Rust Format, Clippy, Tests & MCP Release Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -155,8 +223,9 @@ jobs:
       # tests in crates/mathmind-lean/tests/lean_verification.rs detect the
       # missing executable and return early with
       # "skipping: Lean 4 executable not installed on host"; the pure
-      # cancellation test still runs. The lean-verification job above exercises
-      # the verifier against a real Lean 4 toolchain.
+      # cancellation test still runs. The lean-verification job installs Lean
+      # and runs `cargo test -p mathmind-lean --tests`, so those tests really
+      # execute there instead of skipping.
       - name: Run Rust test suite
         run: cargo test --workspace
 
@@ -166,6 +235,7 @@ jobs:
   frontend-checks:
     name: Frontend Typecheck, Vitest & Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

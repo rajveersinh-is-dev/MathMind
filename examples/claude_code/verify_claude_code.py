@@ -7,11 +7,12 @@ tools/resources/prompts, reads both read-only resources, invokes operators, and
 exercises the tiered knowledge memory plus its anti-conflation guard.
 
 The launcher prefers the native Rust server (``rust/crates/mathmind-mcp``) and
-falls back to the Python server (``backend/mathmind/mcp``). Both are accepted:
-the tool check requires the shared core surface and at least one knowledge
-retrieval surface (``knowledge_query`` or ``knowledge_search`` plus
-``knowledge_dependencies``), so it passes on the Python-era 18-tool surface and
-on the unified Rust surface as it grows toward 22 tools.
+falls back to the Python server (``backend/mathmind/mcp``). Both are accepted,
+but the tool count must be exact: 22 tools for the Rust server and 18 for the
+Python fallback, selected by ``initialize.server_info.name``. The check also
+requires the shared core surface and at least one knowledge retrieval surface
+(``knowledge_query`` or ``knowledge_search`` plus ``knowledge_dependencies``),
+so a regression that drops tools fails instead of passing inside a range.
 """
 
 from __future__ import annotations
@@ -53,9 +54,10 @@ REQUIRED_TOOLS = OPERATOR_TOOLS | CORE_SERVICE_TOOLS
 # unified Rust server also exposes knowledge_query (search or fetch by id).
 SPLIT_KNOWLEDGE_TOOLS = {"knowledge_search", "knowledge_dependencies"}
 UNIFIED_KNOWLEDGE_TOOL = "knowledge_query"
-# 18 = Python-era surface, 22 = unified Rust surface (11 operators + 9 service
-# + 2 composites). The range keeps the check honest while the Rust server lands.
-MIN_TOOLS, MAX_TOOLS = 18, 22
+# Exact surfaces: 22 = unified Rust server (11 operators + 9 service tools +
+# 2 composites), 18 = Python fallback (11 operators + 7 service tools). The
+# server name from `initialize` selects which count is required.
+EXPECTED_TOOL_COUNTS = {"mathmind-mcp": 22, "mathmind": 18}
 EXPECTED_RESOURCES = {
     "mathmind://knowledge/tiers",
     "mathmind://operators/catalog",
@@ -110,12 +112,14 @@ def load_config(repo_root: Path) -> dict[str, Any]:
     return entry
 
 
-def check_tool_surface(tools: set[str]) -> str:
-    """Assert the shared core surface; return the knowledge surface in use."""
+def check_tool_surface(tools: set[str], server_name: str) -> str:
+    """Assert the exact surface for the server and return the knowledge one."""
     missing = sorted(REQUIRED_TOOLS - tools)
     assert not missing, f"Missing core tools: {missing}"
-    assert MIN_TOOLS <= len(tools) <= MAX_TOOLS, (
-        f"Expected {MIN_TOOLS}..{MAX_TOOLS} tools, got {len(tools)}: {sorted(tools)}"
+    expected = EXPECTED_TOOL_COUNTS[server_name]
+    assert len(tools) == expected, (
+        f"Expected exactly {expected} tools from {server_name}, got "
+        f"{len(tools)}: {sorted(tools)}"
     )
     if SPLIT_KNOWLEDGE_TOOLS <= tools:
         return "knowledge_search+knowledge_dependencies"
@@ -160,7 +164,7 @@ async def verify() -> None:
                 assert init.server_info.name in SERVER_NAMES, init.server_info
 
                 tools = {tool.name for tool in (await session.list_tools()).tools}
-                knowledge_surface = check_tool_surface(tools)
+                knowledge_surface = check_tool_surface(tools, init.server_info.name)
 
                 resources = {str(r.uri) for r in (await session.list_resources()).resources}
                 assert EXPECTED_RESOURCES <= resources, resources

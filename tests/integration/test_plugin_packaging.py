@@ -134,7 +134,9 @@ def test_launcher_falls_back_to_python_without_cargo(
 
 
 def test_launcher_build_failure_falls_back_to_python(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     launcher = _load_launcher()
     rust_dir = tmp_path / "rust"
@@ -142,13 +144,49 @@ def test_launcher_build_failure_falls_back_to_python(
     (rust_dir / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
     monkeypatch.setattr(launcher, "RUST_DIR", rust_dir)
     monkeypatch.setattr(launcher, "_cargo", lambda: "cargo")
-    failed = SimpleNamespace(returncode=1, stdout="", stderr="linker not found")
-    monkeypatch.setattr(launcher, "subprocess", SimpleNamespace(run=lambda *a, **k: failed))
+    calls: dict = {}
 
-    plan = launcher.resolve_launch(["--transport", "stdio"])
+    def run(*args: object, **kwargs: object) -> SimpleNamespace:
+        calls.update(kwargs)
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(launcher, "subprocess", SimpleNamespace(run=run))
+
+    plan = launcher.resolve_launch(["--transport", "stdio"], build_timeout=5)
 
     assert plan.backend == "python"
     assert plan.argv[:3] == [sys.executable, "-m", "mathmind.mcp.server"]
+    # The bounded build streams to stderr only; stdout stays a clean JSON-RPC stream.
+    assert calls["timeout"] == 5
+    assert calls["stdout"] is sys.stderr
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "falling back to Python" in captured.err
+
+
+def test_launcher_build_timeout_falls_back_to_python(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    launcher = _load_launcher()
+    rust_dir = tmp_path / "rust"
+    rust_dir.mkdir()
+    (rust_dir / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+    monkeypatch.setattr(launcher, "RUST_DIR", rust_dir)
+    monkeypatch.setattr(launcher, "_cargo", lambda: "cargo")
+
+    def run(*args: object, **kwargs: object) -> SimpleNamespace:
+        raise launcher.TimeoutExpired(cmd="cargo build", timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr(launcher, "subprocess", SimpleNamespace(run=run))
+
+    plan = launcher.resolve_launch(["--transport", "stdio"], build_timeout=0.01)
+
+    assert plan.backend == "python"
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "exceeded" in captured.err
 
 
 def test_launcher_print_command_is_json(
@@ -158,7 +196,7 @@ def test_launcher_print_command_is_json(
     plan = launcher.LaunchPlan(
         "python", ["python", "-m", "mathmind.mcp.server", "--transport", "stdio"], {}
     )
-    monkeypatch.setattr(launcher, "resolve_launch", lambda args, allow_build: plan)
+    monkeypatch.setattr(launcher, "resolve_launch", lambda args, **kwargs: plan)
 
     assert launcher.main(["--print-command", "--transport", "stdio"]) == 0
 

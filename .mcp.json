@@ -3,7 +3,15 @@
     "mathmind": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "python", "scripts/launch_mcp.py", "--transport", "stdio"],
+      "args": [
+        "run",
+        "python",
+        "scripts/launch_mcp.py",
+        "--build-timeout",
+        "20",
+        "--transport",
+        "stdio"
+      ],
       "env": {
         "MATHMIND_LOG_LEVEL": "WARNING"
       }
