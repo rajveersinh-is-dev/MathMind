@@ -55,10 +55,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
@@ -87,7 +87,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install elan & Lean 4 toolchain
         uses: leanprover/lean-action@v1
@@ -111,7 +111,7 @@ jobs:
           }
 
       - name: Cache the Lean workspace (.lake)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: lean_workspace/.lake
           key: ${{ runner.os }}-lake-${{ hashFiles('lean_workspace/lean-toolchain', 'lean_workspace/lake-manifest.json') }}
@@ -137,7 +137,7 @@ jobs:
       # Python side of the verifier: the Lean-backed audit tests only run when
       # a Lean executable is on PATH, which the steps above guarantee.
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
@@ -170,7 +170,7 @@ jobs:
           lean --version
 
       - name: Cache cargo registry and target directory
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -198,7 +198,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain with rustfmt and clippy
         uses: dtolnay/rust-toolchain@stable
@@ -206,7 +206,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache cargo registry and target directory
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -246,10 +246,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
