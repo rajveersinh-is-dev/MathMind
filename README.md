@@ -4,9 +4,9 @@
 
 [![CI](https://github.com/rajveersinh-is-dev/MathMind/actions/workflows/ci.yml/badge.svg)](https://github.com/rajveersinh-is-dev/MathMind/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2024%20%7C%20unsafe__code%3Dforbid-orange.svg)](rust/Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](rust/Cargo.toml)
 [![Lean 4](https://img.shields.io/badge/Lean%204-Mathlib%20Kernel%20Audit-4b8bbe.svg)](lean_workspace/)
-[![MCP](https://img.shields.io/badge/MCP-2025--06--18%20%7C%2022%20Tools-10b981.svg)](MCP_INTEGRATION.md)
+[![MCP](https://img.shields.io/badge/MCP-2025--06--18%20%E2%80%A2%2022%20Tools-10b981.svg)](MCP_INTEGRATION.md)
 [![Zero API Keys](https://img.shields.io/badge/LLM%20API%20Keys-None%20Required-6366f1.svg)](#agent-integration-zero-api-keys)
 
 MathMind gives coding and research agents (**Claude Code**, **OpenCode**, **Antigravity**, **Cursor**, and custom Python agents) genuine computational mathematics tools—not another chatbot or prompt wrapper. Every reasoning step executes real symbolic, algebraic, matrix, graph, numerical, or formal algorithms and returns compact, typed, reproducible JSON with strict epistemic verification tags.
