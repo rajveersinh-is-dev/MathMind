@@ -26,6 +26,9 @@ data/
 lean_workspace/.lake/
 lean_workspace/.tmp_checks/
 
+# Rust build artifacts
+rust/target/
+
 # Node / Frontend
 frontend/node_modules/
 frontend/dist/

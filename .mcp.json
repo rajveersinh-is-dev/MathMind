@@ -3,7 +3,7 @@
     "mathmind": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "mathmind-mcp", "--transport", "stdio"],
+      "args": ["run", "python", "scripts/launch_mcp.py", "--transport", "stdio"],
       "env": {
         "MATHMIND_LOG_LEVEL": "WARNING"
       }

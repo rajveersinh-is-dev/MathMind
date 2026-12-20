@@ -1,14 +1,15 @@
 ---
 name: mathmind
-description: Use MathMind as a zero-API-key computational mathematics tool in OpenCode - symbolic structure analysis, representation search, invariant discovery, conjecture refutation, abstraction refinement, Lean 4 verification, reasoning-path ranking, and persistent knowledge memory through its MCP server (18 tools, 4 guided prompts, 2 resources).
+description: Use MathMind as a zero-API-key computational mathematics tool in OpenCode - symbolic structure analysis, representation search, invariant discovery, conjecture refutation, abstraction refinement, Lean 4 verification, reasoning-path ranking, and persistent knowledge memory through its MCP server (22 tools on the native Rust server, 18 on the Python fallback; 4 guided prompts, 2 resources).
 ---
 
 # MathMind - computational mathematics in OpenCode
 
 MathMind is a deterministic reasoning engine exposed over MCP. It is a tool
-you call, not a model you imitate: every answer comes from SymPy, NumPy,
-SciPy, NetworkX, SQLite or the Lean 4 kernel. Use it whenever a mathematical
-claim can be computed, checked or formalized instead of guessed.
+you call, not a model you imitate: the native Rust server runs the engines in
+`rust/`, and the Python fallback uses SymPy, NumPy, SciPy, NetworkX, SQLite or
+the Lean 4 kernel. Use it whenever a mathematical claim can be computed,
+checked or formalized instead of guessed.
 
 ## When to use it
 
@@ -26,7 +27,15 @@ claim can be computed, checked or formalized instead of guessed.
 - MCP server name: `mathmind` (stdio).
 - This skill lives at `.opencode/skills/mathmind/SKILL.md`; the server config
   lives in the project's OpenCode MCP settings (see
-  `examples/opencode/opencode.json`).
+  `examples/opencode/opencode.json`) and launches
+  `uv run python scripts/launch_mcp.py --transport stdio`.
+- `scripts/launch_mcp.py` prefers the native Rust release binary
+  (`rust/target/release/mathmind-mcp[.exe]`, the 22-tool server), builds it with
+  cargo when available, and otherwise falls back to
+  `python -m mathmind.mcp.server` (the 18-tool server).
+  `uv run mathmind-mcp --transport stdio` starts the Python server directly.
+  The Rust binary implements `stdio` only; the Python server also serves
+  `streamable-http` and `sse`.
 - **Zero external API keys.** MathMind needs no provider credential. Optional
   knobs: `MATHMIND_LOG_LEVEL`, `MATHMIND_DB_PATH`, `MATHMIND_EXECUTION_MODE`.
 - Tool names come from the `mathmind` MCP server; OpenCode may display them
@@ -49,10 +58,16 @@ claim can be computed, checked or formalized instead of guessed.
 6. Use `async_mode: true` for heavy jobs, then `get_job_status`; call
    `cancel_job` when abandoning one.
 
-## The 18 MCP tools
+## The MCP tool surface
 
-All 11 operator tools also accept `budget` (`ResourceBudget`), `async_mode`
-(`bool`) and `seed` (`int`, default `20261215`).
+The surface depends on which backend the launcher starts:
+
+- **Native Rust server** (`rust/crates/mathmind-mcp`, preferred): **22 MCP tools** - 11 reasoning operators, 9 service tools and 2 composites (`batch_investigate`, `verify_and_store`).
+- **Python fallback** (`python -m mathmind.mcp.server`): **18 MCP tools** - 11 reasoning operators and 7 service tools. It has no `knowledge_query`, `system_health`, `batch_investigate` or `verify_and_store`; use `knowledge_search` and `knowledge_dependencies` for knowledge retrieval.
+
+Both expose the same 4 guided prompts and 2 read-only resources. All 11
+operator tools also accept `budget` (`ResourceBudget`), `async_mode` (`bool`)
+and `seed` (`int`, default `20261215`).
 
 | Tool | Purpose | Main inputs |
 | :--- | :--- | :--- |
@@ -68,10 +83,14 @@ All 11 operator tools also accept `budget` (`ResourceBudget`), `async_mode`
 | `generate_intermediate_lemmas` | Topologically ordered sub-lemmas with Lean skeletons | `target_statement`, `domain`, `assumptions`, `max_lemmas` |
 | `rank_reasoning_paths` | Rank 1-3 step paths by accuracy/verification yield/cost | `problem`, `candidate_paths`, `objective`, `max_paths` |
 | `orchestrate_reasoning` | Adaptive multi-step UCB1 orchestration | `problem`, `goal`, `max_steps`, `budget`, `seed`, `async_mode` |
-| `knowledge_search` | Hybrid retrieval from persistent memory | `query`, `domain`, `tier`, `verification_status`, `structural_fingerprint`, `features`, `ast_tokens`, `limit` |
+| `knowledge_query` | Rust server: hybrid retrieval, or one item plus its dependency DAG when `item_id` is set | `query`, `item_id`, `domain`, `tier`, `verification_status`, `structural_fingerprint`, `features`, `ast_tokens`, `limit` |
+| `knowledge_search` | Hybrid retrieval (Python fallback; Python-era alias also on Rust) | `query`, `domain`, `tier`, `verification_status`, `structural_fingerprint`, `features`, `ast_tokens`, `limit` |
+| `knowledge_dependencies` | Ancestor/descendant dependency DAG (Python fallback; alias also on Rust) | `item_id` |
 | `knowledge_store` | Persist with anti-conflation, dedupe and dependency edges | `title`, `domain`, `tier`, `verification_status`, `statement_text`, `verification_artifact_id`, `dependencies`, `on_duplicate` |
-| `knowledge_dependencies` | Ancestor/descendant dependency DAG | `item_id` |
 | `verify_lean` | 4-stage Lean 4 audit (comments, kernel, axioms, statement match) | `lean_source`, `theorem_name`, `expected_statement`, `knowledge_item_id`, `timeout_s` |
+| `system_health` | Rust server: version, transport, tool/job/knowledge counts and Lean availability | none |
+| `batch_investigate` | Rust server: bounded structure -> representations -> knowledge -> invariants -> conjecture -> lemmas pipeline | `problem`, `depth`, `include_knowledge`, `budget`, `seed` |
+| `verify_and_store` | Rust server: 4-stage Lean audit, then store only when it fully passes | `lean_source`, `theorem_name`, `expected_statement`, `title`, `domain`, `knowledge_item_id`, `timeout_s` |
 | `get_job_status` | Async job status, progress, result or error | `job_id` |
 | `cancel_job` | Cancel a job and terminate its worker | `job_id` |
 

@@ -19,11 +19,17 @@ async def verify() -> None:
 
     entry = config["mcp"]["mathmind"]
     cmd_parts = entry["command"]
-    assert cmd_parts[0] == "uv" and "mathmind.mcp.server" in cmd_parts
+    assert cmd_parts[0] == "uv", cmd_parts
+    launcher_idx = next(
+        (index for index, part in enumerate(cmd_parts) if part.endswith("launch_mcp.py")),
+        None,
+    )
+    assert launcher_idx is not None, cmd_parts
 
-    # Spawn using the active Python interpreter with the exact module args from opencode.json
-    module_idx = cmd_parts.index("-m")
-    server_args = cmd_parts[module_idx:] + ["--execution-mode", "in_process"]
+    # Spawn the configured launcher with the active interpreter. `--no-build`
+    # keeps verification quick; only flags understood by both the Rust and
+    # Python servers are forwarded.
+    server_args = cmd_parts[launcher_idx:] + ["--no-build"]
 
     params = StdioServerParameters(
         command=sys.executable,

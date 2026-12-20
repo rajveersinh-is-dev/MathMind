@@ -1,10 +1,17 @@
 """Verify the zero-API-key MathMind MCP setup with a real stdio ``ClientSession``.
 
 The script reads the repository-root ``.mcp.json``, checks that it launches
-``mathmind-mcp --transport stdio`` without external API-key variables, and then
-performs a live MCP handshake against ``mathmind.mcp.server``. It enumerates
+``scripts/launch_mcp.py --transport stdio`` without external API-key variables,
+and then performs a live MCP handshake through that launcher. It enumerates
 tools/resources/prompts, reads both read-only resources, invokes operators, and
 exercises the tiered knowledge memory plus its anti-conflation guard.
+
+The launcher prefers the native Rust server (``rust/crates/mathmind-mcp``) and
+falls back to the Python server (``backend/mathmind/mcp``). Both are accepted:
+the tool check requires the shared core surface and at least one knowledge
+retrieval surface (``knowledge_query`` or ``knowledge_search`` plus
+``knowledge_dependencies``), so it passes on the Python-era 18-tool surface and
+on the unified Rust surface as it grows toward 22 tools.
 """
 
 from __future__ import annotations
@@ -21,26 +28,34 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from mcp import ClientSession
 
-EXPECTED_TOOLS = {
+OPERATOR_TOOLS = {
     "abstract_problem",
     "analyze_structure",
     "attack_conjecture",
-    "cancel_job",
     "discover_invariants",
     "experiment",
     "find_recursive_structure",
     "generate_intermediate_lemmas",
-    "get_job_status",
-    "knowledge_dependencies",
-    "knowledge_search",
-    "knowledge_store",
-    "orchestrate_reasoning",
     "rank_reasoning_paths",
     "refine_abstraction",
     "search_representations",
     "transfer_analogy",
+}
+CORE_SERVICE_TOOLS = {
+    "cancel_job",
+    "get_job_status",
+    "knowledge_store",
+    "orchestrate_reasoning",
     "verify_lean",
 }
+REQUIRED_TOOLS = OPERATOR_TOOLS | CORE_SERVICE_TOOLS
+# The Python server exposes knowledge_search + knowledge_dependencies; the
+# unified Rust server also exposes knowledge_query (search or fetch by id).
+SPLIT_KNOWLEDGE_TOOLS = {"knowledge_search", "knowledge_dependencies"}
+UNIFIED_KNOWLEDGE_TOOL = "knowledge_query"
+# 18 = Python-era surface, 22 = unified Rust surface (11 operators + 9 service
+# + 2 composites). The range keeps the check honest while the Rust server lands.
+MIN_TOOLS, MAX_TOOLS = 18, 22
 EXPECTED_RESOURCES = {
     "mathmind://knowledge/tiers",
     "mathmind://operators/catalog",
@@ -73,6 +88,8 @@ PROMPT_ARGUMENTS = {
     },
 }
 CREDENTIAL_KEY = re.compile(r"(API[_-]?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGNORECASE)
+# The Python server advertises "mathmind"; the Rust binary "mathmind-mcp".
+SERVER_NAMES = {"mathmind", "mathmind-mcp"}
 
 
 def load_config(repo_root: Path) -> dict[str, Any]:
@@ -83,7 +100,7 @@ def load_config(repo_root: Path) -> dict[str, Any]:
 
     assert entry["command"] == "uv", entry
     assert entry["args"][:1] == ["run"], entry
-    assert "mathmind-mcp" in entry["args"], entry
+    assert any(arg.endswith("launch_mcp.py") for arg in entry["args"]), entry
     transport_idx = entry["args"].index("--transport")
     assert entry["args"][transport_idx + 1] == "stdio", entry
 
@@ -91,6 +108,21 @@ def load_config(repo_root: Path) -> dict[str, Any]:
     leaked = sorted(key for key in env if CREDENTIAL_KEY.search(key))
     assert not leaked, f"External API-key variables must not be required: {leaked}"
     return entry
+
+
+def check_tool_surface(tools: set[str]) -> str:
+    """Assert the shared core surface; return the knowledge surface in use."""
+    missing = sorted(REQUIRED_TOOLS - tools)
+    assert not missing, f"Missing core tools: {missing}"
+    assert MIN_TOOLS <= len(tools) <= MAX_TOOLS, (
+        f"Expected {MIN_TOOLS}..{MAX_TOOLS} tools, got {len(tools)}: {sorted(tools)}"
+    )
+    if SPLIT_KNOWLEDGE_TOOLS <= tools:
+        return "knowledge_search+knowledge_dependencies"
+    assert UNIFIED_KNOWLEDGE_TOOL in tools, (
+        f"Need {sorted(SPLIT_KNOWLEDGE_TOOLS)} or {UNIFIED_KNOWLEDGE_TOOL}: {sorted(tools)}"
+    )
+    return UNIFIED_KNOWLEDGE_TOOL
 
 
 async def verify() -> None:
@@ -103,21 +135,20 @@ async def verify() -> None:
     assert not missing_prompts, f"Skill is missing MCP prompts: {missing_prompts}"
 
     args = entry["args"]
+    launcher_idx = next(
+        index for index, part in enumerate(args) if part.endswith("launch_mcp.py")
+    )
+    # Mirror examples/opencode/verify_opencode.py: spawn the configured
+    # launcher, skip the optional cargo build, and forward only flags the Rust
+    # and Python servers both understand (--transport, --db-path).
     transport_idx = args.index("--transport")
     transport_args = args[transport_idx : transport_idx + 2]
 
     with tempfile.TemporaryDirectory(prefix="mathmind_claude_code_") as tmp_dir:
+        db_path = str(Path(tmp_dir) / "claude_code_verify.db")
         params = StdioServerParameters(
             command=sys.executable,
-            args=[
-                "-m",
-                "mathmind.mcp.server",
-                *transport_args,
-                "--db-path",
-                str(Path(tmp_dir) / "claude_code_verify.db"),
-                "--execution-mode",
-                "in_process",
-            ],
+            args=[args[launcher_idx], *transport_args, "--no-build", "--db-path", db_path],
             cwd=str(repo_root),
             env=entry.get("env"),
         )
@@ -126,13 +157,10 @@ async def verify() -> None:
             async with ClientSession(read_stream, write_stream) as session:
                 init = await session.initialize()
                 assert init.server_info is not None
-                assert init.server_info.name == "mathmind", init.server_info
+                assert init.server_info.name in SERVER_NAMES, init.server_info
 
                 tools = {tool.name for tool in (await session.list_tools()).tools}
-                assert tools == EXPECTED_TOOLS, (
-                    f"Tool mismatch: missing={sorted(EXPECTED_TOOLS - tools)}, "
-                    f"extra={sorted(tools - EXPECTED_TOOLS)}"
-                )
+                knowledge_surface = check_tool_surface(tools)
 
                 resources = {str(r.uri) for r in (await session.list_resources()).resources}
                 assert EXPECTED_RESOURCES <= resources, resources
@@ -190,15 +218,25 @@ async def verify() -> None:
                 assert not store_res.is_error, store_res.content
                 stored = json.loads(store_res.content[0].text)
 
-                search_res = await session.call_tool(
-                    "knowledge_search", {"query": "(x + 1)^2", "limit": 5}
-                )
+                if "knowledge_search" in tools:
+                    search_res = await session.call_tool(
+                        "knowledge_search", {"query": "(x + 1)^2", "limit": 5}
+                    )
+                else:
+                    search_res = await session.call_tool(
+                        "knowledge_query", {"query": "(x + 1)^2", "limit": 5}
+                    )
                 assert not search_res.is_error, search_res.content
                 assert json.loads(search_res.content[0].text)["total"] >= 1
 
-                deps_res = await session.call_tool(
-                    "knowledge_dependencies", {"item_id": stored["id"]}
-                )
+                if "knowledge_dependencies" in tools:
+                    deps_res = await session.call_tool(
+                        "knowledge_dependencies", {"item_id": stored["id"]}
+                    )
+                else:
+                    deps_res = await session.call_tool(
+                        "knowledge_query", {"item_id": stored["id"]}
+                    )
                 assert not deps_res.is_error, deps_res.content
 
                 bad_store_res = await session.call_tool(
@@ -215,8 +253,8 @@ async def verify() -> None:
 
                 print(
                     "[claude-code] Verified "
-                    f"{len(tools)} MCP tools, {len(resources)} resources, "
-                    f"{len(prompts)} guided prompts; "
+                    f"{len(tools)} MCP tools ({knowledge_surface}), "
+                    f"{len(resources)} resources, {len(prompts)} guided prompts; "
                     f"structure={structure['verification_status']}; "
                     f"stored={stored['id']} ({stored['tier']})."
                 )
