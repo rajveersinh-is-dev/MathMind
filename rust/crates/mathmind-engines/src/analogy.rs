@@ -37,6 +37,11 @@ use crate::support::{
 /// Graph-direction-preserving alignment triple `(classification, score, map)`.
 type Alignment = (AlignmentClass, f64, BTreeMap<String, String>, Vec<String>);
 
+/// Largest group order accepted for exact Cayley-table analysis.
+pub const MAX_GROUP_ORDER: usize = 256;
+/// Largest graph order for which a transitive closure is materialized.
+pub const MAX_TRANSITIVE_CLOSURE_NODES: usize = 256;
+
 /// Domain-independent structural signature for cross-domain analogy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StructuralSignature {
@@ -277,7 +282,7 @@ fn matrix_from_json(value: &Value) -> Result<Matrix, MathMindError> {
 }
 
 fn matrix_is_square(matrix: &Matrix) -> bool {
-    !matrix.is_empty() && matrix.first().is_some_and(|row| row.len() == matrix.len())
+    !matrix.is_empty() && matrix.iter().all(|row| row.len() == matrix.len())
 }
 
 fn matrix_is_symmetric(matrix: &Matrix) -> bool {
@@ -459,6 +464,9 @@ fn permutations_of_indices(items: &[usize]) -> Vec<Vec<usize>> {
 
 fn analyze_cayley_table(table: &[Vec<usize>]) -> (bool, bool, bool, bool, Option<usize>) {
     let n = table.len();
+    if table.iter().any(|row| row.len() != n) || table.iter().flatten().any(|&entry| entry >= n) {
+        return (false, false, false, false, None);
+    }
     let commutative = (0..n).all(|i| (0..n).all(|j| table[i][j] == table[j][i]));
     let associative = (0..n)
         .all(|i| (0..n).all(|j| (0..n).all(|k| table[table[i][j]][k] == table[i][table[j][k]])));
@@ -480,11 +488,18 @@ fn element_orders(table: &[Vec<usize>], identity: Option<usize>) -> Vec<usize> {
     let Some(identity) = identity else {
         return vec![0; table.len()];
     };
-    (0..table.len())
+    let n = table.len();
+    if identity >= n
+        || table.iter().any(|row| row.len() != n)
+        || table.iter().flatten().any(|&entry| entry >= n)
+    {
+        return vec![0; n];
+    }
+    (0..n)
         .map(|element| {
             let mut current = element;
             let mut order = 1;
-            while current != identity && order <= table.len() {
+            while current != identity && order <= n {
                 current = table[current][element];
                 order += 1;
             }
@@ -503,6 +518,11 @@ fn normalize_group_object(
             ));
         }
         let n = raw_table.len();
+        if n > MAX_GROUP_ORDER {
+            return Err(MathMindError::unsupported_notation(format!(
+                "Group order {n} exceeds the supported bound {MAX_GROUP_ORDER}"
+            )));
+        }
         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(n);
         for row in raw_table {
             let Value::Array(cells) = row else {
@@ -604,6 +624,14 @@ fn find_group_isomorphism(
 ) -> Option<BTreeMap<String, String>> {
     let n = table_a.len();
     if n != table_b.len() || n > 16 {
+        return None;
+    }
+    let table_ok = |table: &[Vec<usize>]| {
+        table.len() == n
+            && table.iter().all(|row| row.len() == n)
+            && table.iter().flatten().all(|&entry| entry < n)
+    };
+    if !table_ok(table_a) || !table_ok(table_b) {
         return None;
     }
     let (_, _, _, _, identity_a) = analyze_cayley_table(table_a);
@@ -734,6 +762,14 @@ fn find_non_trivial_homomorphism(
     let na = table_a.len();
     let nb = table_b.len();
     if na > 12 || nb > 12 {
+        return None;
+    }
+    let table_ok = |table: &[Vec<usize>], size: usize| {
+        table.len() == size
+            && table.iter().all(|row| row.len() == size)
+            && table.iter().flatten().all(|&entry| entry < size)
+    };
+    if !table_ok(table_a, na) || !table_ok(table_b, nb) {
         return None;
     }
     let (_, _, _, _, identity_a) = analyze_cayley_table(table_a);
@@ -1073,12 +1109,12 @@ fn extract_object_bundle(
         };
         let symmetric = square && matrix_is_symmetric(&matrix);
         let has_identity = square && matrix == linalg::identity(n);
-        let determinant = if square {
+        let determinant = if square && n <= linalg::MAX_EXACT_MATRIX_DIMENSION {
             linalg::determinant(&matrix)
         } else {
             None
         };
-        let has_inverses = determinant.as_ref().is_some_and(|value| !value.is_zero());
+        let has_inverses = determinant.as_ref().map(|value| !value.is_zero());
         let eigenvalues = spectral_signature(&matrix);
         let support = if symmetric {
             Graph::new(false)
@@ -1155,7 +1191,7 @@ fn extract_object_bundle(
             commutativity: if square { Some(symmetric) } else { None },
             associativity: Some(true),
             has_identity: Some(has_identity),
-            has_inverses: Some(has_inverses),
+            has_inverses,
             wl1_histogram: histogram,
             wl1_hash: hash,
             eigenvalue_signature: eigenvalues,
@@ -1360,7 +1396,9 @@ fn extract_object_bundle(
                 strict.add_unweighted_edge(u, v);
             }
         }
-        let closure = if is_acyclic(&strict) {
+        let closure_applied =
+            is_acyclic(&strict) && strict.node_count() <= MAX_TRANSITIVE_CLOSURE_NODES;
+        let closure = if closure_applied {
             transitive_closure(&strict)
         } else {
             strict
@@ -1385,6 +1423,7 @@ fn extract_object_bundle(
             extra: extra_map(vec![
                 ("is_acyclic", json!(is_dag)),
                 ("transitive_edge_count", json!(closure.edge_count())),
+                ("transitive_closure_completed", json!(closure_applied)),
             ]),
         };
         let data = AnalogyData::Poset {
@@ -1643,6 +1682,19 @@ fn compute_alignment(
                         graph_source.node_count()
                     ));
                     return (AlignmentClass::ExactIsomorphism, 1.0, mapping, notes);
+                }
+                // The weighted isomorphism failed but the support may still
+                // coincide: report a partial correspondence, never an exact
+                // isomorphism, and keep the support mapping as evidence.
+                if (data_source.weighted() || data_target.weighted())
+                    && let Some(mapping) = graph_source.support_is_isomorphic_to(graph_target)
+                {
+                    notes.push(
+                        "Unweighted support is isomorphic but edge/matrix weights differ; this \
+                         is a partial correspondence only, not a weighted isomorphism."
+                            .to_owned(),
+                    );
+                    return (AlignmentClass::PartialCorrespondence, 0.8, mapping, notes);
                 }
             }
             if graph_source.is_directed() == graph_target.is_directed()
@@ -2934,6 +2986,15 @@ mod tests {
     }
 
     #[test]
+    fn ragged_matrices_are_rejected_without_panicking() {
+        let ragged: Matrix = vec![vec![rational(1), rational(2)], vec![rational(3)]];
+        assert!(!matrix_is_square(&ragged));
+        assert_eq!(jordan_blocks(&ragged), None);
+        assert!(spectral_signature(&ragged).is_empty());
+        assert!(matrix_to_cyclic_group(&ragged, 8).is_none());
+    }
+
+    #[test]
     fn weighted_graph_matches_are_partial_correspondence() {
         let source = object(vec![
             ("edges", json!([[0, 1, 2]])),
@@ -2953,6 +3014,42 @@ mod tests {
                 .iter()
                 .any(|text| text.contains("weights"))
         );
+    }
+
+    #[test]
+    fn oversized_objects_are_capped_not_exploded() {
+        // Group order above the cap is rejected before a table is analyzed.
+        let order = MAX_GROUP_ORDER + 1;
+        let table: Vec<Value> = (0..order).map(|_| json!(vec![0usize; order])).collect();
+        let group = object(vec![("cayley_table", Value::Array(table))]);
+        assert!(classify_analogy(group.clone(), group).is_err());
+
+        // Transitive closure is skipped above the node cap.
+        let nodes: Vec<Value> = (0..=MAX_TRANSITIVE_CLOSURE_NODES)
+            .map(|i| json!(i))
+            .collect();
+        let pairs: Vec<Value> = (0..MAX_TRANSITIVE_CLOSURE_NODES)
+            .map(|i| json!([i, i + 1]))
+            .collect();
+        let poset = object(vec![
+            ("pairs", Value::Array(pairs)),
+            ("elements", Value::Array(nodes)),
+        ]);
+        let result = classify_analogy(poset.clone(), poset).unwrap();
+        assert_eq!(
+            result.source_signature.extra["transitive_closure_completed"],
+            json!(false)
+        );
+
+        // Determinant is only attempted within the exact dimension cap.
+        let identity = linalg::identity(linalg::MAX_EXACT_MATRIX_DIMENSION + 1);
+        let rendered: Vec<Vec<String>> = identity
+            .iter()
+            .map(|row| row.iter().map(ToString::to_string).collect())
+            .collect();
+        let matrix = object(vec![("matrix", json!(rendered))]);
+        let result = classify_analogy(matrix.clone(), matrix).unwrap();
+        assert_eq!(result.source_signature.has_inverses, None);
     }
 
     #[test]

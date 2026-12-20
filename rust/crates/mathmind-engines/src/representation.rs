@@ -278,7 +278,7 @@ fn score_expression(expr: &Expr, bonus: f64) -> (f64, usize, u32, f64) {
 fn score_matrix(matrix: &Matrix) -> (f64, usize, u32, f64) {
     let rows = matrix.len();
     let cols = matrix.first().map_or(0, Vec::len);
-    let total = (rows * cols).max(1);
+    let total = rows.saturating_mul(cols).max(1);
     let zeros = matrix
         .iter()
         .flatten()
@@ -449,10 +449,17 @@ fn extract_common(poly: &Poly) -> (Expr, Poly) {
     for (exponents, coefficient) in terms {
         let mut monomial = Poly::constant(coefficient, poly.vars());
         for (position, &exponent) in exponents.iter().enumerate() {
-            let reduced = exponent - min_exponents[position];
+            let Some(minimum) = min_exponents.get(position).copied() else {
+                continue;
+            };
+            let reduced = exponent.saturating_sub(minimum);
             for _ in 0..reduced {
-                let variable = Poly::variable(&poly.vars()[position].clone(), poly.vars())
-                    .expect("monomial variable is in the polynomial's variable list");
+                let Some(name) = poly.vars().get(position) else {
+                    break;
+                };
+                let Some(variable) = Poly::variable(name, poly.vars()) else {
+                    break;
+                };
                 monomial = monomial
                     .mul(&variable)
                     .unwrap_or_else(|| Poly::zero(poly.vars()));
@@ -2040,17 +2047,22 @@ pub fn discover_representations(
                                 let vars = vec!["lambda".to_owned()];
                                 let mut poly = Poly::zero(&vars);
                                 for (index, coefficient) in coefficients.iter().enumerate() {
-                                    let exponent = u32::try_from(poly_degree - index).unwrap_or(0);
+                                    let exponent = u32::try_from(poly_degree.saturating_sub(index))
+                                        .unwrap_or(0);
                                     let mut term = Poly::constant(coefficient.clone(), &vars);
+                                    let mut valid = true;
                                     for _ in 0..exponent {
-                                        term = term
-                                            .mul(
-                                                &Poly::variable("lambda", &vars)
-                                                    .expect("variable exists"),
-                                            )
-                                            .expect("bounded degree");
+                                        let Some(product) = Poly::variable("lambda", &vars)
+                                            .and_then(|lambda| term.mul(&lambda))
+                                        else {
+                                            valid = false;
+                                            break;
+                                        };
+                                        term = product;
                                     }
-                                    poly = poly.add(&term);
+                                    if valid {
+                                        poly = poly.add(&term);
+                                    }
                                 }
                                 poly
                             };

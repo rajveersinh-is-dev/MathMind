@@ -19,7 +19,7 @@ use mathmind_core::schemas::{
 };
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One, ToPrimitive, Zero};
+use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde_json::{Value, json};
 
 use crate::graph::Graph;
@@ -47,6 +47,13 @@ pub type DiscoveryBundle = (
 pub const TRAJECTORY_STEPS: usize = 12;
 /// Maximum number of monomials in the polynomial ansatz.
 pub const MAX_ANSATZ_MONOMIALS: usize = 64;
+/// Maximum number of entries in the exact linear-ansatz matrix
+/// (`monomials x variables`); wider systems fall back to trajectory rows.
+pub const MAX_LINEAR_ANSATZ_ENTRIES: usize = 200_000;
+/// Largest graph order for which spectral (Jacobi) and determinant-based
+/// invariants are computed; larger graphs would allocate an `n x n` exact
+/// Laplacian and run cubic work.
+pub const MAX_SPECTRAL_GRAPH_NODES: usize = 128;
 
 /// Result returned by invariant discovery.
 #[derive(Clone, Debug, PartialEq)]
@@ -101,8 +108,9 @@ fn is_prime(value: i64) -> bool {
     if value < 2 {
         return false;
     }
-    let mut divisor = 2i64;
-    while divisor * divisor <= value {
+    let value = value as u64;
+    let mut divisor = 2u64;
+    while u128::from(divisor) * u128::from(divisor) <= u128::from(value) {
         if value % divisor == 0 {
             return false;
         }
@@ -309,7 +317,10 @@ pub fn recurrence_expr_to_transitions(
     }
     let min_offset = offsets[0];
     let max_offset = offsets[offsets.len() - 1];
-    let order = usize::try_from(max_offset - min_offset)
+    let span = max_offset
+        .checked_sub(min_offset)
+        .ok_or_else(|| MathMindError::unsupported_notation("Recurrence order is out of range"))?;
+    let order = usize::try_from(span)
         .map_err(|_| MathMindError::unsupported_notation("Recurrence order is out of range"))?;
     if order == 0 || order > 20 {
         return Err(MathMindError::unsupported_notation(format!(
@@ -358,12 +369,14 @@ pub fn recurrence_expr_to_transitions(
     // lead * A + B = 0  =>  lead = -B / A.
     let mut lead_term = Poly::zero(&symbols);
     {
-        let mut term = Poly::constant(lead_coefficient.clone(), &symbols);
-        for _ in 0..1 {
-            term = term
-                .mul(&Poly::variable(&lead_symbol, &symbols).expect("lead symbol exists"))
-                .expect("bounded degree");
-        }
+        let lead_variable = Poly::variable(&lead_symbol, &symbols).ok_or_else(|| {
+            MathMindError::unsupported_notation("Could not build the recurrence lead symbol")
+        })?;
+        let term = Poly::constant(lead_coefficient.clone(), &symbols)
+            .mul(&lead_variable)
+            .ok_or_else(|| {
+                MathMindError::unsupported_notation("Recurrence polynomial degree bound exceeded")
+            })?;
         lead_term = lead_term.add(&term);
     }
     let rest = poly.sub(&lead_term);
@@ -503,6 +516,424 @@ impl<'a> Collector<'a> {
 }
 
 // ---------------------------------------------------------------------------
+// Monotone / Lyapunov quantities
+// ---------------------------------------------------------------------------
+
+/// Maximum number of state variables considered by the monotone-quantity
+/// search (the quadratic ansatz has `n(n+1)/2` monomials).
+pub const MAX_LYAPUNOV_VARIABLES: usize = 6;
+
+/// Maximum number of monotone/Lyapunov candidates emitted per system.
+const MAX_LYAPUNOV_CANDIDATES: usize = 10;
+
+fn quadratic_monomials(variables: &[String]) -> Vec<Expr> {
+    let mut basis = Vec::new();
+    for (index, variable) in variables.iter().enumerate() {
+        let symbol = Expr::symbol(variable.clone());
+        basis.push(Expr::binary(BinaryOp::Mul, symbol.clone(), symbol).simplify());
+        for other in &variables[index + 1..] {
+            basis.push(
+                Expr::binary(
+                    BinaryOp::Mul,
+                    Expr::symbol(variable.clone()),
+                    Expr::symbol(other.clone()),
+                )
+                .simplify(),
+            );
+        }
+    }
+    basis
+}
+
+fn quantity_from_coefficients(coefficients: &[BigRational], basis: &[Expr]) -> Expr {
+    let mut total = Expr::int(0);
+    for (coefficient, monomial) in coefficients.iter().zip(basis) {
+        if coefficient.is_zero() {
+            continue;
+        }
+        total = Expr::binary(
+            BinaryOp::Add,
+            total,
+            Expr::binary(
+                BinaryOp::Mul,
+                Expr::Number(coefficient.clone()),
+                monomial.clone(),
+            ),
+        )
+        .simplify();
+    }
+    total
+}
+
+/// Deterministic coefficient vectors for linear/quadratic candidate quantities.
+fn quantity_candidates(variable_count: usize, degree: usize) -> Vec<Vec<BigRational>> {
+    let basis_len = if degree == 1 {
+        variable_count
+    } else {
+        variable_count
+            .saturating_mul(variable_count + 1)
+            .div_ceil(2)
+    };
+    if basis_len == 0 {
+        return Vec::new();
+    }
+    let one = BigRational::one();
+    let zero = BigRational::zero();
+    let unit = |index: usize| {
+        let mut vector = vec![zero.clone(); basis_len];
+        vector[index] = one.clone();
+        vector
+    };
+    let mut candidates: Vec<Vec<BigRational>> = (0..basis_len).map(unit).collect();
+    candidates.push(vec![one.clone(); basis_len]);
+    if degree == 1 {
+        for i in 0..variable_count {
+            for j in i + 1..variable_count {
+                let mut sum = vec![zero.clone(); basis_len];
+                sum[i] = one.clone();
+                sum[j] = one.clone();
+                candidates.push(sum);
+                let mut difference = vec![zero.clone(); basis_len];
+                difference[i] = one.clone();
+                difference[j] = -one.clone();
+                candidates.push(difference);
+            }
+        }
+    } else {
+        // Sum of squares (the first `n` basis entries are x_i^2).
+        let mut squares = vec![zero.clone(); basis_len];
+        for value in squares.iter_mut().take(variable_count) {
+            *value = one.clone();
+        }
+        candidates.push(squares);
+        // (x_i - x_j)^2 = x_i^2 - 2 x_i x_j + x_j^2.
+        let two = BigRational::from_integer(BigInt::from(2));
+        let mut offset = variable_count;
+        for i in 0..variable_count {
+            for j in i + 1..variable_count {
+                let mut vector = vec![zero.clone(); basis_len];
+                vector[i] = one.clone();
+                vector[j] = one.clone();
+                vector[offset] = -two.clone();
+                offset += 1;
+                candidates.push(vector);
+            }
+        }
+    }
+    candidates
+}
+
+/// Exact sign certificate for a symbolic difference.
+///
+/// Returns `(holding conditions, certificate kind, globally strict)`. A
+/// certificate is only produced when the sign is mathematically justified:
+/// a non-zero constant, an even-degree polynomial with one-signed
+/// coefficients (global non-strict sign), or a one-signed polynomial on the
+/// non-negative orthant.
+fn sign_certificate(
+    difference: &Expr,
+    want_positive: bool,
+) -> Option<(Vec<String>, &'static str, bool)> {
+    let difference = difference.expand().simplify();
+    if let Expr::Number(value) = &difference {
+        if value.is_zero() || value.is_positive() != want_positive {
+            return None;
+        }
+        return Some((Vec::new(), "constant", true));
+    }
+    let poly = Poly::from_expr_auto(&difference)?;
+    if poly.is_zero() {
+        return None;
+    }
+    let desired_sign = |coefficient: &BigRational| {
+        if want_positive {
+            coefficient.is_positive()
+        } else {
+            coefficient.is_negative()
+        }
+    };
+    if !poly
+        .terms()
+        .all(|(_, coefficient)| desired_sign(coefficient))
+    {
+        return None;
+    }
+    let all_even = poly
+        .terms()
+        .all(|(exponents, _)| exponents.iter().all(|exponent| exponent % 2 == 0));
+    let has_constant = poly
+        .terms()
+        .any(|(exponents, _)| exponents.iter().all(|exponent| *exponent == 0));
+    if all_even {
+        return Some((Vec::new(), "global_even_degree", has_constant));
+    }
+    let conditions = poly
+        .vars()
+        .iter()
+        .map(|variable| format!("{variable} >= 0"))
+        .collect();
+    Some((conditions, "nonnegative_orthant", false))
+}
+
+fn point_satisfies_conditions(
+    conditions: &[String],
+    point: &BTreeMap<String, BigRational>,
+) -> bool {
+    conditions.iter().all(|condition| {
+        let Some((lhs, op, rhs)) = crate::counterexample::split_relation(condition) else {
+            return true;
+        };
+        let (Ok(lhs), Ok(rhs)) = (lhs.parse::<Expr>(), rhs.parse::<Expr>()) else {
+            return true;
+        };
+        match (
+            crate::support::eval_at(&lhs, point),
+            crate::support::eval_at(&rhs, point),
+        ) {
+            (Some(left), Some(right)) => op.evaluate(&left, &right),
+            _ => true,
+        }
+    })
+}
+
+/// Detect strictly monotone linear/quadratic quantities (Lyapunov candidates).
+///
+/// A candidate is `CANDIDATE` only when the symbolic difference has an exact
+/// sign certificate; otherwise it is `EXPERIMENTAL` and rests solely on the
+/// simulated trajectories. Every accepted candidate was additionally probed
+/// against the diverse initial states and survived (a failure discards it).
+fn detect_monotone_quantities(
+    variable_names: &[String],
+    transition_map: &BTreeMap<String, Expr>,
+    trajectories: &[Vec<BTreeMap<String, Expr>>],
+    collector: &mut Collector<'_>,
+) {
+    if variable_names.is_empty() || variable_names.len() > MAX_LYAPUNOV_VARIABLES {
+        return;
+    }
+    let mut seen: BTreeSet<Vec<BigRational>> = BTreeSet::new();
+    let mut emitted = 0usize;
+    for degree in [1usize, 2] {
+        let basis = if degree == 1 {
+            variable_names
+                .iter()
+                .map(|name| Expr::symbol(name.clone()))
+                .collect()
+        } else {
+            quadratic_monomials(variable_names)
+        };
+        for raw in quantity_candidates(variable_names.len(), degree) {
+            if emitted >= MAX_LYAPUNOV_CANDIDATES {
+                return;
+            }
+            let normalized = clear_rational_denominators(&raw);
+            if !seen.insert(normalized.clone()) {
+                continue;
+            }
+            let quantity = quantity_from_coefficients(&normalized, &basis);
+            if expression_is_zero(&quantity) {
+                continue;
+            }
+            // Direction from the primary trajectory: this is the actual
+            // system trajectory, so a mixed or flat difference disqualifies
+            // the quantity outright.
+            let Some(primary) = trajectories.first() else {
+                return;
+            };
+            let mut increasing: Option<bool> = None;
+            let mut transitions = 0usize;
+            let mut rejected = false;
+            for window in primary.windows(2) {
+                let (Some(previous), Some(next)) = (
+                    map_state_to_point(&window[0]),
+                    map_state_to_point(&window[1]),
+                ) else {
+                    continue;
+                };
+                let (Some(previous_value), Some(next_value)) = (
+                    crate::support::eval_at(&quantity, &previous),
+                    crate::support::eval_at(&quantity, &next),
+                ) else {
+                    continue;
+                };
+                let difference = next_value - previous_value;
+                transitions += 1;
+                if difference.is_zero() {
+                    rejected = true;
+                    break;
+                }
+                let positive = difference.is_positive();
+                match increasing {
+                    None => increasing = Some(positive),
+                    Some(existing) if existing == positive => {}
+                    _ => {
+                        rejected = true;
+                        break;
+                    }
+                }
+            }
+            let Some(increasing) = increasing.filter(|_| !rejected) else {
+                continue;
+            };
+            if transitions < 2 {
+                continue;
+            }
+            let next_quantity = substitute_symbols(&quantity, transition_map);
+            let symbolic_difference = subtract(&next_quantity, &quantity).expand().simplify();
+            let certificate = sign_certificate(&symbolic_difference, increasing);
+            let conditions = certificate
+                .as_ref()
+                .map(|(conditions, _, _)| conditions.clone())
+                .unwrap_or_default();
+            // Counterexample probes. A conditional certificate is only
+            // responsible for states satisfying its conditions; an
+            // uncertified quantity must survive every probe. Deterministic
+            // orthant points are added so conditional candidates are still
+            // tested on more than the (possibly all-negative) random probes.
+            let mut probe_points: Vec<BTreeMap<String, BigRational>> = Vec::new();
+            if certificate.is_some() {
+                probe_points.push(
+                    variable_names
+                        .iter()
+                        .map(|name| (name.clone(), BigRational::one()))
+                        .collect(),
+                );
+                probe_points.push(
+                    variable_names
+                        .iter()
+                        .enumerate()
+                        .map(|(index, name)| {
+                            (
+                                name.clone(),
+                                BigRational::from_integer(BigInt::from(index as i64 + 1)),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            for trajectory in trajectories.iter().skip(1) {
+                for state in trajectory {
+                    if let Some(point) = map_state_to_point(state) {
+                        probe_points.push(point);
+                    }
+                }
+            }
+            let mut probe_failures = 0usize;
+            let mut probes = 0usize;
+            for point in probe_points {
+                if certificate.is_some() && !point_satisfies_conditions(&conditions, &point) {
+                    continue;
+                }
+                let Some(value) = crate::support::eval_at(&quantity, &point) else {
+                    continue;
+                };
+                let next_point: Option<BTreeMap<String, BigRational>> = variable_names
+                    .iter()
+                    .map(|name| {
+                        crate::support::eval_at(&transition_map[name], &point)
+                            .map(|entry| (name.clone(), entry))
+                    })
+                    .collect();
+                let Some(next_point) = next_point else {
+                    continue;
+                };
+                let Some(next_value) = crate::support::eval_at(&quantity, &next_point) else {
+                    continue;
+                };
+                probes += 1;
+                let difference = next_value - value;
+                if difference.is_zero() || difference.is_positive() != increasing {
+                    probe_failures += 1;
+                    break;
+                }
+            }
+            if probe_failures > 0 {
+                continue;
+            }
+            let certified = certificate.is_some();
+            let certificate_kind = certificate
+                .as_ref()
+                .map(|(_, kind, _)| *kind)
+                .unwrap_or("sampled_only");
+            let globally_strict = certificate.as_ref().is_some_and(|(_, _, strict)| *strict);
+            let direction = if increasing {
+                "increasing"
+            } else {
+                "decreasing"
+            };
+            let canonical = canonical_expression(&quantity);
+            let status = if certified {
+                VerificationStatus::Candidate
+            } else {
+                VerificationStatus::Experimental
+            };
+            let mut holding = conditions.clone();
+            holding.push("step >= 0".to_owned());
+            holding.push(format!(
+                "sign certificate: {certificate_kind}{}",
+                if globally_strict {
+                    ""
+                } else {
+                    "; strictness checked on the sampled trajectory"
+                }
+            ));
+            let parameters = variable_names
+                .iter()
+                .map(|variable| format!("({variable} : Int)"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let relation = if increasing { ">" } else { "<" };
+            let lean = format!(
+                "theorem lyap_{degree}_{emitted} {parameters} : ({next_quantity}) {relation} ({quantity})"
+            );
+            collector.add(
+                &format!("Monotone/Lyapunov quantity (CANDIDATE, degree {degree}, {direction})"),
+                &quantity,
+                &format!("{canonical} is strictly {direction} under the step map"),
+                status,
+                if certified { 0.9 } else { 0.6 },
+                holding,
+                lean,
+                json_map([
+                    ("kind", json!("monotone_lyapunov")),
+                    ("direction", json!(direction)),
+                    ("degree", json!(degree)),
+                    ("certified", json!(certified)),
+                    ("certificate", json!(certificate_kind)),
+                    ("globally_strict", json!(globally_strict)),
+                    ("counterexample_probes_passed", json!(probes)),
+                    (
+                        "coefficients",
+                        json!(
+                            normalized
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                        ),
+                    ),
+                ]),
+            );
+            collector.evidence(
+                "monotone_lyapunov",
+                format!(
+                    "Quantity '{canonical}' is strictly {direction} on every sampled transition \
+                     ({transitions} steps); certificate={certificate_kind}, probes passed={probes}."
+                ),
+                Some(certified),
+                Some(transitions as u64),
+                None,
+                json_map([
+                    ("direction", json!(direction)),
+                    ("certificate", json!(certificate_kind)),
+                    ("probes", json!(probes)),
+                ]),
+            );
+            emitted += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Transition/recurrence invariants
 // ---------------------------------------------------------------------------
 
@@ -589,6 +1020,8 @@ fn discover_transition_invariants(
         .collect();
     let all_polynomial = delta_polys.iter().all(Option::is_some);
     let mut linear_null_vectors: Vec<Vec<BigRational>> = Vec::new();
+    let mut exact_linear_ansatz = false;
+    let mut ansatz_too_large = false;
     if all_polynomial {
         let polys: Vec<Poly> = delta_polys.into_iter().flatten().collect();
         let mut monomial_index: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
@@ -598,24 +1031,33 @@ fn discover_transition_invariants(
                 monomial_index.entry(exponents.to_vec()).or_insert(next);
             }
         }
-        if monomial_index.is_empty() {
-            // Identity transition: every coordinate is invariant.
-            for i in 0..var_names.len() {
-                let mut vector = vec![BigRational::zero(); var_names.len()];
-                vector[i] = BigRational::one();
-                linear_null_vectors.push(vector);
+        // The monomial-by-variable matrix can be enormous for wide systems;
+        // fall back to trajectory rows when it exceeds the budget.
+        if monomial_index.len().saturating_mul(var_names.len()) <= MAX_LINEAR_ANSATZ_ENTRIES {
+            exact_linear_ansatz = true;
+            if monomial_index.is_empty() {
+                // Identity transition: every coordinate is invariant.
+                for i in 0..var_names.len() {
+                    let mut vector = vec![BigRational::zero(); var_names.len()];
+                    vector[i] = BigRational::one();
+                    linear_null_vectors.push(vector);
+                }
+            } else {
+                let mut matrix =
+                    vec![vec![BigRational::zero(); var_names.len()]; monomial_index.len()];
+                for (column, poly) in polys.iter().enumerate() {
+                    for (exponents, coefficient) in poly.terms() {
+                        let row = monomial_index[exponents];
+                        matrix[row][column] = coefficient.clone();
+                    }
+                }
+                linear_null_vectors = linalg::nullspace(&matrix);
             }
         } else {
-            let mut matrix = vec![vec![BigRational::zero(); var_names.len()]; monomial_index.len()];
-            for (column, poly) in polys.iter().enumerate() {
-                for (exponents, coefficient) in poly.terms() {
-                    let row = monomial_index[exponents];
-                    matrix[row][column] = coefficient.clone();
-                }
-            }
-            linear_null_vectors = linalg::nullspace(&matrix);
+            ansatz_too_large = true;
         }
-    } else {
+    }
+    if !exact_linear_ansatz && !ansatz_too_large {
         let mut difference_rows: Vec<Vec<BigRational>> = Vec::new();
         for trajectory in &trajectories {
             for window in trajectory.windows(2) {
@@ -836,6 +1278,9 @@ fn discover_transition_invariants(
         }
     }
 
+    // 2b. Monotone / Lyapunov quantities (linear and quadratic).
+    detect_monotone_quantities(&var_names, &transition_map, &trajectories, &mut collector);
+
     // 3. Modular congruences.
     let moduli: Vec<i64> = match input.modulus {
         Some(modulus) => vec![i64::from(modulus)],
@@ -886,9 +1331,11 @@ fn discover_transition_invariants(
                         if integer_difference_rows.iter().all(|row| {
                             row.iter()
                                 .zip(&padded)
-                                .map(|(entry, coefficient)| entry * (*coefficient as i64))
-                                .sum::<i64>()
-                                .rem_euclid(modulus)
+                                .map(|(entry, coefficient)| {
+                                    i128::from(*entry) * (*coefficient as i128)
+                                })
+                                .sum::<i128>()
+                                .rem_euclid(i128::from(modulus))
                                 == 0
                         }) {
                             found.push(padded.iter().map(|&value| value as i64).collect());
@@ -1002,6 +1449,12 @@ fn discover_transition_invariants(
     let candidates = collector.candidates;
     let evidence = collector.evidence;
     let mut explanations = Vec::new();
+    if ansatz_too_large {
+        explanations.push(format!(
+            "Exact linear-invariant ansatz skipped: the monomial x variable matrix exceeds \
+             {MAX_LINEAR_ANSATZ_ENTRIES} entries."
+        ));
+    }
     if !candidates.is_empty() {
         explanations.push(format!(
             "Discovered {} invariant candidate(s) over {} state variable(s).",
@@ -1351,7 +1804,8 @@ fn discover_graph_invariants(
         None,
     );
     let mut algebraic_connectivity: Option<f64> = None;
-    if n >= 2 {
+    let spectral_bounded = n <= MAX_SPECTRAL_GRAPH_NODES;
+    if n >= 2 && spectral_bounded {
         let laplacian = graph.laplacian_matrix();
         let eigenvalues = linalg::jacobi_eigenvalues(&laplacian);
         if eigenvalues.len() == n {
@@ -1402,6 +1856,7 @@ fn discover_graph_invariants(
             ("components", json!(components)),
             ("bipartite", json!(bipartite)),
             ("algebraic_connectivity", json!(algebraic_connectivity)),
+            ("spectral_analysis_skipped", json!(!spectral_bounded)),
         ]),
     }];
     let explanations = vec![format!(
@@ -1719,6 +2174,144 @@ mod tests {
             candidate.metadata["kind"] == json!("modular_congruence")
                 && candidate.metadata["modulus"] == json!(2)
         }));
+    }
+
+    #[test]
+    fn monotone_lyapunov_quantities_are_detected() {
+        // Contraction: x -> x/2, y -> y/2. V = x^2 + y^2 strictly decreases.
+        let result = discover_invariants(&transition_input(
+            &[("x", "x/2"), ("y", "y/2")],
+            &[("x", 2), ("y", -3)],
+        ))
+        .unwrap();
+        let monotone: Vec<_> = result
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.metadata["kind"] == json!("monotone_lyapunov"))
+            .collect();
+        assert!(!monotone.is_empty());
+        assert!(
+            monotone.iter().any(
+                |candidate| candidate.metadata["direction"] == json!("decreasing")
+                    && candidate.metadata["certified"] == json!(true)
+            ),
+            "{monotone:?}"
+        );
+        assert!(monotone.iter().all(|candidate| matches!(
+            candidate.verification_status,
+            VerificationStatus::Candidate | VerificationStatus::Experimental
+        )));
+
+        // x -> 2x + 1: x is strictly increasing on the non-negative orthant,
+        // which must be recorded as an explicit holding condition.
+        let result =
+            discover_invariants(&transition_input(&[("x", "2*x + 1")], &[("x", 1)])).unwrap();
+        let monotone: Vec<_> = result
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.metadata["kind"] == json!("monotone_lyapunov"))
+            .collect();
+        assert!(
+            monotone.iter().any(|candidate| {
+                candidate.metadata["direction"] == json!("increasing")
+                    && candidate.metadata["certified"] == json!(true)
+                    && candidate
+                        .holding_conditions
+                        .iter()
+                        .any(|condition| condition == "x >= 0")
+            }),
+            "{monotone:?}"
+        );
+
+        // Rotation: x^2 + y^2 is invariant, so no strictly monotone
+        // linear/quadratic quantity should be reported.
+        let result = discover_invariants(&transition_input(
+            &[("x", "y"), ("y", "-x")],
+            &[("x", 1), ("y", 0)],
+        ))
+        .unwrap();
+        assert!(
+            result
+                .candidates
+                .iter()
+                .all(|candidate| candidate.metadata["kind"] != json!("monotone_lyapunov")),
+            "{:?}",
+            result.candidates
+        );
+    }
+
+    #[test]
+    fn large_graphs_skip_spectral_work() {
+        let edges: Vec<(usize, usize)> = (1..130).map(|node| (0, node)).collect();
+        let result = discover_invariants(&DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Graph,
+            edges: Some(edges),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(result.metadata["num_nodes"], json!(130));
+        assert_eq!(
+            result.evidence[0].data["spectral_analysis_skipped"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn monotone_lyapunov_quantities_of_a_recurrence() {
+        let result = discover_invariants(&DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Recurrence,
+            expression: Some("a(n+1) = a(n)/2".to_owned()),
+            initial_state: JsonMap::from([("a_0".to_owned(), json!(4))]),
+            ..Default::default()
+        })
+        .unwrap();
+        let monotone: Vec<_> = result
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.metadata["kind"] == json!("monotone_lyapunov"))
+            .collect();
+        assert!(
+            monotone
+                .iter()
+                .any(|candidate| candidate.metadata["direction"] == json!("decreasing")),
+            "{monotone:?}"
+        );
+        assert!(monotone.iter().all(|candidate| {
+            matches!(
+                candidate.verification_status,
+                VerificationStatus::Candidate | VerificationStatus::Experimental
+            )
+        }));
+    }
+
+    #[test]
+    fn wide_systems_skip_the_exact_linear_ansatz() {
+        let width = 96usize;
+        let names: Vec<String> = (0..width).map(|index| format!("x{index}")).collect();
+        let total = names.join(" + ");
+        let transitions: BTreeMap<String, String> = names
+            .iter()
+            .map(|name| (name.clone(), format!("{name} * ({total})")))
+            .collect();
+        let result = discover_invariants(&DiscoverInvariantsInput {
+            system_type: InvariantSystemType::Transition,
+            transitions,
+            initial_state: BTreeMap::new(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            result.metadata["state_variables"].as_array().map(Vec::len),
+            Some(width)
+        );
+        assert!(
+            result
+                .mathematical_explanations
+                .iter()
+                .any(|text| text.contains("Exact linear-invariant ansatz skipped")),
+            "{:?}",
+            result.mathematical_explanations
+        );
     }
 
     #[test]

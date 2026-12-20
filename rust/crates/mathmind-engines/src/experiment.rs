@@ -132,10 +132,15 @@ impl ParameterSpec {
                 let count = usize::try_from(span.min(cap as u64)).unwrap_or(cap);
                 let values: Vec<BigRational> = (0..count)
                     .map(|index| {
-                        let value = i128::from(*min) + index as i128 * step;
-                        BigRational::from_integer(BigInt::from(
-                            i64::try_from(value).unwrap_or(i64::MAX),
-                        ))
+                        let value =
+                            i128::from(*min).saturating_add((index as i128).saturating_mul(step));
+                        BigRational::from_integer(BigInt::from(i64::try_from(value).unwrap_or(
+                            if value.is_negative() {
+                                i64::MIN
+                            } else {
+                                i64::MAX
+                            },
+                        )))
                     })
                     .collect();
                 (
@@ -208,7 +213,10 @@ pub struct ExperimentConfig {
     pub expression: String,
     /// Parameter specifications (empty means inferred defaults).
     pub parameters: BTreeMap<String, ParameterSpec>,
-    /// Optional predicate expression; truth means a non-zero exact value.
+    /// Optional predicate: a relational comparison (`=`, `==`, `!=`, `<`,
+    /// `<=`, `>`, `>=`) between two exact expressions, or a bare expression
+    /// whose truth means a non-zero exact value. The special symbol `result`
+    /// is bound to the evaluated target value.
     pub predicate: Option<String>,
     /// Trial count for randomized/swept modes.
     pub trials: usize,
@@ -758,13 +766,167 @@ pub fn experiment_fingerprint(config: &ExperimentConfig) -> String {
     )
 }
 
+/// Relational operator supported inside an experiment predicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PredicateOp {
+    /// `=` / `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+}
+
+impl PredicateOp {
+    fn apply(self, lhs: &BigRational, rhs: &BigRational) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::Le => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::Ge => lhs >= rhs,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+}
+
+/// Parsed experiment predicate.
+///
+/// A bare expression `p` is normalized to `p != 0`, matching the historical
+/// "truth means a non-zero exact value" contract. Relational predicates
+/// compare two exact expressions and support the same operators as the
+/// Python engine: `=`, `==`, `!=`, `<`, `<=`, `>`, `>=`.
+#[derive(Clone, Debug)]
+struct Predicate {
+    lhs: Expr,
+    rhs: Expr,
+    op: PredicateOp,
+}
+
+impl Predicate {
+    /// Parse a predicate string.
+    ///
+    /// Only a single top-level relational operator is accepted; nested
+    /// comparisons (for example `0 < n < 5`) are rejected as ambiguous.
+    fn parse(text: &str) -> Result<Self, MathMindError> {
+        let (lhs_text, op, rhs_text) = split_relational(text)?;
+        let lhs: Expr = lhs_text.trim().parse()?;
+        let (rhs, op) = match rhs_text {
+            Some(rhs_text) => (rhs_text.trim().parse()?, op),
+            // A bare expression keeps its historical truthiness: non-zero.
+            None => (Expr::int(0), PredicateOp::Ne),
+        };
+        Ok(Self { lhs, rhs, op })
+    }
+
+    /// Free symbols that must be sampled as parameters.
+    ///
+    /// `result` is excluded: it is bound from the evaluated target, exactly
+    /// like the Python engine's `pred_row["result"]`.
+    fn parameter_symbols(&self) -> BTreeSet<String> {
+        let mut symbols = expr_symbols(&self.lhs);
+        symbols.extend(expr_symbols(&self.rhs));
+        symbols.remove("result");
+        symbols
+    }
+
+    /// Evaluate the comparison at one exact point; `None` when a side is
+    /// undefined (division by zero, unbound symbol, ...).
+    fn evaluate(&self, bindings: &BTreeMap<String, BigRational>) -> Option<bool> {
+        let lhs = eval_at(&self.lhs, bindings)?;
+        let rhs = eval_at(&self.rhs, bindings)?;
+        Some(self.op.apply(&lhs, &rhs))
+    }
+}
+
+/// Split `text` on its single top-level relational operator.
+///
+/// Returns `(lhs, op, Some(rhs))` when a comparison is present and
+/// `(text, Ne, None)` for a bare expression.
+fn split_relational(text: &str) -> Result<(&str, PredicateOp, Option<&str>), MathMindError> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut depth = 0i64;
+    let mut found: Option<(usize, usize, PredicateOp)> = None;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '<' | '>' | '=' | '!' if depth == 0 => {
+                let next = chars.get(index + 1).copied();
+                let (op, width) = match (ch, next) {
+                    ('<', Some('=')) => (PredicateOp::Le, 2),
+                    ('>', Some('=')) => (PredicateOp::Ge, 2),
+                    ('!', Some('=')) => (PredicateOp::Ne, 2),
+                    ('=', Some('=')) => (PredicateOp::Eq, 2),
+                    ('<', _) => (PredicateOp::Lt, 1),
+                    ('>', _) => (PredicateOp::Gt, 1),
+                    ('=', _) => (PredicateOp::Eq, 1),
+                    // A bare '!' is postfix factorial, not a comparison.
+                    _ => {
+                        index += 1;
+                        continue;
+                    }
+                };
+                if found.is_some() {
+                    return Err(MathMindError::unsupported_notation_at(
+                        "Predicate contains more than one relational operator",
+                        Some(op.as_str().to_owned()),
+                        Some(index),
+                    ));
+                }
+                found = Some((index, width, op));
+                index += width;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    let Some((start, width, op)) = found else {
+        return Ok((text, PredicateOp::Ne, None));
+    };
+    let byte = |position: usize| {
+        text.chars()
+            .take(position)
+            .map(char::len_utf8)
+            .sum::<usize>()
+    };
+    let lhs = &text[..byte(start)];
+    let rhs = &text[byte(start + width)..];
+    if lhs.trim().is_empty() || rhs.trim().is_empty() {
+        return Err(MathMindError::unsupported_notation(
+            "Relational predicate requires an expression on both sides",
+        ));
+    }
+    Ok((lhs, op, Some(rhs)))
+}
+
 fn infer_default_parameters(
     target: &Expr,
-    predicate: Option<&Expr>,
+    predicate: Option<&Predicate>,
 ) -> BTreeMap<String, ParameterSpec> {
     let mut symbols: BTreeSet<String> = expr_symbols(target);
     if let Some(predicate) = predicate {
-        symbols.extend(expr_symbols(predicate));
+        symbols.extend(predicate.parameter_symbols());
     }
     symbols
         .into_iter()
@@ -912,7 +1074,7 @@ fn build_bindings(
 
 fn evaluate_bindings(
     target: &Expr,
-    predicate: Option<&Expr>,
+    predicate: Option<&Predicate>,
     bindings: &[BTreeMap<String, BigRational>],
 ) -> Vec<ExperimentRecord> {
     bindings
@@ -921,9 +1083,12 @@ fn evaluate_bindings(
         .map(|(index, parameters)| {
             let outcome = match eval_at(target, parameters) {
                 Some(value) => {
-                    let predicate_result = predicate.and_then(|predicate| {
-                        eval_at(predicate, parameters).map(|result| !result.is_zero())
-                    });
+                    let mut point = parameters.clone();
+                    // The Python engine exposes the evaluated target as
+                    // `result` to the predicate; an explicit binding wins.
+                    point.entry("result".to_owned()).or_insert(value.clone());
+                    let predicate_result =
+                        predicate.and_then(|predicate| predicate.evaluate(&point));
                     EvaluationOutcome::Value {
                         value,
                         predicate: predicate_result,
@@ -951,10 +1116,13 @@ fn exact_mean(values: &[BigRational]) -> Option<BigRational> {
 
 fn approximate_std(values: &[BigRational], mean: &BigRational) -> Option<f64> {
     let mean = mean.to_f64()?;
-    let count = values.len() as f64;
-    let variance: f64 = values
+    let converted: Vec<f64> = values.iter().filter_map(ToPrimitive::to_f64).collect();
+    if converted.is_empty() {
+        return None;
+    }
+    let count = converted.len() as f64;
+    let variance: f64 = converted
         .iter()
-        .filter_map(ToPrimitive::to_f64)
         .map(|value| (value - mean).powi(2))
         .sum::<f64>()
         / count;
@@ -1274,9 +1442,9 @@ pub fn run_experiment(config: &ExperimentConfig) -> Result<ExperimentResult, Mat
         Some(rhs) => Expr::binary(BinaryOp::Sub, lhs, rhs.clone()),
         None => lhs,
     };
-    let predicate: Option<Expr> = match &config.predicate {
-        Some(text) => Some(text.parse()?),
-        None => None,
+    let predicate: Option<Predicate> = match config.predicate.as_deref() {
+        Some(text) if !text.trim().is_empty() => Some(Predicate::parse(text)?),
+        _ => None,
     };
 
     let budget = config.max_iterations.max(1);
@@ -1476,6 +1644,16 @@ mod tests {
         }
         .expand(10);
         assert!(values.is_empty());
+
+        // Extreme endpoints and steps must not overflow.
+        let (values, _) = ParameterSpec::IntegerRange {
+            min: i64::MIN,
+            max: i64::MAX,
+            step: u64::MAX,
+        }
+        .expand(5);
+        assert!(!values.is_empty());
+        assert!(values.len() <= 5);
     }
 
     #[test]
@@ -1719,6 +1897,73 @@ mod tests {
         assert_eq!(
             result.finding("predicate_conjecture").unwrap().status,
             ExperimentalStatus::Experimental
+        );
+    }
+
+    #[test]
+    fn relational_predicates_match_the_python_engine() {
+        let exhaustive = || {
+            ExperimentConfig::new(ExperimentType::BoundedExhaustive, "n*(n + 1)/2").with_parameter(
+                "n",
+                ParameterSpec::IntegerRange {
+                    min: 1,
+                    max: 10,
+                    step: 1,
+                },
+            )
+        };
+
+        // `==` compares against the evaluated target exposed as `result`,
+        // exactly like the Python engine's predicate bindings.
+        let result =
+            run_experiment(&exhaustive().with_predicate("result == n * (n + 1) / 2")).unwrap();
+        assert_eq!(result.summary.predicate_pass_count, Some(10));
+        assert_eq!(result.summary.predicate_fail_count, Some(0));
+
+        // Every relational operator accepted by the Python engine parses and
+        // evaluates; n ranges over 1..=10.
+        for (predicate, passes) in [
+            ("n = 3", 1),
+            ("n == 3", 1),
+            ("n != 3", 9),
+            ("n < 3", 2),
+            ("n <= 3", 3),
+            ("n > 8", 2),
+            ("n >= 8", 3),
+        ] {
+            let result = run_experiment(&exhaustive().with_predicate(predicate)).unwrap();
+            assert_eq!(
+                result.summary.predicate_pass_count,
+                Some(passes),
+                "predicate {predicate:?}"
+            );
+            assert_eq!(
+                result.summary.predicate_fail_count,
+                Some(10 - passes),
+                "predicate {predicate:?}"
+            );
+        }
+
+        // A bare expression keeps its historical non-zero truthiness.
+        let result = run_experiment(&exhaustive().with_predicate("n - 3")).unwrap();
+        assert_eq!(result.summary.predicate_pass_count, Some(9));
+
+        // `result` is bound from the target and is never inferred as a
+        // parameter (which would multiply the grid by its range).
+        let inferred = run_experiment(
+            &ExperimentConfig::new(ExperimentType::SymbolicSweep, "n + 1")
+                .with_predicate("result > 0"),
+        )
+        .unwrap();
+        // Only `n` is a parameter (10 values); `result` is bound from the
+        // target, so the grid is not multiplied by its range.
+        assert_eq!(inferred.records.len(), 10);
+        assert_eq!(inferred.summary.predicate_pass_count, Some(10));
+
+        // Chained comparisons stay rejected instead of silently picking one.
+        assert!(
+            run_experiment(&exhaustive().with_predicate("0 < n < 5")).is_err(),
+            "chained comparisons must be rejected as ambiguous"
         );
     }
 

@@ -295,6 +295,9 @@ pub enum ConcreteObject {
 
 /// Largest modulus materialized as an explicit table.
 pub const MAX_TABLE_MODULUS: u32 = 512;
+/// Largest matrix set for which the exact multiplication table is built
+/// (the table has quadratic size in the number of matrices).
+pub const MAX_MATRIX_SET_ELEMENTS: usize = 128;
 
 /// Zero-pad every row to the widest row so the result is rectangular.
 fn rectangularize_matrix(matrix: Matrix) -> Matrix {
@@ -1410,6 +1413,21 @@ fn classify_graph(graph: &Graph) -> (Vec<StructureClassification>, Vec<String>) 
 }
 
 fn classify_matrix_set(matrices: &[Matrix]) -> Vec<StructureClassification> {
+    if matrices.len() > MAX_MATRIX_SET_ELEMENTS {
+        return vec![classification(
+            AbstractStructure::Magma,
+            vec![AxiomCheck {
+                axiom: "bounded_element_count".to_owned(),
+                satisfied: false,
+                detail: format!(
+                    "Matrix set has {} elements; the exact multiplication table is bounded to \
+                     {MAX_MATRIX_SET_ELEMENTS}.",
+                    matrices.len()
+                ),
+                witness: Some(json!({"element_count": matrices.len()})),
+            }],
+        )];
+    }
     let labels: Vec<String> = (0..matrices.len())
         .map(|index| format!("M{index}"))
         .collect();
@@ -1484,11 +1502,18 @@ fn classify_vector_space(
             let integer_entries = vectors.iter().flatten().all(|value| value.is_integer());
             let modulus_big = BigInt::from(prime);
             let reduce = |value: &BigRational| -> BigRational {
-                let residue = ((value.to_integer() % &modulus_big) + &modulus_big) % &modulus_big;
+                if prime == 0 {
+                    return value.clone();
+                }
+                let integer = value.to_integer();
+                let residue = ((integer % &modulus_big) + &modulus_big) % &modulus_big;
                 BigRational::from_integer(residue)
             };
+            // Enumerating every scalar is only feasible for small moduli.
+            let scalar_enumeration_bounded = prime <= MAX_TABLE_MODULUS;
             let scalar_closure = prime_field
                 && integer_entries
+                && scalar_enumeration_bounded
                 && (0..prime).all(|scalar| {
                     let scalar = BigRational::from_integer(BigInt::from(scalar));
                     vectors.iter().all(|vector| {
@@ -1499,16 +1524,18 @@ fn classify_vector_space(
                         contains(&scaled)
                     })
                 });
-            let modular_additive = vectors.iter().all(|left| {
-                vectors.iter().all(|right| {
-                    let sum: Vec<BigRational> = left
-                        .iter()
-                        .zip(right)
-                        .map(|(a, b)| reduce(&(a + b)))
-                        .collect();
-                    contains(&sum)
-                })
-            });
+            let modular_additive = prime >= 2
+                && integer_entries
+                && vectors.iter().all(|left| {
+                    vectors.iter().all(|right| {
+                        let sum: Vec<BigRational> = left
+                            .iter()
+                            .zip(right)
+                            .map(|(a, b)| reduce(&(a + b)))
+                            .collect();
+                        contains(&sum)
+                    })
+                });
             checks.push(AxiomCheck {
                 axiom: "prime_scalar_field".to_owned(),
                 satisfied: prime_field,
@@ -1532,14 +1559,31 @@ fn classify_vector_space(
             checks.push(AxiomCheck {
                 axiom: "additive_closure".to_owned(),
                 satisfied: modular_additive,
-                detail: "Closed under modular addition.".to_owned(),
+                detail: if modular_additive {
+                    "Closed under modular addition.".to_owned()
+                } else {
+                    "Modular addition closure failed (or entries are not integers).".to_owned()
+                },
                 witness: None,
             });
             checks.push(AxiomCheck {
                 axiom: "scalar_closure".to_owned(),
                 satisfied: scalar_closure,
-                detail: "Closed under every field scalar.".to_owned(),
-                witness: None,
+                detail: if scalar_closure {
+                    "Closed under every field scalar.".to_owned()
+                } else if !scalar_enumeration_bounded {
+                    format!(
+                        "Scalar closure not enumerated: GF({prime}) exceeds the table bound \
+                         {MAX_TABLE_MODULUS}."
+                    )
+                } else {
+                    "Not closed under every field scalar.".to_owned()
+                },
+                witness: if scalar_closure {
+                    None
+                } else {
+                    Some(json!({"modulus": prime}))
+                },
             });
             checks.push(AxiomCheck {
                 axiom: "additive_identity".to_owned(),
@@ -1547,7 +1591,8 @@ fn classify_vector_space(
                 detail: "Zero vector is present.".to_owned(),
                 witness: None,
             });
-            let modular_inverses = integer_entries
+            let modular_inverses = prime_field
+                && integer_entries
                 && vectors.iter().all(|vector| {
                     let negative: Vec<BigRational> =
                         vector.iter().map(|value| reduce(&-value)).collect();
@@ -2106,13 +2151,13 @@ fn checked_instance_count(object: &ConcreteObject, axiom: &str) -> usize {
         ConcreteObject::CayleyTable { elements, .. } => elements.len(),
         ConcreteObject::TwoOperationTable { elements, .. } => elements.len(),
         ConcreteObject::ModArithmetic { modulus, .. } => *modulus as usize,
-        ConcreteObject::Relation { elements, .. } => elements.len() * elements.len(),
+        ConcreteObject::Relation { elements, .. } => elements.len().saturating_mul(elements.len()),
         ConcreteObject::DistanceMatrix(matrix) => {
             let n = matrix.len();
             if axiom == "triangle_inequality" {
-                n * n * n
+                n.saturating_mul(n).saturating_mul(n)
             } else {
-                n * n
+                n.saturating_mul(n)
             }
         }
         ConcreteObject::Graph(graph) => graph.node_count().max(1),
@@ -2535,10 +2580,60 @@ mod tests {
     }
 
     #[test]
+    fn oversized_matrix_sets_are_capped() {
+        let matrices: Vec<Matrix> = (0..=MAX_MATRIX_SET_ELEMENTS)
+            .map(|_| rational_matrix(&[&[1]]))
+            .collect();
+        let outcome = classify_structure(&ConcreteObject::matrix_set(matrices));
+        assert_eq!(outcome.classifications.len(), 1);
+        assert!(!outcome.classifications[0].satisfied);
+        assert_eq!(
+            outcome.classifications[0].missing_axioms,
+            vec!["bounded_element_count".to_owned()]
+        );
+    }
+
+    #[test]
     fn modulus_bounds_are_enforced() {
         assert!(ConcreteObject::mod_arithmetic(0, true).is_err());
         assert!(ConcreteObject::mod_arithmetic(MAX_TABLE_MODULUS + 1, true).is_err());
         assert!(ConcreteObject::mod_arithmetic(4, true).is_ok());
+    }
+
+    #[test]
+    fn degenerate_moduli_in_vector_spaces_do_not_panic() {
+        // Modulus 0 has no modular arithmetic: classify conservatively.
+        let outcome = classify_structure(&ConcreteObject::vector_space(
+            vec![vec![BigRational::one()]],
+            Some(0),
+        ));
+        let classification = classification_of(&outcome, AbstractStructure::VectorSpace);
+        assert!(!classification.satisfied);
+        assert!(
+            classification
+                .axioms
+                .iter()
+                .any(|check| check.axiom == "prime_scalar_field" && !check.satisfied)
+        );
+
+        // A huge prime is not enumerated scalar-by-scalar.
+        let outcome = classify_structure(&ConcreteObject::vector_space(
+            vec![vec![BigRational::one()]],
+            Some(1_000_000_007),
+        ));
+        let classification = classification_of(&outcome, AbstractStructure::VectorSpace);
+        assert!(
+            classification
+                .axioms
+                .iter()
+                .any(|check| check.axiom == "scalar_closure" && !check.satisfied)
+        );
+        assert!(
+            classification
+                .axioms
+                .iter()
+                .any(|check| check.axiom == "prime_scalar_field" && check.satisfied)
+        );
     }
 
     #[test]

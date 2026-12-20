@@ -196,8 +196,10 @@ impl SeededRng {
         if high <= low {
             return low;
         }
-        let span = (high - low + 1) as u64;
-        low + (self.next_u64() % span) as i64
+        // i128 avoids overflow when the endpoints span the full i64 range.
+        let span = i128::from(high) - i128::from(low) + 1;
+        let offset = i128::from(self.next_u64()) % span;
+        (i128::from(low) + offset) as i64
     }
 
     /// Uniform exact rational with numerator in `[-bound, bound]` and
@@ -982,7 +984,7 @@ pub fn graph_invariants(graph: &Graph) -> GraphInvariants {
             graph.nodes().iter().all(|node| graph.degree(node) % 2 == 0)
         };
     let regular = degrees.windows(2).all(|pair| pair[0] == pair[1]);
-    let complete = order > 0 && size == order * order.saturating_sub(1) / 2;
+    let complete = order > 0 && size == order.saturating_mul(order.saturating_sub(1)) / 2;
     let triangle_count = count_triangles(graph);
     GraphInvariants {
         order,
@@ -1096,6 +1098,32 @@ pub fn boundary_graphs() -> Vec<(String, Graph)> {
             let mut graph = Graph::new(false);
             graph.add_unweighted_edge("a", "b");
             graph.add_unweighted_edge("c", "d");
+            graph
+        }),
+        ("edgeless_E3".to_owned(), {
+            let mut graph = Graph::new(false);
+            for index in 0..3 {
+                graph.add_node(index.to_string());
+            }
+            graph
+        }),
+        ("edgeless_E4".to_owned(), {
+            let mut graph = Graph::new(false);
+            for index in 0..4 {
+                graph.add_node(index.to_string());
+            }
+            graph
+        }),
+        ("disjoint_K3_K3".to_owned(), {
+            let mut graph = Graph::new(false);
+            for start in [0, 3] {
+                for offset in 0..3 {
+                    graph.add_unweighted_edge(
+                        (start + offset).to_string(),
+                        (start + (offset + 1) % 3).to_string(),
+                    );
+                }
+            }
             graph
         }),
         ("path_P3".to_owned(), path_graph(3)),
@@ -1710,6 +1738,52 @@ pub fn boundary_matrices_2x2() -> Vec<(String, Matrix)> {
     ]
 }
 
+/// Boundary and degenerate `3x3` matrices used by the matrix search.
+pub fn boundary_matrices_3x3() -> Vec<(String, Matrix)> {
+    let zeros = small_matrix(&[&[0, 0, 0], &[0, 0, 0], &[0, 0, 0]]);
+    let identity = small_matrix(&[&[1, 0, 0], &[0, 1, 0], &[0, 0, 1]]);
+    vec![
+        ("zero_3x3".to_owned(), zeros),
+        ("identity_3x3".to_owned(), identity),
+        (
+            "rank1_3x3".to_owned(),
+            small_matrix(&[&[1, 1, 1], &[2, 2, 2], &[3, 3, 3]]),
+        ),
+        (
+            "all_ones_3x3".to_owned(),
+            small_matrix(&[&[1, 1, 1], &[1, 1, 1], &[1, 1, 1]]),
+        ),
+        (
+            "nilpotent_J3".to_owned(),
+            small_matrix(&[&[0, 1, 0], &[0, 0, 1], &[0, 0, 0]]),
+        ),
+        (
+            "nilpotent_J3_transpose".to_owned(),
+            small_matrix(&[&[0, 0, 0], &[1, 0, 0], &[0, 1, 0]]),
+        ),
+        (
+            "projection_diag_110".to_owned(),
+            small_matrix(&[&[1, 0, 0], &[0, 1, 0], &[0, 0, 0]]),
+        ),
+        (
+            "singular_diag_100".to_owned(),
+            small_matrix(&[&[1, 0, 0], &[0, 0, 0], &[0, 0, 0]]),
+        ),
+        (
+            "permutation_cycle3".to_owned(),
+            small_matrix(&[&[0, 1, 0], &[0, 0, 1], &[1, 0, 0]]),
+        ),
+        (
+            "shear_3x3".to_owned(),
+            small_matrix(&[&[1, 1, 0], &[0, 1, 1], &[0, 0, 1]]),
+        ),
+        (
+            "hyperbolic_diag_1_neg1_0".to_owned(),
+            small_matrix(&[&[1, 0, 0], &[0, -1, 0], &[0, 0, 0]]),
+        ),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // Witnesses and instance evaluation
 // ---------------------------------------------------------------------------
@@ -1775,7 +1849,11 @@ impl WitnessPayload {
             Self::Graph(graph) => MinimalityKey {
                 primary: BigRational::from_integer(BigInt::from(graph.node_count())),
                 secondary: BigRational::from_integer(BigInt::from(graph.edge_count())),
-                tertiary: BigRational::zero(),
+                tertiary: graph
+                    .edges()
+                    .into_iter()
+                    .map(|(_, _, weight)| weight.abs())
+                    .sum(),
             },
             Self::Matrices(matrices) => {
                 let dimension = matrices.values().next().map_or(0, linalg::rows);
@@ -2257,9 +2335,11 @@ fn matrix_search(state: &mut AttackState, bounds: &SearchBounds) {
         state.variables.push("A".to_owned());
     }
     state.strategies.push("boundary_degenerate".to_owned());
-    let boundary = boundary_matrices_2x2();
+    let boundary_2x2 = boundary_matrices_2x2();
     if state.variables.len() == 1 {
         let variable = state.variables[0].clone();
+        let mut boundary = boundary_2x2.clone();
+        boundary.extend(boundary_matrices_3x3());
         for (_, matrix) in &boundary {
             state.probe(
                 WitnessPayload::Matrices(BTreeMap::from([(variable.clone(), matrix.clone())])),
@@ -2268,8 +2348,8 @@ fn matrix_search(state: &mut AttackState, bounds: &SearchBounds) {
         }
     } else {
         let mut count = 0;
-        'pairs: for (_, first) in &boundary {
-            for (_, second) in &boundary {
+        'pairs: for (_, first) in &boundary_2x2 {
+            for (_, second) in &boundary_2x2 {
                 if count >= 200 {
                     break 'pairs;
                 }
@@ -2372,7 +2452,20 @@ fn shrink_candidates(value: &BigRational) -> Vec<BigRational> {
             ));
             step = step.saturating_mul(2);
         }
+        // The opposite sign often unlocks a further shrink (e.g. -5 -> 1).
+        for step in 1..=bound.min(4) {
+            out.push(BigRational::from_integer(
+                BigInt::from(-sign) * BigInt::from(step),
+            ));
+        }
     } else {
+        // Integers always dominate fractions in the minimality order.
+        let truncated = value.to_integer();
+        out.push(BigRational::from_integer(truncated.clone()));
+        if !truncated.is_zero() {
+            out.push(BigRational::from_integer(truncated.clone() - BigInt::one()));
+            out.push(BigRational::from_integer(truncated + BigInt::one()));
+        }
         let mut halvings = Vec::new();
         let mut current = value.clone();
         let two = BigRational::from_integer(BigInt::from(2));
@@ -2414,6 +2507,54 @@ fn graph_without_node(graph: &Graph, removed: &str) -> Graph {
     }
     for (u, v, weight) in graph.edges() {
         if u == removed || v == removed {
+            continue;
+        }
+        result.add_edge(u, v, weight);
+    }
+    result
+}
+
+fn graph_with_edge_weight(graph: &Graph, edge: &(String, String), weight: BigRational) -> Graph {
+    let mut result = Graph::new(graph.is_directed());
+    for node in graph.nodes() {
+        result.add_node(node);
+    }
+    for (u, v, existing) in graph.edges() {
+        let new_weight = if (&u, &v) == (&edge.0, &edge.1) {
+            weight.clone()
+        } else {
+            existing
+        };
+        result.add_edge(u, v, new_weight);
+    }
+    result
+}
+
+/// Contract `edge = (u, v)` by merging `v` into `u` (simple-graph semantics:
+/// parallel edges collapse, the contracted edge disappears, and newly created
+/// self-loops are dropped).
+fn graph_with_contracted_edge(graph: &Graph, edge: &(String, String)) -> Graph {
+    let (keep, remove) = (&edge.0, &edge.1);
+    if keep == remove {
+        return graph.clone();
+    }
+    let mut result = Graph::new(graph.is_directed());
+    for node in graph.nodes() {
+        if &node != remove {
+            result.add_node(node);
+        }
+    }
+    for (u, v, weight) in graph.edges() {
+        if (&u, &v) == (keep, remove) || (&u, &v) == (remove, keep) {
+            continue;
+        }
+        let was_loop = u == v;
+        let u = if &u == remove { keep.clone() } else { u };
+        let v = if &v == remove { keep.clone() } else { v };
+        if u == v && !was_loop {
+            continue;
+        }
+        if result.has_edge(&u, &v) {
             continue;
         }
         result.add_edge(u, v, weight);
@@ -2495,27 +2636,109 @@ impl AttackState {
         {
             return witness.clone();
         }
+        let mut evaluations = 0usize;
         let mut changed = true;
-        while changed {
+        while changed && evaluations < 400 {
             changed = false;
-            for (u, v, _) in current.edges() {
-                let trial = graph_without_edge(&current, &(u, v));
+            let current_key = WitnessPayload::Graph(current.clone()).minimality_key();
+            // 1. Remove a node (largest effect on the primary order key).
+            for node in current.nodes() {
+                if evaluations >= 400 {
+                    break;
+                }
+                let trial = graph_without_node(&current, &node);
+                if WitnessPayload::Graph(trial.clone()).minimality_key() >= current_key {
+                    continue;
+                }
+                evaluations += 1;
                 if self
                     .violation(&WitnessPayload::Graph(trial.clone()))
                     .is_some()
                 {
                     current = trial;
                     changed = true;
+                    break;
                 }
             }
-            for node in current.nodes() {
-                let trial = graph_without_node(&current, &node);
+            if changed {
+                continue;
+            }
+            // 2. Contract an edge (also reduces the order).
+            for (u, v, _) in current.edges() {
+                if u == v || evaluations >= 400 {
+                    continue;
+                }
+                let trial = graph_with_contracted_edge(&current, &(u.clone(), v.clone()));
+                if WitnessPayload::Graph(trial.clone()).minimality_key() >= current_key {
+                    continue;
+                }
+                evaluations += 1;
                 if self
                     .violation(&WitnessPayload::Graph(trial.clone()))
                     .is_some()
                 {
                     current = trial;
                     changed = true;
+                    break;
+                }
+            }
+            if changed {
+                continue;
+            }
+            // 3. Remove an edge.
+            for (u, v, _) in current.edges() {
+                if evaluations >= 400 {
+                    break;
+                }
+                let trial = graph_without_edge(&current, &(u, v));
+                if WitnessPayload::Graph(trial.clone()).minimality_key() >= current_key {
+                    continue;
+                }
+                evaluations += 1;
+                if self
+                    .violation(&WitnessPayload::Graph(trial.clone()))
+                    .is_some()
+                {
+                    current = trial;
+                    changed = true;
+                    break;
+                }
+            }
+            if changed {
+                continue;
+            }
+            // 4. Shrink an edge weight.
+            for (u, v, weight) in current.edges() {
+                if evaluations >= 400 {
+                    break;
+                }
+                let mut candidates = Vec::new();
+                if weight.abs() > BigRational::one() {
+                    candidates.push(BigRational::one());
+                    candidates.push(-BigRational::one());
+                }
+                let halved = &weight / BigRational::from_integer(BigInt::from(2));
+                if halved.abs() < weight.abs() {
+                    candidates.push(halved);
+                }
+                for candidate in candidates {
+                    let trial =
+                        graph_with_edge_weight(&current, &(u.clone(), v.clone()), candidate);
+                    if WitnessPayload::Graph(trial.clone()).minimality_key() >= current_key {
+                        continue;
+                    }
+                    evaluations += 1;
+                    if self
+                        .violation(&WitnessPayload::Graph(trial.clone()))
+                        .is_some()
+                    {
+                        current = trial;
+                        changed = true;
+                        break;
+                    }
+                }
+                if changed {
+                    break;
                 }
             }
         }
@@ -2536,54 +2759,154 @@ impl AttackState {
         }
         let mut evaluations = 0usize;
         let mut changed = true;
-        'rounds: while changed && evaluations < 250 {
+        while changed && evaluations < 300 {
             changed = false;
-            for variable in matrices.keys().cloned().collect::<Vec<_>>() {
-                let matrix = current[&variable].clone();
+            let current_key = WitnessPayload::Matrices(current.clone()).minimality_key();
+            let variables: Vec<String> = current.keys().cloned().collect();
+            // 1. Entry-wise zeroing/shrinking.
+            'entries: for variable in &variables {
+                let matrix = current[variable].clone();
                 for row in 0..matrix.len() {
                     for column in 0..matrix[row].len() {
-                        for candidate_value in shrink_candidates(&matrix[row][column]) {
-                            if evaluations >= 250 {
-                                break 'rounds;
+                        for candidate in shrink_candidates(&matrix[row][column]) {
+                            if evaluations >= 300 {
+                                break 'entries;
                             }
-                            evaluations += 1;
                             let mut trial_matrix = matrix.clone();
-                            trial_matrix[row][column] = candidate_value;
+                            trial_matrix[row][column] = candidate;
                             let mut trial = current.clone();
                             trial.insert(variable.clone(), trial_matrix);
+                            if WitnessPayload::Matrices(trial.clone()).minimality_key()
+                                >= current_key
+                            {
+                                continue;
+                            }
+                            evaluations += 1;
                             if self
                                 .violation(&WitnessPayload::Matrices(trial.clone()))
                                 .is_some()
                             {
                                 current = trial;
                                 changed = true;
-                                break;
+                                break 'entries;
                             }
                         }
                     }
                 }
             }
-        }
-        let dimension = current.values().next().map_or(0, linalg::rows);
-        if dimension > 2
-            && current.values().all(|matrix| {
-                linalg::rows(matrix) == dimension && linalg::cols(matrix) == dimension
-            })
-        {
-            let reduced: BTreeMap<String, Matrix> = current
-                .iter()
-                .map(|(name, matrix)| {
-                    (
-                        name.clone(),
-                        matrix[..2].iter().map(|row| row[..2].to_vec()).collect(),
-                    )
-                })
-                .collect();
-            if self
-                .violation(&WitnessPayload::Matrices(reduced.clone()))
-                .is_some()
-            {
-                current = reduced;
+            if changed {
+                continue;
+            }
+            let dimension = current.values().next().map_or(0, linalg::rows);
+            let all_square = dimension > 0
+                && current.values().all(|matrix| {
+                    linalg::rows(matrix) == dimension && linalg::cols(matrix) == dimension
+                });
+            if !all_square {
+                continue;
+            }
+            // 2. Zero a whole row and its matching column.
+            'rows: for variable in &variables {
+                let matrix = current[variable].clone();
+                for index in 0..dimension {
+                    if evaluations >= 300 {
+                        break 'rows;
+                    }
+                    let mut trial_matrix = matrix.clone();
+                    for position in 0..dimension {
+                        trial_matrix[index][position] = BigRational::zero();
+                        trial_matrix[position][index] = BigRational::zero();
+                    }
+                    let mut trial = current.clone();
+                    trial.insert(variable.clone(), trial_matrix);
+                    if WitnessPayload::Matrices(trial.clone()).minimality_key() >= current_key {
+                        continue;
+                    }
+                    evaluations += 1;
+                    if self
+                        .violation(&WitnessPayload::Matrices(trial.clone()))
+                        .is_some()
+                    {
+                        current = trial;
+                        changed = true;
+                        break 'rows;
+                    }
+                }
+            }
+            if changed {
+                continue;
+            }
+            // 3. Delete a row and the matching column (principal submatrix).
+            if dimension > 1 {
+                'delete: for variable in &variables {
+                    let matrix = current[variable].clone();
+                    for index in 0..dimension {
+                        if evaluations >= 300 {
+                            break 'delete;
+                        }
+                        let reduced: Matrix = matrix
+                            .iter()
+                            .enumerate()
+                            .filter(|(row, _)| *row != index)
+                            .map(|(_, row)| {
+                                row.iter()
+                                    .enumerate()
+                                    .filter(|(column, _)| *column != index)
+                                    .map(|(_, value)| value.clone())
+                                    .collect()
+                            })
+                            .collect();
+                        let mut trial = current.clone();
+                        trial.insert(variable.clone(), reduced);
+                        if WitnessPayload::Matrices(trial.clone()).minimality_key() >= current_key {
+                            continue;
+                        }
+                        evaluations += 1;
+                        if self
+                            .violation(&WitnessPayload::Matrices(trial.clone()))
+                            .is_some()
+                        {
+                            current = trial;
+                            changed = true;
+                            break 'delete;
+                        }
+                    }
+                }
+            }
+            if changed {
+                continue;
+            }
+            // 4. Divide every matrix by a common integer factor.
+            'scale: for factor in 2..=4i64 {
+                if current.values().flatten().flatten().any(|value| {
+                    !value.is_integer() || !(value.to_integer() % BigInt::from(factor)).is_zero()
+                }) {
+                    continue;
+                }
+                let trial: BTreeMap<String, Matrix> = current
+                    .iter()
+                    .map(|(name, matrix)| {
+                        (
+                            name.clone(),
+                            linalg::scale(
+                                matrix,
+                                &BigRational::new(BigInt::one(), BigInt::from(factor)),
+                            ),
+                        )
+                    })
+                    .collect();
+                if WitnessPayload::Matrices(trial.clone()).minimality_key() >= current_key {
+                    continue 'scale;
+                }
+                evaluations += 1;
+                if self
+                    .violation(&WitnessPayload::Matrices(trial.clone()))
+                    .is_some()
+                {
+                    current = trial;
+                    changed = true;
+                    break 'scale;
+                }
             }
         }
         self.rebuild_witness(witness, WitnessPayload::Matrices(current))
@@ -3180,6 +3503,9 @@ mod tests {
             let value = rng.gen_range(-3, 5);
             assert!((-3..=5).contains(&value));
         }
+        // Full-width ranges must not overflow.
+        let _ = rng.gen_range(i64::MIN, i64::MAX);
+        assert_eq!(rng.gen_range(7, 7), 7);
         assert_eq!(rng.choose::<i64>(&[]), None);
         assert_eq!(rng.choose(&[7]), Some(&7));
     }
@@ -3527,6 +3853,73 @@ mod tests {
         assert!(path.bipartite);
         assert!(!path.eulerian);
         assert_eq!(path.diameter, Some(3));
+    }
+
+    #[test]
+    fn graph_witness_minimization_reaches_a_core() {
+        // Connected graphs with n >= 3 and m < n are exactly trees with at
+        // least 3 vertices; the core witness is P3.
+        let result = attack("if connected and n >= 3 then m >= n", SearchDomain::Graph);
+        assert_eq!(result.verdict, CounterexampleVerdict::CounterexampleFound);
+        let witness = result.minimal_counterexample.unwrap();
+        match witness.assignment {
+            WitnessPayload::Graph(graph) => {
+                assert_eq!(graph.node_count(), 3);
+                assert_eq!(graph.edge_count(), 2);
+                let invariants = graph_invariants(&graph);
+                assert!(invariants.connected);
+                assert!(invariants.tree);
+            }
+            other => panic!("unexpected payload {other:?}"),
+        }
+    }
+
+    #[test]
+    fn matrix_witness_minimization_zeroes_and_shrinks_dimension() {
+        let result = attack("A == I", SearchDomain::Matrix);
+        assert_eq!(result.verdict, CounterexampleVerdict::CounterexampleFound);
+        let witness = result.minimal_counterexample.unwrap();
+        match witness.assignment {
+            WitnessPayload::Matrices(matrices) => {
+                let matrix = &matrices["A"];
+                assert_eq!(matrix.len(), 1);
+                assert_eq!(matrix[0], vec![BigRational::zero()]);
+            }
+            other => panic!("unexpected payload {other:?}"),
+        }
+    }
+
+    #[test]
+    fn degenerate_boundary_families_are_present() {
+        let names: Vec<String> = boundary_graphs()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        for expected in ["empty_K0", "trivial_K1", "disconnected_2K2", "edgeless_E3"] {
+            assert!(names.iter().any(|name| name == expected), "{names:?}");
+        }
+        assert!(names.iter().any(|name| name.starts_with("complete_K")));
+        let matrices = boundary_matrices_3x3();
+        assert!(matrices.len() >= 8);
+        for (_, matrix) in &matrices {
+            assert_eq!(linalg::rows(matrix), 3);
+            assert_eq!(linalg::cols(matrix), 3);
+        }
+        let zero = matrices
+            .iter()
+            .find(|(name, _)| name == "zero_3x3")
+            .unwrap();
+        assert!(linalg::is_zero(&zero.1));
+        let identity = matrices
+            .iter()
+            .find(|(name, _)| name == "identity_3x3")
+            .unwrap();
+        assert_eq!(identity.1, linalg::identity(3));
+        let rank_one = matrices
+            .iter()
+            .find(|(name, _)| name == "rank1_3x3")
+            .unwrap();
+        assert_eq!(linalg::rank(&rank_one.1), 1);
     }
 
     #[test]

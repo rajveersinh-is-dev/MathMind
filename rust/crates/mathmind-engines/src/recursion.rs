@@ -59,6 +59,9 @@ pub struct LinearRecurrenceResult {
     pub generating_function_denominator: Option<String>,
     /// Base cases `a(i) = sequence[i]`.
     pub base_cases: Vec<String>,
+    /// Constant forcing term for a non-homogeneous recurrence
+    /// `a(n) = c + sum_j c_j a(n - j)`, when one was detected.
+    pub constant_term: Option<BigRational>,
     /// Terms checked against the recurrence.
     pub verified_terms: usize,
     /// Terms supplied.
@@ -132,13 +135,22 @@ fn hankel_matrix(sequence: &[BigRational], rows: usize, cols: usize) -> Matrix {
 }
 
 fn verifies_recurrence(sequence: &[BigRational], coefficients: &[BigRational]) -> bool {
+    verifies_affine_recurrence(sequence, coefficients, &BigRational::zero())
+}
+
+fn verifies_affine_recurrence(
+    sequence: &[BigRational],
+    coefficients: &[BigRational],
+    constant: &BigRational,
+) -> bool {
     let order = coefficients.len();
     (order..sequence.len()).all(|index| {
-        let predicted: BigRational = coefficients
-            .iter()
-            .enumerate()
-            .map(|(j, coefficient)| coefficient * &sequence[index - 1 - j])
-            .sum();
+        let predicted: BigRational = constant.clone()
+            + coefficients
+                .iter()
+                .enumerate()
+                .map(|(j, coefficient)| coefficient * &sequence[index - 1 - j])
+                .sum::<BigRational>();
         predicted == sequence[index]
     })
 }
@@ -178,6 +190,73 @@ fn solve_recurrence_rref(
     } else {
         None
     }
+}
+
+/// Solve the affine system `a(n) = d + sum_j c_j a(n - j)` exactly.
+///
+/// Returns `(coefficients, d, hankel_rank)` only when `d` is non-zero (a
+/// homogeneous recurrence is handled by [`solve_recurrence_rref`]) and the
+/// solution verifies every supplied term.
+fn solve_affine_recurrence_rref(
+    sequence: &[BigRational],
+    order: usize,
+) -> Option<(Vec<BigRational>, BigRational, usize)> {
+    let rows = sequence.len().checked_sub(order)?;
+    // At least two more equations than unknowns, otherwise any short prefix
+    // would fit an affine recurrence by construction.
+    if rows < order + 2 || order == 0 {
+        return None;
+    }
+    let mut system: Matrix = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let mut row: Vec<BigRational> = (0..order)
+            .map(|j| sequence[i + order - 1 - j].clone())
+            .collect();
+        row.push(BigRational::one());
+        row.push(sequence[i + order].clone());
+        system.push(row);
+    }
+    let coefficient_matrix: Matrix = system.iter().map(|row| row[..order].to_vec()).collect();
+    let hankel_rank = linalg::rank(&coefficient_matrix);
+    let (reduced, pivots) = linalg::rref(&system);
+    if pivots.contains(&(order + 1)) {
+        return None;
+    }
+    let mut coefficients = vec![BigRational::zero(); order];
+    let mut constant = BigRational::zero();
+    for (row_index, &pivot) in pivots.iter().enumerate() {
+        match pivot {
+            column if column < order => {
+                coefficients[column] = reduced[row_index][order + 1].clone();
+            }
+            column if column == order => {
+                constant = reduced[row_index][order + 1].clone();
+            }
+            _ => {}
+        }
+    }
+    if constant.is_zero() {
+        return None;
+    }
+    if verifies_affine_recurrence(sequence, &coefficients, &constant) {
+        Some((coefficients, constant, hankel_rank))
+    } else {
+        None
+    }
+}
+
+/// Homogeneous embedding of an affine recurrence
+/// `a(n) = d + sum_j c_j a(n - j)`: subtracting the recurrence at `n - 1`
+/// cancels `d` and gives order `k + 1` coefficients.
+fn affine_homogeneous_embedding(coefficients: &[BigRational]) -> Vec<BigRational> {
+    let order = coefficients.len();
+    let mut embedded = Vec::with_capacity(order + 1);
+    embedded.push(&coefficients[0] + BigRational::one());
+    for j in 1..order {
+        embedded.push(&coefficients[j] - &coefficients[j - 1]);
+    }
+    embedded.push(-coefficients[order - 1].clone());
+    embedded
 }
 
 fn characteristic_polynomial(coefficients: &[BigRational]) -> String {
@@ -234,7 +313,10 @@ fn generating_function(sequence: &[BigRational], coefficients: &[BigRational]) -
     )
 }
 
-fn recurrence_equation(coefficients: &[BigRational]) -> String {
+fn recurrence_equation_with_constant(
+    coefficients: &[BigRational],
+    constant: Option<&BigRational>,
+) -> String {
     let mut terms = Vec::new();
     for (j, coefficient) in coefficients.iter().enumerate() {
         if coefficient.is_zero() {
@@ -250,6 +332,9 @@ fn recurrence_equation(coefficients: &[BigRational]) -> String {
         };
         terms.push(term);
     }
+    if let Some(constant) = constant.filter(|value| !value.is_zero()) {
+        terms.push(constant.to_string());
+    }
     if terms.is_empty() {
         return "a(n) = 0".to_owned();
     }
@@ -260,21 +345,29 @@ fn recurrence_equation(coefficients: &[BigRational]) -> String {
 fn linear_recurrence_result(
     sequence: &[BigRational],
     coefficients: Vec<BigRational>,
+    constant: Option<BigRational>,
     hankel_rank: usize,
 ) -> LinearRecurrenceResult {
-    let (numerator, denominator) = generating_function(sequence, &coefficients);
+    // A non-homogeneous recurrence is reported with the homogeneous
+    // embedding's characteristic polynomial and generating function.
+    let embedding = match &constant {
+        Some(constant) if !constant.is_zero() => affine_homogeneous_embedding(&coefficients),
+        _ => coefficients.clone(),
+    };
+    let (numerator, denominator) = generating_function(sequence, &embedding);
     let base_cases = (0..coefficients.len().min(sequence.len()))
         .map(|index| format!("a({index}) = {}", sequence[index]))
         .collect();
     LinearRecurrenceResult {
         order: coefficients.len(),
-        characteristic_polynomial: characteristic_polynomial(&coefficients),
-        recurrence_equation: recurrence_equation(&coefficients),
+        characteristic_polynomial: characteristic_polynomial(&embedding),
+        recurrence_equation: recurrence_equation_with_constant(&coefficients, constant.as_ref()),
         coefficients,
         hankel_rank,
         generating_function_numerator: Some(numerator),
         generating_function_denominator: Some(denominator),
         base_cases,
+        constant_term: constant,
         verified_terms: sequence.len(),
         total_terms: sequence.len(),
     }
@@ -305,6 +398,7 @@ pub fn detect_linear_recurrence(
             generating_function_numerator: Some("0".to_owned()),
             generating_function_denominator: Some("1".to_owned()),
             base_cases: vec!["a(0) = 0".to_owned()],
+            constant_term: None,
             verified_terms: n,
             total_terms: n,
         });
@@ -313,6 +407,27 @@ pub fn detect_linear_recurrence(
     let bm_coefficients = berlekamp_massey(sequence);
     let cap = max_order.clamp(1, MAX_ORDER_CAP);
     let upper = cap.min(n.saturating_sub(1).max(1));
+
+    // Non-homogeneous (affine) recurrences first: `a(n) = d + sum c_j
+    // a(n - j)` with `d != 0`. Its homogeneous embedding has order k + 1, so
+    // recovering the affine form at order k is strictly more informative.
+    // The embedding must stay within the polynomial power cap.
+    let affine_upper = upper.min(MAX_ORDER_CAP.saturating_sub(1));
+    for order in 1..=affine_upper {
+        if n < 2 * order + 2 {
+            continue;
+        }
+        if let Some((coefficients, constant, hankel_rank)) =
+            solve_affine_recurrence_rref(sequence, order)
+        {
+            return Some(linear_recurrence_result(
+                sequence,
+                coefficients,
+                Some(constant),
+                hankel_rank,
+            ));
+        }
+    }
 
     let mut chosen: Option<(Vec<BigRational>, usize)> = None;
     for order in 1..=upper {
@@ -342,6 +457,7 @@ pub fn detect_linear_recurrence(
     Some(linear_recurrence_result(
         sequence,
         coefficients,
+        None,
         hankel_rank,
     ))
 }
@@ -1706,6 +1822,7 @@ mod tests {
         let result = detect_linear_recurrence(&fib, 6).unwrap();
         assert_eq!(result.order, 2);
         assert_eq!(result.coefficients, vec![rational(1), rational(1)]);
+        assert_eq!(result.constant_term, None);
         assert_eq!(result.hankel_rank, 2);
         assert_eq!(result.recurrence_equation, "a(n) = a(n - 1) + a(n - 2)");
         assert_eq!(result.characteristic_polynomial, "t^2 - t - 1");
@@ -1745,11 +1862,85 @@ mod tests {
         assert_eq!(result.order, 1);
         assert_eq!(result.coefficients, vec![q(1, 2)]);
 
-        // Affine iteration a(n) = 3/2 a(n-1) - 1/2 a(n-2): 1/2, 3/4, 7/8...
+        // Affine iteration a(n) = 1/2 + a(n-1)/2 (fixed point 1): 1/2, 3/4, 7/8...
         let affine = vec![q(1, 2), q(3, 4), q(7, 8), q(15, 16), q(31, 32), q(63, 64)];
         let result = detect_linear_recurrence(&affine, 4).unwrap();
+        assert_eq!(result.order, 1);
+        assert_eq!(result.coefficients, vec![q(1, 2)]);
+        assert_eq!(result.constant_term, Some(q(1, 2)));
+    }
+
+    #[test]
+    fn higher_order_homogeneous_recurrences_are_recovered() {
+        // Tribonacci: a(n) = a(n-1) + a(n-2) + a(n-3).
+        let tribonacci = sequence(&[0, 0, 1, 1, 2, 4, 7, 13, 24, 44]);
+        let result = detect_linear_recurrence(&tribonacci, 6).unwrap();
+        assert_eq!(result.order, 3);
+        assert_eq!(
+            result.coefficients,
+            vec![rational(1), rational(1), rational(1)]
+        );
+        assert_eq!(result.constant_term, None);
+        assert_eq!(result.characteristic_polynomial, "t^3 - t^2 - t - 1");
+        assert_eq!(
+            result.recurrence_equation,
+            "a(n) = a(n - 1) + a(n - 2) + a(n - 3)"
+        );
+
+        // Padovan: a(n) = a(n-2) + a(n-3).
+        let padovan = sequence(&[1, 1, 1, 2, 2, 3, 4, 5, 7, 9, 12]);
+        let result = detect_linear_recurrence(&padovan, 6).unwrap();
+        assert_eq!(result.order, 3);
+        assert_eq!(
+            result.coefficients,
+            vec![rational(0), rational(1), rational(1)]
+        );
+        assert_eq!(result.constant_term, None);
+        assert_eq!(result.recurrence_equation, "a(n) = a(n - 2) + a(n - 3)");
+
+        // Perrin: same recurrence, different initial terms (3, 0, 2, ...).
+        let perrin = sequence(&[3, 0, 2, 3, 2, 5, 5, 7, 10, 12, 17]);
+        let result = detect_linear_recurrence(&perrin, 6).unwrap();
+        assert_eq!(result.order, 3);
+        assert_eq!(
+            result.coefficients,
+            vec![rational(0), rational(1), rational(1)]
+        );
+        assert_eq!(result.constant_term, None);
+    }
+
+    #[test]
+    fn non_homogeneous_recurrences_are_recovered_exactly() {
+        // a(n) = 2 a(n-1) + 1  (0, 1, 3, 7, 15, 31, ...).
+        let doubling = sequence(&[0, 1, 3, 7, 15, 31]);
+        let result = detect_linear_recurrence(&doubling, 4).unwrap();
+        assert_eq!(result.order, 1);
+        assert_eq!(result.coefficients, vec![rational(2)]);
+        assert_eq!(result.constant_term, Some(rational(1)));
+        assert_eq!(result.recurrence_equation, "a(n) = (2)*a(n - 1) + 1");
+        assert_eq!(result.characteristic_polynomial, "t^2 - 3*t + 2");
+
+        // a(n) = a(n-1) + n  <=>  a(n) = 2 a(n-1) - a(n-2) + 1
+        // (triangular numbers 0, 1, 3, 6, 10, 15, ...).
+        let triangular = sequence(&[0, 1, 3, 6, 10, 15]);
+        let result = detect_linear_recurrence(&triangular, 4).unwrap();
         assert_eq!(result.order, 2);
-        assert_eq!(result.coefficients, vec![q(3, 2), q(-1, 2)]);
+        assert_eq!(result.coefficients, vec![rational(2), rational(-1)]);
+        assert_eq!(result.constant_term, Some(rational(1)));
+        assert_eq!(
+            result.recurrence_equation,
+            "a(n) = (2)*a(n - 1) - a(n - 2) + 1"
+        );
+        // Quadratics have a triple root at 1.
+        assert_eq!(result.characteristic_polynomial, "t^3 - 3*t^2 + 3*t - 1");
+
+        // A first-order affine map with a negative constant and fixed point 1.
+        let shifted = sequence(&[2, 3, 5, 9, 17, 33]);
+        let result = detect_linear_recurrence(&shifted, 4).unwrap();
+        assert_eq!(result.order, 1);
+        assert_eq!(result.coefficients, vec![rational(2)]);
+        assert_eq!(result.constant_term, Some(rational(-1)));
+        assert_eq!(result.recurrence_equation, "a(n) = (2)*a(n - 1) - 1");
     }
 
     #[test]
@@ -1900,6 +2091,23 @@ mod tests {
         let decomposition = decompose_graph(&connected);
         assert!(!decomposition.is_disconnected);
         assert_eq!(decomposition.levels.len(), 3);
+    }
+
+    #[test]
+    fn graph_decomposition_weights_distinguish_components() {
+        let weight = |value: i64| BigRational::from_integer(BigInt::from(value));
+        let mut different = Graph::new(false);
+        different.add_edge("a", "b", weight(2));
+        different.add_edge("c", "d", weight(3));
+        let decomposition = decompose_graph(&different);
+        assert_eq!(decomposition.components.len(), 2);
+        // Same support, different weights: the components are not isomorphic.
+        assert!(!decomposition.isomorphic_components);
+
+        let mut equal = Graph::new(false);
+        equal.add_edge("a", "b", weight(2));
+        equal.add_edge("c", "d", weight(2));
+        assert!(decompose_graph(&equal).isomorphic_components);
     }
 
     #[test]

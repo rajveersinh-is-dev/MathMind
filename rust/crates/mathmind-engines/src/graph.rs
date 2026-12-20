@@ -14,6 +14,12 @@ use serde_json::{Value, json};
 use crate::linalg::Matrix;
 use crate::support::{sha256_hex, structural_fingerprint};
 
+/// Maximum node count for the recursive backtracking searches.
+///
+/// Beyond this the recursion depth itself would threaten the stack, so the
+/// search reports "no result within the envelope" (`None`) instead.
+pub const MAX_BACKTRACK_NODES: usize = 512;
+
 /// Simple graph with optional directed edges and exact rational weights.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Graph {
@@ -352,9 +358,16 @@ impl Graph {
     }
 
     /// Deterministic canonical JSON form.
+    ///
+    /// Edge weights are part of the canonical form: two graphs with the same
+    /// support but different weights must not share a fingerprint.
     pub fn canonical_form(&self) -> String {
         let nodes: Vec<&String> = self.nodes.iter().collect();
-        let edges: Vec<[&String; 2]> = self.edges.iter().map(|(u, v)| [u, v]).collect();
+        let edges: Vec<Value> = self
+            .edges()
+            .into_iter()
+            .map(|(u, v, weight)| json!([u, v, weight.to_string()]))
+            .collect();
         json!({
             "directed": self.directed,
             "nodes": nodes,
@@ -372,7 +385,10 @@ impl Graph {
     ///
     /// Mirrors the Python implementation: colours start as degrees (in/out
     /// pairs for directed graphs), each round hashes the sorted neighbour
-    /// colours, and the final histogram is hashed with SHA-256.
+    /// colours, and the final histogram is hashed with SHA-256. Edge weights
+    /// participate in the refinement signature, so weighted graphs with the
+    /// same support but different weights are separated whenever 1-WL can
+    /// separate them.
     pub fn wl1(&self, rounds: usize) -> (BTreeMap<String, usize>, String) {
         if self.nodes.is_empty() {
             return (BTreeMap::new(), crate::support::short_hash("empty_wl1", 16));
@@ -392,22 +408,27 @@ impl Graph {
         for _ in 0..rounds {
             let mut refined = BTreeMap::new();
             for node in &self.nodes {
+                let weight_label = |u: &str, v: &str| {
+                    self.edge_weight(u, v)
+                        .map(|weight| weight.to_string())
+                        .unwrap_or_default()
+                };
                 let mut neighbor_signatures: Vec<String> = if self.directed {
                     let mut signatures: Vec<String> = self
                         .neighbors(node)
                         .iter()
-                        .map(|v| format!("out:{}", colors[v]))
+                        .map(|v| format!("out:{}:{}", weight_label(node, v), colors[v]))
                         .collect();
                     signatures.extend(
                         self.predecessors(node)
                             .iter()
-                            .map(|u| format!("in:{}", colors[u])),
+                            .map(|u| format!("in:{}:{}", weight_label(u, node), colors[u])),
                     );
                     signatures
                 } else {
                     self.neighbors(node)
                         .iter()
-                        .map(|v| colors[v].clone())
+                        .map(|v| format!("{}:{}", weight_label(node, v), colors[v]))
                         .collect()
                 };
                 neighbor_signatures.sort();
@@ -427,28 +448,33 @@ impl Graph {
         )
     }
 
-    fn adjacency_sets(&self) -> BTreeMap<String, BTreeSet<String>> {
-        self.nodes
-            .iter()
-            .map(|node| {
-                (
-                    node.clone(),
-                    self.neighbors(node).into_iter().collect::<BTreeSet<_>>(),
-                )
-            })
-            .collect()
+    /// Sorted multiset of edge weights (a necessary isomorphism invariant).
+    fn edge_weight_multiset(&self) -> Vec<BigRational> {
+        let mut weights: Vec<BigRational> = self
+            .edges()
+            .into_iter()
+            .map(|(_, _, weight)| weight)
+            .collect();
+        weights.sort();
+        weights
     }
 
     /// Exact graph isomorphism via degree/WL-pruned backtracking.
     ///
-    /// Returns a node mapping `self -> other` or `None`. The search is capped;
+    /// Returns a node mapping `self -> other` or `None`. Edge weights are part
+    /// of the isomorphism: two graphs with identical support but different
+    /// edge weights are never reported isomorphic. The search is capped;
     /// `None` therefore means "no isomorphism found within the budget", never
     /// a proof of non-isomorphism (necessary invariants are checked first).
     pub fn is_isomorphic_to(&self, other: &Self) -> Option<BTreeMap<String, String>> {
         if self.directed != other.directed
             || self.node_count() != other.node_count()
             || self.edge_count() != other.edge_count()
+            || self.node_count() > MAX_BACKTRACK_NODES
         {
+            return None;
+        }
+        if self.edge_weight_multiset() != other.edge_weight_multiset() {
             return None;
         }
         if self.degree_sequence() != other.degree_sequence() {
@@ -458,15 +484,37 @@ impl Graph {
             return None;
         }
         let empty = BTreeMap::new();
-        backtrack_isomorphism(self, other, &empty, 200_000)
+        backtrack_isomorphism(self, other, &empty, 200_000, true)
+    }
+
+    /// Support-only match: compares topology while ignoring edge weights.
+    ///
+    /// This is *not* an isomorphism test for weighted graphs; it exists so a
+    /// caller can distinguish "same shape, different labels/weights" (a
+    /// partial correspondence) from "structurally unrelated". Prefer
+    /// [`Self::is_isomorphic_to`] whenever weights matter.
+    pub fn support_is_isomorphic_to(&self, other: &Self) -> Option<BTreeMap<String, String>> {
+        if self.directed != other.directed
+            || self.node_count() != other.node_count()
+            || self.edge_count() != other.edge_count()
+            || self.degree_sequence() != other.degree_sequence()
+            || self.node_count() > MAX_BACKTRACK_NODES
+        {
+            return None;
+        }
+        let empty = BTreeMap::new();
+        backtrack_isomorphism(self, other, &empty, 200_000, false)
     }
 
     /// Subgraph embedding of `pattern` into `self` (injective, edge
-    /// preserving, not necessarily induced).
+    /// preserving with equal edge weights, not necessarily induced).
     ///
     /// Returns a mapping `pattern -> self` or `None` within the search budget.
     pub fn subgraph_embedding(&self, pattern: &Self) -> Option<BTreeMap<String, String>> {
-        if pattern.node_count() > self.node_count() || pattern.directed != self.directed {
+        if pattern.node_count() > self.node_count()
+            || pattern.directed != self.directed
+            || pattern.node_count() > MAX_BACKTRACK_NODES
+        {
             return None;
         }
         backtrack_embedding(self, pattern, 200_000)
@@ -484,23 +532,39 @@ pub fn path_to_root(parent: &BTreeMap<String, Option<String>>, start: &str) -> V
     path
 }
 
-fn next_unmapped(
-    graph: &Graph,
-    mapping: &BTreeMap<String, String>,
-    other_degrees: &BTreeMap<String, usize>,
-) -> Option<String> {
+fn next_unmapped(graph: &Graph, mapping: &BTreeMap<String, String>) -> Option<String> {
     graph
         .nodes
         .iter()
         .filter(|node| !mapping.contains_key(*node))
-        .max_by_key(|node| {
-            (
-                graph.degree(node),
-                other_degrees.get(*node).copied().unwrap_or(0),
-                std::cmp::Reverse((*node).clone()),
-            )
-        })
+        .max_by_key(|node| (graph.degree(node), std::cmp::Reverse((*node).clone())))
         .cloned()
+}
+
+/// Compare one ordered edge pair under a candidate node mapping.
+///
+/// Missing edges correspond to missing edges; existing edges must have equal
+/// weights when `respect_weights` is set.
+#[allow(clippy::too_many_arguments)]
+fn edges_correspond(
+    source: &Graph,
+    source_tail: &str,
+    source_head: &str,
+    target: &Graph,
+    target_tail: &str,
+    target_head: &str,
+    respect_weights: bool,
+) -> bool {
+    match (
+        source.edge_weight(source_tail, source_head),
+        target.edge_weight(target_tail, target_head),
+    ) {
+        (None, None) => true,
+        (Some(source_weight), Some(target_weight)) => {
+            !respect_weights || source_weight == target_weight
+        }
+        _ => false,
+    }
 }
 
 fn backtrack_isomorphism(
@@ -508,6 +572,7 @@ fn backtrack_isomorphism(
     target: &Graph,
     mapping: &BTreeMap<String, String>,
     budget: usize,
+    respect_weights: bool,
 ) -> Option<BTreeMap<String, String>> {
     if mapping.len() == source.node_count() {
         return Some(mapping.clone());
@@ -516,25 +581,49 @@ fn backtrack_isomorphism(
         return None;
     }
     let used: BTreeSet<&String> = mapping.values().collect();
-    let source_adjacency = source.adjacency_sets();
-    let target_adjacency = target.adjacency_sets();
-    let target_degrees: BTreeMap<String, usize> = target
-        .nodes
-        .iter()
-        .map(|node| (node.clone(), target.degree(node)))
-        .collect();
-    let node = next_unmapped(source, mapping, &target_degrees)?;
+    let node = next_unmapped(source, mapping)?;
     for candidate in &target.nodes {
         if used.contains(candidate) || target.degree(candidate) != source.degree(&node) {
             continue;
         }
+        // Self-loops are not covered by the pairwise loop below.
+        if !edges_correspond(
+            source,
+            &node,
+            &node,
+            target,
+            candidate,
+            candidate,
+            respect_weights,
+        ) {
+            continue;
+        }
         let mut consistent = true;
         for (mapped_source, mapped_target) in mapping {
-            let source_edge = source_adjacency[&node].contains(mapped_source)
-                || (!source.directed && source_adjacency[mapped_source].contains(&node));
-            let target_edge = target_adjacency[candidate].contains(mapped_target)
-                || (!target.directed && target_adjacency[mapped_target].contains(candidate));
-            if source_edge != target_edge {
+            if !edges_correspond(
+                source,
+                &node,
+                mapped_source,
+                target,
+                candidate,
+                mapped_target,
+                respect_weights,
+            ) {
+                consistent = false;
+                break;
+            }
+            // For directed graphs the reverse orientation is a separate edge.
+            if source.directed
+                && !edges_correspond(
+                    source,
+                    mapped_source,
+                    &node,
+                    target,
+                    mapped_target,
+                    candidate,
+                    respect_weights,
+                )
+            {
                 consistent = false;
                 break;
             }
@@ -544,7 +633,9 @@ fn backtrack_isomorphism(
         }
         let mut extended = mapping.clone();
         extended.insert(node.clone(), candidate.clone());
-        if let Some(solution) = backtrack_isomorphism(source, target, &extended, budget - 1) {
+        if let Some(solution) =
+            backtrack_isomorphism(source, target, &extended, budget - 1, respect_weights)
+        {
             return Some(solution);
         }
     }
@@ -585,20 +676,25 @@ fn backtrack_embedding(
             if host.degree(candidate) < pattern.degree(&node) {
                 continue;
             }
+            // A self-loop in the pattern must be a self-loop of equal weight.
+            if !edges_correspond(pattern, &node, &node, host, candidate, candidate, true) {
+                continue;
+            }
             let consistent =
                 pattern
                     .neighbors(&node)
                     .iter()
                     .all(|neighbor| match mapping.get(neighbor) {
-                        Some(mapped) => {
-                            host.has_edge(candidate, mapped)
-                                || (!host.directed && host.has_edge(mapped, candidate))
-                        }
+                        Some(mapped) => edges_correspond(
+                            pattern, &node, neighbor, host, candidate, mapped, true,
+                        ),
                         None => true,
                     })
                     && pattern.predecessors(&node).iter().all(|neighbor| {
                         match mapping.get(neighbor) {
-                            Some(mapped) => host.has_edge(mapped, candidate),
+                            Some(mapped) => edges_correspond(
+                                pattern, neighbor, &node, host, mapped, candidate, true,
+                            ),
                             None => true,
                         }
                     });
@@ -786,6 +882,112 @@ mod tests {
         assert_eq!(mapping.len(), 5);
         assert_eq!(mapping["0"], "w");
         assert_eq!(mapping["4"], "q");
+    }
+
+    #[test]
+    fn backtracking_is_bounded_by_graph_size() {
+        let large = path_graph(MAX_BACKTRACK_NODES + 1);
+        assert!(large.is_isomorphic_to(&large.clone()).is_none());
+        assert!(large.support_is_isomorphic_to(&large.clone()).is_none());
+        let small = path_graph(20);
+        assert!(small.is_isomorphic_to(&small.clone()).is_some());
+        assert!(small.subgraph_embedding(&path_graph(5)).is_some());
+        let oversized_pattern = path_graph(MAX_BACKTRACK_NODES + 1);
+        assert!(
+            path_graph(MAX_BACKTRACK_NODES + 2)
+                .subgraph_embedding(&oversized_pattern)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn weighted_isomorphism_respects_edge_weights() {
+        let weight = |value: i64| BigRational::from_integer(BigInt::from(value));
+        let mut first = Graph::new(false);
+        first.add_edge("a", "b", weight(2));
+        first.add_edge("b", "c", BigRational::one());
+        let mut different_weights = Graph::new(false);
+        different_weights.add_edge("x", "y", weight(3));
+        different_weights.add_edge("y", "z", BigRational::one());
+        // Identical support but distinct weights: never isomorphic.
+        assert!(first.is_isomorphic_to(&different_weights).is_none());
+        assert_ne!(first.wl1(3).1, different_weights.wl1(3).1);
+        assert_ne!(first.fingerprint(), different_weights.fingerprint());
+        // The explicitly support-only comparison still sees the same shape.
+        assert!(first.support_is_isomorphic_to(&different_weights).is_some());
+        // Equal weights under a relabelling are isomorphic.
+        let mut equal_weights = Graph::new(false);
+        equal_weights.add_edge("x", "y", weight(2));
+        equal_weights.add_edge("y", "z", BigRational::one());
+        assert!(first.is_isomorphic_to(&equal_weights).is_some());
+
+        // Exercise the backtracking weight check directly (bypassing WL).
+        let mut two = Graph::new(false);
+        two.add_edge("a", "b", weight(2));
+        let mut other_two = Graph::new(false);
+        other_two.add_edge("a", "b", weight(3));
+        let empty = BTreeMap::new();
+        assert!(backtrack_isomorphism(&two, &other_two, &empty, 1_000, true).is_none());
+        assert!(backtrack_isomorphism(&two, &other_two, &empty, 1_000, false).is_some());
+    }
+
+    #[test]
+    fn self_loop_and_embedding_weights_are_exact() {
+        let weight = |value: i64| BigRational::from_integer(BigInt::from(value));
+        let mut looped = Graph::new(false);
+        looped.add_edge("a", "a", weight(2));
+        let mut same_support = Graph::new(false);
+        same_support.add_edge("b", "b", weight(5));
+        assert!(looped.is_isomorphic_to(&same_support).is_none());
+        let mut equal = Graph::new(false);
+        equal.add_edge("b", "b", weight(2));
+        assert!(looped.is_isomorphic_to(&equal).is_some());
+
+        let mut host = Graph::new(false);
+        host.add_edge("a", "b", weight(2));
+        host.add_edge("b", "c", BigRational::one());
+        let mut matching = Graph::new(false);
+        matching.add_edge("u", "v", weight(2));
+        assert!(host.subgraph_embedding(&matching).is_some());
+        let mut mismatched = Graph::new(false);
+        mismatched.add_edge("u", "v", weight(5));
+        assert!(host.subgraph_embedding(&mismatched).is_none());
+    }
+
+    #[test]
+    fn directed_isomorphism_preserves_orientation_and_weights() {
+        let weight = |value: i64| BigRational::from_integer(BigInt::from(value));
+        let mut chain = Graph::new(true);
+        chain.add_edge("a", "b", weight(2));
+        chain.add_edge("b", "c", BigRational::one());
+        let mut relabelled = Graph::new(true);
+        relabelled.add_edge("x", "y", weight(2));
+        relabelled.add_edge("y", "z", BigRational::one());
+        assert!(chain.is_isomorphic_to(&relabelled).is_some());
+
+        // Same underlying undirected support, opposite orientation.
+        let mut reversed = Graph::new(true);
+        reversed.add_edge("b", "a", weight(2));
+        reversed.add_edge("c", "b", BigRational::one());
+        // A directed path with reversed arcs is isomorphic when unweighted...
+        let mut plain = Graph::new(true);
+        plain.add_unweighted_edge("a", "b");
+        plain.add_unweighted_edge("b", "c");
+        let mut plain_reversed = Graph::new(true);
+        plain_reversed.add_unweighted_edge("b", "a");
+        plain_reversed.add_unweighted_edge("c", "b");
+        assert!(plain.is_isomorphic_to(&plain_reversed).is_some());
+        // ...but the weight attached to each arc breaks the correspondence here.
+        assert!(chain.is_isomorphic_to(&reversed).is_none());
+        let mut in_star = Graph::new(true);
+        in_star.add_edge("x", "y", weight(2));
+        in_star.add_edge("z", "y", BigRational::one());
+        assert!(chain.is_isomorphic_to(&in_star).is_none());
+
+        let mut weight_changed = Graph::new(true);
+        weight_changed.add_edge("x", "y", weight(7));
+        weight_changed.add_edge("y", "z", BigRational::one());
+        assert!(chain.is_isomorphic_to(&weight_changed).is_none());
     }
 
     #[test]

@@ -90,11 +90,18 @@ pub fn is_zero(matrix: &Matrix) -> bool {
 }
 
 /// Transpose.
+///
+/// Ragged rows are tolerated: entries outside the declared `rows x cols`
+/// shape are dropped instead of panicking.
 pub fn transpose(matrix: &Matrix) -> Matrix {
     let mut result = zeros(cols(matrix), rows(matrix));
     for (i, row) in matrix.iter().enumerate() {
         for (j, value) in row.iter().enumerate() {
-            result[j][i] = value.clone();
+            if let Some(target_row) = result.get_mut(j)
+                && let Some(slot) = target_row.get_mut(i)
+            {
+                *slot = value.clone();
+            }
         }
     }
     result
@@ -140,8 +147,10 @@ pub fn mul(left: &Matrix, right: &Matrix) -> Matrix {
                 continue;
             };
             for (j, right_value) in right_row.iter().enumerate() {
-                if !right_value.is_zero() {
-                    result[i][j] += left_value * right_value;
+                if !right_value.is_zero()
+                    && let Some(slot) = result.get_mut(i).and_then(|row| row.get_mut(j))
+                {
+                    *slot += left_value * right_value;
                 }
             }
         }
@@ -265,7 +274,13 @@ pub fn determinant(matrix: &Matrix) -> Option<BigRational> {
     if n == 0 {
         return Some(BigRational::one());
     }
-    let mut work = matrix.clone();
+    // Pad ragged rows with zeros so Bareiss never indexes out of bounds.
+    let mut work = zeros(n, n);
+    for (i, row) in matrix.iter().enumerate() {
+        for (j, value) in row.iter().enumerate().take(n) {
+            work[i][j] = value.clone();
+        }
+    }
     let mut sign = 1i64;
     let mut previous_pivot = BigRational::one();
     for column in 0..n - 1 {
@@ -298,10 +313,10 @@ pub fn determinant(matrix: &Matrix) -> Option<BigRational> {
     Some(result)
 }
 
-/// Trace of a square matrix.
+/// Trace of a square matrix (ragged rows are tolerated).
 pub fn trace(matrix: &Matrix) -> BigRational {
     (0..rows(matrix).min(cols(matrix)))
-        .map(|index| matrix[index][index].clone())
+        .filter_map(|index| matrix.get(index).and_then(|row| row.get(index)).cloned())
         .sum()
 }
 
@@ -341,6 +356,14 @@ pub fn ldl(matrix: &Matrix) -> Option<(Matrix, Vec<BigRational>)> {
     if n != cols(matrix) {
         return None;
     }
+    // Pad ragged rows with zeros (missing entries are zeros).
+    let mut work = zeros(n, n);
+    for (i, row) in matrix.iter().enumerate() {
+        for (j, value) in row.iter().enumerate().take(n) {
+            work[i][j] = value.clone();
+        }
+    }
+    let matrix = &work;
     let mut lower = identity(n);
     let mut diagonal = vec![BigRational::zero(); n];
     for j in 0..n {
@@ -371,9 +394,18 @@ pub fn leading_principal_minors(matrix: &Matrix) -> Vec<BigRational> {
     let n = rows(matrix);
     let mut minors = Vec::with_capacity(n);
     for size in 1..=n {
-        let block: Matrix = matrix[..size]
-            .iter()
-            .map(|row| row[..size].to_vec())
+        let block: Matrix = (0..size)
+            .map(|row| {
+                (0..size)
+                    .map(|column| {
+                        matrix
+                            .get(row)
+                            .and_then(|values| values.get(column))
+                            .cloned()
+                            .unwrap_or_else(BigRational::zero)
+                    })
+                    .collect()
+            })
             .collect();
         match determinant(&block) {
             Some(value) => minors.push(value),
@@ -427,15 +459,25 @@ pub fn definiteness(matrix: &Matrix) -> Definiteness {
 }
 
 /// Nullspace basis over `GF(p)` for a prime `p`.
+///
+/// Ragged rows are zero-padded to the widest row, so the function never
+/// panics on malformed input.
 pub fn gf_p_nullspace(matrix_rows: &[Vec<i64>], p: i64) -> Vec<Vec<i64>> {
-    if matrix_rows.is_empty() || matrix_rows[0].is_empty() || p <= 1 {
+    if matrix_rows.is_empty() || p <= 1 {
+        return Vec::new();
+    }
+    let col_count = matrix_rows.iter().map(Vec::len).max().unwrap_or(0);
+    if col_count == 0 {
         return Vec::new();
     }
     let row_count = matrix_rows.len();
-    let col_count = matrix_rows[0].len();
     let mut work: Vec<Vec<i64>> = matrix_rows
         .iter()
-        .map(|row| row.iter().map(|value| value.rem_euclid(p)).collect())
+        .map(|row| {
+            let mut padded: Vec<i64> = row.iter().map(|value| value.rem_euclid(p)).collect();
+            padded.resize(col_count, 0);
+            padded
+        })
         .collect();
     let mut pivots = Vec::new();
     let mut current_row = 0;
@@ -451,7 +493,7 @@ pub fn gf_p_nullspace(matrix_rows: &[Vec<i64>], p: i64) -> Vec<Vec<i64>> {
         work.swap(current_row, pivot_row);
         let inverse = mod_inverse(work[current_row][column], p);
         for value in &mut work[current_row] {
-            *value = (*value * inverse).rem_euclid(p);
+            *value = ((i128::from(*value) * i128::from(inverse)).rem_euclid(i128::from(p))) as i64;
         }
         let pivot_values = work[current_row].clone();
         for (row_index, row) in work.iter_mut().enumerate() {
@@ -460,7 +502,8 @@ pub fn gf_p_nullspace(matrix_rows: &[Vec<i64>], p: i64) -> Vec<Vec<i64>> {
             }
             let factor = row[column];
             for (value, pivot_value) in row.iter_mut().zip(&pivot_values) {
-                *value = (*value - factor * pivot_value).rem_euclid(p);
+                *value = ((i128::from(*value) - i128::from(factor) * i128::from(*pivot_value))
+                    .rem_euclid(i128::from(p))) as i64;
             }
         }
         pivots.push(column);
@@ -478,14 +521,23 @@ pub fn gf_p_nullspace(matrix_rows: &[Vec<i64>], p: i64) -> Vec<Vec<i64>> {
     basis
 }
 
+/// Modular inverse via the extended Euclidean algorithm (`value` when the
+/// element is not invertible).
 fn mod_inverse(value: i64, p: i64) -> i64 {
-    let value = value.rem_euclid(p);
-    for candidate in 1..p {
-        if (value * candidate).rem_euclid(p) == 1 {
-            return candidate;
-        }
+    let modulus = i128::from(p.abs().max(1));
+    let mut old_r = i128::from(value).rem_euclid(modulus);
+    let mut r = modulus;
+    let mut old_s = 1i128;
+    let mut s = 0i128;
+    while r != 0 {
+        let quotient = old_r / r;
+        (old_r, r) = (r, old_r - quotient * r);
+        (old_s, s) = (s, old_s - quotient * s);
     }
-    value
+    if old_r != 1 {
+        return value.rem_euclid(p);
+    }
+    old_s.rem_euclid(modulus) as i64
 }
 
 /// Approximate eigenvalues of a symmetric matrix via cyclic Jacobi rotations.
@@ -495,7 +547,7 @@ fn mod_inverse(value: i64, p: i64) -> i64 {
 /// results are always labelled approximate.
 pub fn jacobi_eigenvalues(matrix: &Matrix) -> Vec<f64> {
     let n = rows(matrix);
-    if n != cols(matrix) || n == 0 {
+    if n != cols(matrix) || n == 0 || matrix.iter().any(|row| row.len() != n) {
         return Vec::new();
     }
     let Some(mut work) = matrix
@@ -891,5 +943,29 @@ mod tests {
         // The ragged nullspace path must not panic either.
         let basis = nullspace(&ragged);
         assert_eq!(basis.len(), 1);
+    }
+
+    #[test]
+    fn ragged_matrices_never_panic() {
+        let ragged: Matrix = vec![vec![q(1, 1), q(2, 1)], vec![q(3, 1)]];
+        // Padded with a zero, det([[1, 2], [3, 0]]) = -6.
+        assert_eq!(determinant(&ragged), Some(q(-6, 1)));
+        assert_eq!(
+            transpose(&ragged),
+            vec![vec![q(1, 1), q(3, 1)], vec![q(2, 1), q(0, 1)]]
+        );
+        assert_eq!(trace(&ragged), q(1, 1));
+        assert!(ldl(&ragged).is_some());
+        assert_eq!(leading_principal_minors(&ragged), vec![q(1, 1), q(-6, 1)]);
+        // Widest row determines the column count; missing entries are zero.
+        assert_eq!(
+            gf_p_nullspace(&[vec![1, 2], vec![2]], 5),
+            Vec::<Vec<i64>>::new()
+        );
+        assert_eq!(gf_p_nullspace(&[vec![1, 2, 1], vec![2]], 5).len(), 1);
+        assert!(jacobi_eigenvalues(&ragged).is_empty());
+        let left: Matrix = vec![vec![q(1, 1), q(1, 1)]];
+        let right: Matrix = vec![vec![q(1, 1)], vec![q(2, 1), q(3, 1)]];
+        assert_eq!(mul(&left, &right), vec![vec![q(3, 1)]]);
     }
 }

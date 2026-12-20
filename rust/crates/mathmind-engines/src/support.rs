@@ -305,11 +305,14 @@ pub fn parse_decimal_rational(text: &str) -> Option<BigRational> {
     }
     let digits = format!("{integer_part}{fraction_part}");
     let numerator: BigInt = digits.parse().ok()?;
-    let scale = fraction_part.len() as i64 - exponent;
+    // Use i128: a pathological exponent such as i64::MIN must not overflow.
+    let scale = fraction_part.len() as i128 - i128::from(exponent);
     let mut value = if scale >= 0 {
-        BigRational::new(numerator, pow10(scale.unsigned_abs())?)
+        let scale = u64::try_from(scale).ok()?;
+        BigRational::new(numerator, pow10(scale)?)
     } else {
-        BigRational::from_integer(numerator * pow10(scale.unsigned_abs())?)
+        let scale = u64::try_from(-scale).ok()?;
+        BigRational::from_integer(numerator * pow10(scale)?)
     };
     if sign < 0 {
         value = -value;
@@ -638,6 +641,13 @@ mod tests {
             BigRational::from_integer(BigInt::from(1000))
         );
         assert_eq!(parse_decimal_rational("abc"), None);
+        // Extreme exponents must return None instead of overflowing.
+        assert_eq!(parse_decimal_rational("1e-9223372036854775808"), None);
+        assert_eq!(parse_decimal_rational("1e9223372036854775807"), None);
+        assert_eq!(
+            parse_decimal_rational("1.5e2").unwrap(),
+            BigRational::from_integer(BigInt::from(150))
+        );
     }
 
     #[test]

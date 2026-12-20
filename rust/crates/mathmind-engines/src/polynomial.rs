@@ -27,6 +27,44 @@ pub struct Poly {
     terms: BTreeMap<Vec<u32>, BigRational>,
 }
 
+/// Union of two variable orders (left order first).
+fn union_variables(left: &[String], right: &[String]) -> Vec<String> {
+    let mut vars = left.to_vec();
+    for name in right {
+        if !vars.contains(name) {
+            vars.push(name.clone());
+        }
+    }
+    vars
+}
+
+/// Re-index a term map from one variable order to another.
+fn reindex_terms(
+    terms: &BTreeMap<Vec<u32>, BigRational>,
+    from: &[String],
+    to: &[String],
+) -> BTreeMap<Vec<u32>, BigRational> {
+    if from == to {
+        return terms.clone();
+    }
+    let positions: Vec<Option<usize>> = from
+        .iter()
+        .map(|name| to.iter().position(|target| target == name))
+        .collect();
+    let mut result: BTreeMap<Vec<u32>, BigRational> = BTreeMap::new();
+    for (exponents, coefficient) in terms {
+        let mut mapped = vec![0u32; to.len()];
+        for (value, position) in exponents.iter().zip(&positions) {
+            if let Some(position) = position {
+                mapped[*position] = *value;
+            }
+        }
+        *result.entry(mapped).or_insert_with(BigRational::zero) += coefficient;
+    }
+    result.retain(|_, coefficient| !coefficient.is_zero());
+    result
+}
+
 impl Poly {
     /// Zero polynomial over `vars`.
     pub fn zero(vars: &[String]) -> Self {
@@ -158,17 +196,21 @@ impl Poly {
             .unwrap_or_else(BigRational::zero)
     }
 
-    /// Sum of two polynomials (the variable order of `self` is kept).
+    /// Sum of two polynomials (variables are unified by name).
     pub fn add(&self, other: &Self) -> Self {
-        let mut result = self.clone();
-        for (exponents, coefficient) in &other.terms {
+        let vars = union_variables(&self.vars, &other.vars);
+        let mut result = Self {
+            vars: vars.clone(),
+            terms: reindex_terms(&self.terms, &self.vars, &vars),
+        };
+        for (exponents, coefficient) in reindex_terms(&other.terms, &other.vars, &vars) {
             let entry = result
                 .terms
                 .entry(exponents.clone())
                 .or_insert_with(BigRational::zero);
             *entry += coefficient;
             if entry.is_zero() {
-                result.terms.remove(exponents);
+                result.terms.remove(&exponents);
             }
         }
         result
@@ -208,9 +250,12 @@ impl Poly {
 
     /// Product of two polynomials, capped at [`MAX_POLY_TERMS`].
     pub fn mul(&self, other: &Self) -> Option<Self> {
-        let mut result = Self::zero(&self.vars);
-        for (left_exp, left_coeff) in &self.terms {
-            for (right_exp, right_coeff) in &other.terms {
+        let vars = union_variables(&self.vars, &other.vars);
+        let left_terms = reindex_terms(&self.terms, &self.vars, &vars);
+        let right_terms = reindex_terms(&other.terms, &other.vars, &vars);
+        let mut result = Self::zero(&vars);
+        for (left_exp, left_coeff) in &left_terms {
+            for (right_exp, right_coeff) in &right_terms {
                 let mut exponents: Vec<u32> = Vec::with_capacity(left_exp.len());
                 for (left, right) in left_exp.iter().zip(right_exp) {
                     // Exponents are capped well below `u32::MAX` by the
@@ -250,7 +295,11 @@ impl Poly {
     pub fn total_degree(&self) -> u32 {
         self.terms
             .keys()
-            .map(|exponents| exponents.iter().sum())
+            .map(|exponents| {
+                exponents
+                    .iter()
+                    .fold(0u32, |total, exponent| total.saturating_add(*exponent))
+            })
             .max()
             .unwrap_or(0)
     }
@@ -269,10 +318,11 @@ impl Poly {
 
     /// Common total degree when every term has the same degree, else `None`.
     pub fn homogeneous_degree(&self) -> Option<u32> {
-        let mut degrees = self
-            .terms
-            .keys()
-            .map(|exponents| exponents.iter().sum::<u32>());
+        let mut degrees = self.terms.keys().map(|exponents| {
+            exponents
+                .iter()
+                .fold(0u32, |total, exponent| total.saturating_add(*exponent))
+        });
         let first = degrees.next()?;
         if degrees.all(|degree| degree == first) {
             Some(first)
@@ -294,7 +344,13 @@ impl Poly {
                     .get(&self.vars[position])
                     .cloned()
                     .unwrap_or_else(BigRational::zero);
-                term *= value.pow(exponent as i32);
+                // Exponents built through the public API are bounded by
+                // MAX_POLY_POWER; a malformed polynomial must not wrap or
+                // allocate an impossible power.
+                let Ok(exponent) = i32::try_from(exponent) else {
+                    return BigRational::zero();
+                };
+                term *= value.pow(exponent);
             }
             total += term;
         }
@@ -502,6 +558,31 @@ mod tests {
         let poly = Poly::from_expr(&"x + y + z + w".parse().unwrap(), &vars_list).unwrap();
         assert!(poly.pow(31).is_none());
         assert!(poly.pow(3).is_some());
+    }
+
+    #[test]
+    fn mixed_variable_orders_are_unified_before_arithmetic() {
+        let x_vars = vars(&["x"]);
+        let y_vars = vars(&["y"]);
+        let x = Poly::from_expr(&"x".parse().unwrap(), &x_vars).unwrap();
+        let y = Poly::from_expr(&"y".parse().unwrap(), &y_vars).unwrap();
+        let sum = x.add(&y);
+        assert_eq!(sum.vars(), &vars(&["x", "y"]));
+        let point = BTreeMap::from([
+            ("x".to_owned(), BigRational::from_integer(BigInt::from(1))),
+            ("y".to_owned(), BigRational::from_integer(BigInt::from(2))),
+        ]);
+        assert_eq!(
+            sum.evaluate(&point),
+            BigRational::from_integer(BigInt::from(3))
+        );
+        let product = x.mul(&y).unwrap();
+        assert_eq!(product.vars(), &vars(&["x", "y"]));
+        assert_eq!(
+            product.evaluate(&point),
+            BigRational::from_integer(BigInt::from(2))
+        );
+        assert_eq!(product.to_canonical_string(), "x*y");
     }
 
     #[test]

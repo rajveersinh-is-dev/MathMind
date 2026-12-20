@@ -829,8 +829,9 @@ fn permutations_of(items: &[String]) -> Vec<Vec<String>> {
 /// Compare two expressions with exact trial points and exact simplification.
 ///
 /// - `CANDIDATE` when the difference simplifies to exactly zero,
-/// - `REFUTED` only with concrete evidence (non-zero constant difference or an
-///   exact trial point with a non-zero difference),
+/// - `REFUTED` only with concrete evidence (non-zero constant difference, an
+///   exact trial point with a non-zero difference, or a trial point where
+///   exactly one side is undefined, i.e. a domain mismatch),
 /// - `INCONCLUSIVE` otherwise, in particular for a non-constant non-zero
 ///   residual: a non-zero normal form is not a proof of non-equivalence.
 pub fn check_symbolic_equivalence(lhs: &Expr, rhs: &Expr) -> (VerificationStatus, EvidenceItem) {
@@ -873,7 +874,10 @@ pub fn check_symbolic_equivalence(lhs: &Expr, rhs: &Expr) -> (VerificationStatus
         }
     }
 
-    const TEST_VALUES: [(i64, i64); 8] = [
+    // 0 is included deliberately: many algebraic identities (x/x = 1, ...)
+    // only fail at a pole, and a trial set without 0 would certify them.
+    const TEST_VALUES: [(i64, i64); 9] = [
+        (0, 1),
         (2, 1),
         (3, 1),
         (5, 1),
@@ -898,36 +902,79 @@ pub fn check_symbolic_equivalence(lhs: &Expr, rhs: &Expr) -> (VerificationStatus
             .collect();
         let lhs_value = eval_at(lhs, &point);
         let rhs_value = eval_at(rhs, &point);
-        let difference_value = eval_at(&difference, &point);
-        let (Some(lhs_value), Some(rhs_value), Some(difference_value)) =
-            (lhs_value, rhs_value, difference_value)
-        else {
-            continue;
-        };
-        trials += 1;
-        if difference_value.is_zero() {
-            continue;
+        match (lhs_value, rhs_value) {
+            // Both sides share a domain hole (e.g. 1/x vs 1/x at 0): that is
+            // a conditional identity, not a refutation.
+            (None, None) => continue,
+            (Some(lhs_value), Some(rhs_value)) => {
+                trials += 1;
+                if lhs_value == rhs_value {
+                    continue;
+                }
+                return (
+                    VerificationStatus::Refuted,
+                    EvidenceItem {
+                        kind: "counterexample".to_owned(),
+                        description:
+                            "Multi-point exact rational check found a verified counterexample"
+                                .to_owned(),
+                        symbolic_check: Some(false),
+                        numerical_trials: Some(trials),
+                        counterexample: Some(crate::support::json_map(
+                            point
+                                .iter()
+                                .map(|(symbol, value)| (symbol.clone(), json!(value.to_string())))
+                                .chain([
+                                    ("lhs_value".to_owned(), json!(lhs_value.to_string())),
+                                    ("rhs_value".to_owned(), json!(rhs_value.to_string())),
+                                ]),
+                        )),
+                        data: JsonMap::new(),
+                    },
+                );
+            }
+            // Exactly one side undefined is a domain mismatch, which refutes
+            // unconditional equivalence (x/x is undefined at 0, 1 is not).
+            (lhs_value, rhs_value) => {
+                return (
+                    VerificationStatus::Refuted,
+                    EvidenceItem {
+                        kind: "counterexample".to_owned(),
+                        description: "Trial point is outside the domain of exactly one side; \
+                                      the expressions are not unconditionally equivalent"
+                            .to_owned(),
+                        symbolic_check: Some(false),
+                        numerical_trials: Some(trials + 1),
+                        counterexample: Some(crate::support::json_map(
+                            point
+                                .iter()
+                                .map(|(symbol, value)| (symbol.clone(), json!(value.to_string())))
+                                .chain([
+                                    (
+                                        "lhs_value".to_owned(),
+                                        json!(
+                                            lhs_value
+                                                .as_ref()
+                                                .map(ToString::to_string)
+                                                .unwrap_or_else(|| "undefined".to_owned())
+                                        ),
+                                    ),
+                                    (
+                                        "rhs_value".to_owned(),
+                                        json!(
+                                            rhs_value
+                                                .as_ref()
+                                                .map(ToString::to_string)
+                                                .unwrap_or_else(|| "undefined".to_owned())
+                                        ),
+                                    ),
+                                ]),
+                        )),
+                        data: crate::support::json_map([("domain_mismatch", json!(true))]),
+                    },
+                );
+            }
         }
-        return (
-            VerificationStatus::Refuted,
-            EvidenceItem {
-                kind: "counterexample".to_owned(),
-                description: "Multi-point exact rational check found a verified counterexample"
-                    .to_owned(),
-                symbolic_check: Some(false),
-                numerical_trials: Some(trials),
-                counterexample: Some(crate::support::json_map(
-                    point
-                        .iter()
-                        .map(|(symbol, value)| (symbol.clone(), json!(value.to_string())))
-                        .chain([
-                            ("lhs_value".to_owned(), json!(lhs_value.to_string())),
-                            ("rhs_value".to_owned(), json!(rhs_value.to_string())),
-                        ]),
-                )),
-                data: JsonMap::new(),
-            },
-        );
     }
 
     let simplified = difference.simplify();
@@ -1301,8 +1348,17 @@ fn matrix_is_symmetric(matrix: &[Vec<Expr>]) -> bool {
     }
     (0..rows).all(|i| {
         (0..cols).all(|j| {
-            let difference =
-                Expr::binary(BinaryOp::Sub, matrix[i][j].clone(), matrix[j][i].clone());
+            let left = matrix
+                .get(i)
+                .and_then(|row| row.get(j))
+                .cloned()
+                .unwrap_or_else(|| Expr::int(0));
+            let right = matrix
+                .get(j)
+                .and_then(|row| row.get(i))
+                .cloned()
+                .unwrap_or_else(|| Expr::int(0));
+            let difference = Expr::binary(BinaryOp::Sub, left, right);
             expression_is_zero(&difference.simplify())
         })
     })
@@ -1717,8 +1773,10 @@ pub fn parse_and_analyze(input: &AnalyzeStructureInput) -> Result<StructureResul
                 }],
                 edges: Vec::new(),
             };
-            histogram =
-                BTreeMap::from([("Matrix".to_owned(), 1), ("Entry".to_owned(), rows * cols)]);
+            histogram = BTreeMap::from([
+                ("Matrix".to_owned(), 1),
+                ("Entry".to_owned(), rows.saturating_mul(cols)),
+            ]);
             variables = matrix
                 .iter()
                 .flatten()
@@ -2235,6 +2293,21 @@ mod tests {
     }
 
     #[test]
+    fn poles_are_trial_points_and_domain_mismatches_refute() {
+        // x/x simplifies to 1, but it is undefined at x = 0 while 1 is not:
+        // the equivalence is conditional and must not be certified.
+        let (status, evidence) = check_symbolic_equivalence(&"x/x".parse().unwrap(), &Expr::int(1));
+        assert_eq!(status, VerificationStatus::Refuted);
+        assert_eq!(evidence.symbolic_check, Some(false));
+        assert_eq!(evidence.data.get("domain_mismatch"), Some(&json!(true)));
+
+        // A shared domain hole is a conditional identity, not a refutation.
+        let (status, _) =
+            check_symbolic_equivalence(&"1/x".parse().unwrap(), &"1/x".parse().unwrap());
+        assert_eq!(status, VerificationStatus::Candidate);
+    }
+
+    #[test]
     fn equation_domain_normalizes_residual() {
         let result = analyze("x^2 - 1 = (x - 1)(x + 1)");
         assert_eq!(result.domain, "equation");
@@ -2373,11 +2446,11 @@ mod tests {
 
     #[test]
     fn vanishing_trial_points_never_refute_a_non_constant_residual() {
-        // This product vanishes at all eight exact trial values, so no
-        // counterexample is found; a non-zero non-constant normal form must
-        // still be reported INCONCLUSIVE, never REFUTED.
+        // This product vanishes at all nine exact trial values (0 included),
+        // so no counterexample is found; a non-zero non-constant normal form
+        // must still be reported INCONCLUSIVE, never REFUTED.
         let witness: Expr =
-            "(x - 2)*(x - 3)*(x - 5)*(x - 7)*(x - 11/3)*(x + 3/2)*(x - 13/5)*(x + 5/7)"
+            "x*(x - 2)*(x - 3)*(x - 5)*(x - 7)*(x - 11/3)*(x + 3/2)*(x - 13/5)*(x + 5/7)"
                 .parse()
                 .unwrap();
         let (status, evidence) = check_symbolic_equivalence(&witness, &Expr::int(0));
