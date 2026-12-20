@@ -19,8 +19,9 @@ use mathmind_core::schemas::{JsonMap, LeanVerifyRequest, VerificationArtifactDTO
 use serde_json::Value;
 
 use crate::process::{
-    CancellationToken, LEAN_KERNEL_TRUST_FLAGS, LeanError, LeanToolchain, acquire_lean_slot,
-    max_concurrent_lean_runs, remove_temporary_files, run_lean_process,
+    CancellationToken, DEFAULT_MAX_MEMORY_MB, LEAN_KERNEL_TRUST_FLAGS, LeanError, LeanToolchain,
+    acquire_lean_slot, max_concurrent_lean_runs, remove_temporary_files,
+    run_lean_process_with_memory_limit,
 };
 use crate::scanner::{
     ALLOWED_STANDARD_AXIOMS, ScanResult, declared_names, extract_import_modules,
@@ -46,6 +47,11 @@ pub struct LeanConfig {
     pub lake_executable: Option<PathBuf>,
     /// Cap on captured Lean output bytes.
     pub max_output_bytes: usize,
+    /// Memory cap per Lean process in MiB (default 2048).
+    ///
+    /// Passed to Lean as its native `-M` flag and, on Unix, additionally
+    /// enforced as a hard `ulimit -v` address-space backstop.
+    pub max_memory_mb: u64,
 }
 
 impl LeanConfig {
@@ -57,6 +63,7 @@ impl LeanConfig {
             lean_executable: None,
             lake_executable: None,
             max_output_bytes: crate::process::default_max_output_bytes(),
+            max_memory_mb: DEFAULT_MAX_MEMORY_MB,
         }
     }
 
@@ -116,6 +123,10 @@ impl LeanConfig {
         map.insert(
             "max_concurrent_lean".to_owned(),
             Value::from(max_concurrent_lean_runs() as u64),
+        );
+        map.insert(
+            "lean_max_memory_mb".to_owned(),
+            Value::from(self.max_memory_mb),
         );
         map.insert(
             "lean_backend".to_owned(),
@@ -535,8 +546,9 @@ pub fn verify_lean_code_with_cancellation(
     std::fs::create_dir_all(&tmp_dir)?;
     let mut temp_files = TempFiles { paths: Vec::new() };
 
-    let command_for =
-        |source: &Path| -> Option<Vec<String>> { toolchain.command_for(&workspace, source) };
+    let command_for = |source: &Path| -> Option<Vec<String>> {
+        toolchain.command_for_with_memory(&workspace, source, config.max_memory_mb)
+    };
 
     // Stage 2a: Lean-authoritative provenance. The target must not already
     // exist in the environment of the source's imports.
@@ -558,11 +570,12 @@ pub fn verify_lean_code_with_cancellation(
         artifact.exit_code = 127;
         return Ok(artifact);
     };
-    let probe = run_lean_process(
+    let probe = run_lean_process_with_memory_limit(
         &probe_cmd,
         &workspace,
         timeout,
         config.max_output_bytes,
+        Some(config.max_memory_mb),
         cancellation,
     )?;
     if probe.exit_code != 0 {
@@ -612,11 +625,12 @@ pub fn verify_lean_code_with_cancellation(
         artifact.exit_code = 127;
         return Ok(artifact);
     };
-    let run = run_lean_process(
+    let run = run_lean_process_with_memory_limit(
         &audit_cmd,
         &workspace,
         timeout,
         config.max_output_bytes,
+        Some(config.max_memory_mb),
         cancellation,
     )?;
     let exit_code = run.exit_code;
@@ -669,11 +683,12 @@ pub fn verify_lean_code_with_cancellation(
         );
         std::fs::write(&clean_file, clean_source)?;
         if let Some(clean_cmd) = command_for(&clean_file) {
-            let clean = run_lean_process(
+            let clean = run_lean_process_with_memory_limit(
                 &clean_cmd,
                 &workspace,
                 timeout,
                 config.max_output_bytes,
+                Some(config.max_memory_mb),
                 cancellation,
             )?;
             if clean.exit_code == 0 {
@@ -742,11 +757,12 @@ pub fn verify_lean_code_with_cancellation(
         let probe_file = temp_files.track(tmp_dir.join(format!("kernel_{}.lean", random_token())));
         std::fs::write(&probe_file, probe_source)?;
         if let Some(probe_cmd) = command_for(&probe_file) {
-            let probe = run_lean_process(
+            let probe = run_lean_process_with_memory_limit(
                 &probe_cmd,
                 &workspace,
                 timeout,
                 config.max_output_bytes,
+                Some(config.max_memory_mb),
                 cancellation,
             )?;
             let passed = probe.exit_code == 0
@@ -812,6 +828,79 @@ pub fn verify_lean_code_with_cancellation(
         environment,
         created_at: utc_now_iso(),
     })
+}
+
+/// A [`VerificationArtifactDTO`] that passed the complete 4-stage audit.
+///
+/// The tuple field is private to this module and the only constructor is the
+/// private [`VerifiedArtifact::seal`], reached exclusively through
+/// [`VerifiedArtifact::verify`] after an audit produced a passing artifact.
+/// The DTO itself is freely constructible, so downstream code cannot obtain a
+/// sealed wrapper for a rejected or partial artifact even by building a DTO
+/// that merely looks verified: the seal re-checks every stage's evidence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedArtifact(VerificationArtifactDTO);
+
+impl VerifiedArtifact {
+    /// Run the full 4-stage audit and seal the artifact only when it passed.
+    ///
+    /// `Ok(None)` means the audit ran and rejected the submission; the
+    /// unsealed DTO remains available from [`verify_lean_code`].
+    pub fn verify(
+        request: &LeanVerifyRequest,
+        config: &LeanConfig,
+    ) -> Result<Option<Self>, LeanError> {
+        let artifact = verify_lean_code(request, config)?;
+        Ok(Self::seal(artifact))
+    }
+
+    /// Run the full 4-stage audit with cancellation and seal on success.
+    pub fn verify_with_cancellation(
+        request: &LeanVerifyRequest,
+        config: &LeanConfig,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Option<Self>, LeanError> {
+        let artifact = verify_lean_code_with_cancellation(request, config, cancellation)?;
+        Ok(Self::seal(artifact))
+    }
+
+    /// Private sealing constructor: only a fully passing audit may seal.
+    fn seal(artifact: VerificationArtifactDTO) -> Option<Self> {
+        four_stage_audit_passed(&artifact).then_some(Self(artifact))
+    }
+
+    /// Borrow the sealed DTO.
+    #[must_use]
+    pub fn as_dto(&self) -> &VerificationArtifactDTO {
+        &self.0
+    }
+
+    /// Consume the wrapper and return the sealed DTO.
+    #[must_use]
+    pub fn into_dto(self) -> VerificationArtifactDTO {
+        self.0
+    }
+}
+
+/// Re-check the evidence of all four audit stages on a final artifact.
+///
+/// `verified` alone is not trusted: the individual stage fields must agree
+/// with it, so a hand-built DTO cannot be sealed by flipping one boolean.
+fn four_stage_audit_passed(artifact: &VerificationArtifactDTO) -> bool {
+    artifact.verified
+        && artifact.exit_code == 0
+        && !artifact.has_sorry
+        // Stage 1: lexical audit.
+        && artifact.forbidden_constructs.is_empty()
+        // Stage 2/3: the theorem is the declared one and the axiom audit ran.
+        && !artifact.axioms_used.iter().any(|axiom| axiom == "sorryAx")
+        && artifact.unintended_axioms.is_empty()
+        // Stage 4: statement match plus kernel binding probe, when attempted.
+        && artifact.statement_matched
+        && artifact
+            .environment
+            .get("kernel_probe")
+            .is_none_or(|value| value == &Value::Bool(true))
 }
 
 #[cfg(test)]
@@ -1008,5 +1097,73 @@ mod tests {
         assert_eq!(artifact.knowledge_item_id.as_deref(), Some("ki_1"));
         assert!(artifact.id.starts_with("va_"));
         assert_eq!(artifact.backend, "lean4");
+    }
+
+    fn sample_request() -> LeanVerifyRequest {
+        LeanVerifyRequest {
+            lean_source: "theorem t : True := trivial".to_owned(),
+            theorem_name: "t".to_owned(),
+            expected_statement: "True".to_owned(),
+            knowledge_item_id: None,
+            timeout_s: 30.0,
+        }
+    }
+
+    fn passing_artifact() -> VerificationArtifactDTO {
+        let request = sample_request();
+        let config = LeanConfig::new("unused");
+        let mut artifact = reject(&request, &config, "t", "True", "");
+        artifact.exit_code = 0;
+        artifact.verified = true;
+        artifact.statement_matched = true;
+        artifact
+            .environment
+            .insert("kernel_probe".to_owned(), Value::Bool(true));
+        artifact
+    }
+
+    #[test]
+    fn lean_config_defaults_to_the_documented_memory_cap() {
+        let config = LeanConfig::new("unused");
+        assert_eq!(config.max_memory_mb, DEFAULT_MAX_MEMORY_MB);
+        assert_eq!(
+            config.environment_snapshot().get("lean_max_memory_mb"),
+            Some(&Value::from(DEFAULT_MAX_MEMORY_MB))
+        );
+    }
+
+    #[test]
+    fn verified_artifact_seals_only_a_passing_audit() {
+        let passing = passing_artifact();
+        let sealed = VerifiedArtifact::seal(passing.clone()).expect("passing audit must seal");
+        assert_eq!(sealed.as_dto(), &passing);
+        assert_eq!(sealed.clone().into_dto(), passing);
+
+        // A rejected artifact never seals.
+        let request = sample_request();
+        let config = LeanConfig::new("unused");
+        let rejected = reject(&request, &config, "t", "True", "boom");
+        assert!(VerifiedArtifact::seal(rejected).is_none());
+
+        // Every stage must agree with `verified`; flipping one field is not
+        // enough to forge a seal.
+        let mut forged = passing_artifact();
+        forged.statement_matched = false;
+        assert!(VerifiedArtifact::seal(forged).is_none());
+
+        let mut forged = passing_artifact();
+        forged.has_sorry = true;
+        forged.forbidden_constructs = vec!["sorry".to_owned()];
+        assert!(VerifiedArtifact::seal(forged).is_none());
+
+        let mut forged = passing_artifact();
+        forged.unintended_axioms = vec!["custom_axiom".to_owned()];
+        assert!(VerifiedArtifact::seal(forged).is_none());
+
+        let mut forged = passing_artifact();
+        forged
+            .environment
+            .insert("kernel_probe".to_owned(), Value::Bool(false));
+        assert!(VerifiedArtifact::seal(forged).is_none());
     }
 }

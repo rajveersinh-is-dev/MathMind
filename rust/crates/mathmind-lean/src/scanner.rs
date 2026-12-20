@@ -16,13 +16,19 @@ pub const ALLOWED_IMPORT_ROOTS: &[&str] = &["Init", "Std", "MathMindLean"];
 
 /// Mathlib module prefixes accepted when Mathlib is available in the workspace.
 ///
-/// `Mathlib.Tactic` and everything metaprogramming-related stays blocked: it
-/// would let submitted source install tactics, macros and elaborators.
+/// Only purely mathematical libraries are listed. `Mathlib.Tactic` and
+/// everything metaprogramming-related stays blocked: it would let submitted
+/// source install tactics, macros and elaborators. Each prefix is present in
+/// the vendored Mathlib checkout (`lean_workspace/.lake/packages/mathlib`).
 pub const ALLOWED_MATHLIB_MODULE_PREFIXES: &[&str] = &[
     "Mathlib.Data",
     "Mathlib.Algebra",
     "Mathlib.NumberTheory",
     "Mathlib.Logic",
+    "Mathlib.Combinatorics",
+    "Mathlib.LinearAlgebra",
+    "Mathlib.Topology",
+    "Mathlib.Order",
 ];
 
 /// Execution-capable, metaprogramming and unsound declaration keywords.
@@ -1187,6 +1193,24 @@ mod tests {
         assert!(is_allowed_import("Mathlib.NumberTheory.Primes", true));
         assert!(is_allowed_import("Mathlib.Logic.Basic", true));
         assert!(is_allowed_import("Mathlib.Data", true));
+        // Purely mathematical prefixes added for Wave 25; each exists in the
+        // vendored Mathlib checkout.
+        for prefix in [
+            "Mathlib.Combinatorics",
+            "Mathlib.LinearAlgebra",
+            "Mathlib.Topology",
+            "Mathlib.Order",
+        ] {
+            assert!(is_allowed_import(prefix, true), "{prefix} must be allowed");
+            assert!(
+                is_allowed_import(&format!("{prefix}.Basic"), true),
+                "{prefix}.Basic must be allowed"
+            );
+            assert!(
+                !is_allowed_import(prefix, false),
+                "{prefix} must require Mathlib availability"
+            );
+        }
         assert!(!is_allowed_import("Mathlib.Data.Nat.Basic", false));
         assert!(!is_allowed_import("Mathlib.Tactic", true));
         assert!(!is_allowed_import("Mathlib", true));

@@ -20,6 +20,11 @@ pub const DEFAULT_MAX_CONCURRENT_LEAN: usize = 4;
 pub const MAX_CONCURRENT_LEAN_ENV: &str = "MATHMIND_MAX_CONCURRENT_LEAN";
 /// Default cap on captured Lean output bytes.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 262_144;
+/// Default memory cap for one Lean process, in MiB.
+///
+/// Matches the `2048 MB` ceiling of `ResourceBudget::max_memory_mb` and is
+/// comfortably above Mathlib's import footprint.
+pub const DEFAULT_MAX_MEMORY_MB: u64 = 2048;
 
 /// Flags that force Lean's kernel to check every imported module.
 ///
@@ -411,6 +416,61 @@ fn prepend_executable_dir(command: &mut Command, executable: &str) {
     }
 }
 
+/// Apply the platform-specific address-space backstop to `command`.
+///
+/// Only Unix gets the `ulimit -v` wrapper; elsewhere Lean's `-M` flag is the
+/// only memory cap and the command is returned unchanged.
+fn limited_command(command: &[String], max_memory_mb: Option<u64>) -> Vec<String> {
+    #[cfg(unix)]
+    if let Some(max_memory_mb) = max_memory_mb {
+        return unix_memory_limited_command(command, max_memory_mb);
+    }
+    let _ = max_memory_mb;
+    command.to_vec()
+}
+
+/// Wrap the Lean process in `command` so a POSIX shell applies `ulimit -v`.
+///
+/// `ulimit -v` is a shell builtin and the workspace forbids `unsafe`, so the
+/// only safe way to set the child's address-space limit is to let `sh` set it
+/// and then `exec` the real command. The limit is given in KiB, the unit of
+/// POSIX `ulimit -v`. Lean's own `-M` flag stays authoritative; this wrapper is
+/// a coarse hard backstop against runaway address-space growth. The
+/// `2>/dev/null` keeps shells that do not support `-v` from aborting the run.
+///
+/// When the command is a Lake invocation (`lake env lean ...`), only the Lean
+/// suffix is wrapped: Lake is a GHC program that reserves a very large virtual
+/// address space up front and must not run under the limit itself.
+#[must_use]
+pub fn unix_memory_limited_command(command: &[String], max_memory_mb: u64) -> Vec<String> {
+    if command.is_empty() {
+        return Vec::new();
+    }
+    let split = command
+        .iter()
+        .position(|argument| is_lean_executable(argument))
+        .unwrap_or(0);
+    let (prefix, target) = command.split_at(split);
+    let kilobytes = max_memory_mb.max(1).saturating_mul(1024);
+    let mut wrapped: Vec<String> = prefix.to_vec();
+    wrapped.extend([
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!("ulimit -v {kilobytes} 2>/dev/null; exec \"$@\""),
+        "sh".to_owned(),
+    ]);
+    wrapped.extend(target.iter().cloned());
+    wrapped
+}
+
+/// Whether `argument` names the `lean` executable (bare or a path with an
+/// optional Windows extension).
+fn is_lean_executable(argument: &str) -> bool {
+    Path::new(argument)
+        .file_stem()
+        .is_some_and(|stem| stem == "lean")
+}
+
 /// Run a Lean command with a timeout, output cap, process-tree kill and
 /// cancellation.
 ///
@@ -424,24 +484,54 @@ pub fn run_lean_process(
     max_output_bytes: usize,
     cancellation: Option<&CancellationToken>,
 ) -> Result<LeanRunOutput, LeanError> {
+    run_lean_process_with_memory_limit(command, cwd, timeout, max_output_bytes, None, cancellation)
+}
+
+/// Run a Lean command with an optional hard address-space cap.
+///
+/// `max_memory_mb` is the Unix `ulimit -v` backstop applied by
+/// [`unix_memory_limited_command`]; Lean's own `-M` flag (built into the
+/// command by [`LeanToolchain::command_for_with_memory`]) remains the
+/// authoritative allocator cap. On non-Unix platforms the parameter is
+/// accepted but no extra wrapper is applied.
+///
+/// Cancellation returns [`LeanError::Cancelled`]; a timeout or output-cap hit
+/// is reported in the returned [`LeanRunOutput`] so the audit can still report
+/// an artifact, matching the Python backend.
+pub fn run_lean_process_with_memory_limit(
+    command: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    max_output_bytes: usize,
+    max_memory_mb: Option<u64>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<LeanRunOutput, LeanError> {
     if let Some(token) = cancellation {
         token.raise_if_cancelled()?;
     }
-    let Some(executable) = command.first() else {
+    if command.is_empty() {
         return Ok(LeanRunOutput::failure("Empty Lean command."));
-    };
+    }
     // W22-L-02: resolve a relative cwd against the caller's directory here,
     // once. Relative paths inside the command (in particular the source file)
     // then resolve against a stable absolute root instead of depending on how
     // the child interprets its own working directory.
     let cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let launch = limited_command(command, max_memory_mb);
+    let Some(executable) = launch.first() else {
+        return Ok(LeanRunOutput::failure("Empty Lean command."));
+    };
     let mut cmd = Command::new(executable);
-    cmd.args(&command[1..])
+    cmd.args(&launch[1..])
         .current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    prepend_executable_dir(&mut cmd, executable);
+    // When the command is wrapped in `sh`, the directory of the real Lean or
+    // Lake executable must still be on the child's PATH.
+    if let Some(inner) = command.first() {
+        prepend_executable_dir(&mut cmd, inner);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -705,13 +795,29 @@ impl LeanToolchain {
     /// Build the Lean command for `source`, using `lake env lean` when the
     /// workspace is a Lake project.
     ///
-    /// The kernel trust flags ([`LEAN_KERNEL_TRUST_FLAGS`]) are always passed
-    /// before the source file. A relative `source` is joined onto `workspace`
-    /// first (W22-L-02): [`run_lean_process`] runs the child with `workspace`
-    /// as cwd, so passing the path through verbatim would resolve it a second
-    /// time and look for `<workspace>/<workspace>/...`.
+    /// The kernel trust flags ([`LEAN_KERNEL_TRUST_FLAGS`]) and the default
+    /// memory cap ([`DEFAULT_MAX_MEMORY_MB`]) are always passed before the
+    /// source file. A relative `source` is joined onto `workspace` first
+    /// (W22-L-02): [`run_lean_process`] runs the child with `workspace` as cwd,
+    /// so passing the path through verbatim would resolve it a second time and
+    /// look for `<workspace>/<workspace>/...`.
     #[must_use]
     pub fn command_for(&self, workspace: &Path, source: &Path) -> Option<Vec<String>> {
+        self.command_for_with_memory(workspace, source, DEFAULT_MAX_MEMORY_MB)
+    }
+
+    /// Like [`Self::command_for`], with an explicit Lean memory cap in MiB.
+    ///
+    /// `max_memory_mb` is passed as Lean's native `-M` flag (verified against
+    /// `lean --help`: `-M, --memory=num maximum amount of memory that should be
+    /// used by Lean (in megabytes)`). Values below 1 are clamped to 1.
+    #[must_use]
+    pub fn command_for_with_memory(
+        &self,
+        workspace: &Path,
+        source: &Path,
+        max_memory_mb: u64,
+    ) -> Option<Vec<String>> {
         let source = if source.is_absolute() {
             source.to_path_buf()
         } else {
@@ -737,6 +843,8 @@ impl LeanToolchain {
                 .iter()
                 .map(|flag| (*flag).to_owned()),
         );
+        command.push("-M".to_owned());
+        command.push(max_memory_mb.max(1).to_string());
         command.push(source.display().to_string());
         Some(command)
     }
@@ -935,6 +1043,8 @@ mod tests {
         assert_eq!(command[2], "lean");
         assert_eq!(command[3], "-t");
         assert_eq!(command[4], "0");
+        assert_eq!(command[5], "-M");
+        assert_eq!(command[6], DEFAULT_MAX_MEMORY_MB.to_string());
         // A relative source is joined onto the workspace (W22-L-02).
         assert_eq!(
             Path::new(command.last().unwrap().as_str()),
@@ -943,7 +1053,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
 
         // Without a Lake project the plain lean executable is used, still with
-        // the kernel trust flags.
+        // the kernel trust flags and the default memory cap.
         let bare = LeanToolchain {
             lean: Some(PathBuf::from("lean")),
             lake: None,
@@ -951,11 +1061,17 @@ mod tests {
         let command = bare
             .command_for(Path::new("no_such_workspace"), Path::new("audit.lean"))
             .unwrap();
-        assert_eq!(command[..3].join(" "), "lean -t 0");
+        assert_eq!(command[..5].join(" "), "lean -t 0 -M 2048");
         assert_eq!(
-            Path::new(command[3].as_str()),
+            Path::new(command[5].as_str()),
             Path::new("no_such_workspace").join("audit.lean")
         );
+
+        // An explicit memory cap replaces the default.
+        let capped = bare
+            .command_for_with_memory(Path::new("no_such_workspace"), Path::new("audit.lean"), 512)
+            .unwrap();
+        assert!(capped.windows(2).any(|pair| pair == ["-M", "512"]));
 
         // An absolute source is passed through untouched.
         let absolute = dir.join("absolute.lean");
@@ -963,6 +1079,64 @@ mod tests {
             .command_for(Path::new("no_such_workspace"), &absolute)
             .unwrap();
         assert_eq!(Path::new(command.last().unwrap().as_str()), absolute);
+    }
+
+    #[test]
+    fn unix_memory_wrapper_sets_ulimit_and_execs_the_command() {
+        let command = vec![
+            "/opt/lean/bin/lean".to_owned(),
+            "-t".to_owned(),
+            "0".to_owned(),
+            "audit.lean".to_owned(),
+        ];
+        let wrapped = unix_memory_limited_command(&command, 2048);
+        assert_eq!(wrapped[0], "sh");
+        assert_eq!(wrapped[1], "-c");
+        assert_eq!(wrapped[2], "ulimit -v 2097152 2>/dev/null; exec \"$@\"");
+        assert_eq!(wrapped[3], "sh");
+        assert_eq!(&wrapped[4..], command.as_slice());
+
+        // A zero cap still produces a syntactically valid wrapper (1 MiB).
+        let minimal = unix_memory_limited_command(&command, 0);
+        assert!(minimal[2].contains("ulimit -v 1024"));
+
+        // `lake env lean ...`: Lake stays outside the limit, Lean is wrapped.
+        let lake_command = vec![
+            "/opt/lean/bin/lake".to_owned(),
+            "env".to_owned(),
+            "lean".to_owned(),
+            "-t".to_owned(),
+            "0".to_owned(),
+            "audit.lean".to_owned(),
+        ];
+        let wrapped = unix_memory_limited_command(&lake_command, 2048);
+        assert_eq!(&wrapped[..2], ["/opt/lean/bin/lake", "env"]);
+        assert_eq!(wrapped[2], "sh");
+        assert_eq!(wrapped[3], "-c");
+        assert!(wrapped[4].contains("ulimit -v 2097152"));
+        assert_eq!(wrapped[5], "sh");
+        assert_eq!(&wrapped[6..], ["lean", "-t", "0", "audit.lean"]);
+
+        // An empty command cannot be wrapped.
+        assert!(unix_memory_limited_command(&[], 512).is_empty());
+    }
+
+    #[test]
+    fn runs_process_with_memory_limit() {
+        let command = shell_command("echo memory-limited");
+        let out = run_lean_process_with_memory_limit(
+            &command,
+            &std::env::temp_dir(),
+            Duration::from_secs(30),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            Some(512),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        assert!(out.stdout.contains("memory-limited"), "{out:?}");
+        assert!(!out.timed_out);
+        assert!(!out.output_exceeded);
     }
 
     #[test]

@@ -7,9 +7,16 @@ use std::path::{Path, PathBuf};
 
 use mathmind_core::schemas::LeanVerifyRequest;
 use mathmind_lean::{
-    CancellationToken, LeanConfig, LeanError, LeanToolchain, verify_lean_code,
-    verify_lean_code_with_cancellation,
+    CancellationToken, LeanConfig, LeanError, LeanErrorCategory, LeanToolchain, VerifiedArtifact,
+    diagnose_lean_error, verify_lean_code, verify_lean_code_with_cancellation,
 };
+
+fn diagnosed_categories(stderr: &str, stdout: &str) -> Vec<LeanErrorCategory> {
+    diagnose_lean_error(stderr, stdout)
+        .into_iter()
+        .map(|diagnostic| diagnostic.category)
+        .collect()
+}
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../lean_workspace")
@@ -86,6 +93,14 @@ fn real_lean_valid_nat_theorem_passes_all_four_stages() {
         .map(ToString::to_string)
         .unwrap_or_default();
     assert!(trust_flags.contains("-t 0"), "{trust_flags}");
+    // The memory cap is recorded in the environment snapshot.
+    assert_eq!(
+        artifact
+            .environment
+            .get("lean_max_memory_mb")
+            .map(ToString::to_string),
+        Some("2048".to_owned())
+    );
     assert!(artifact.id.starts_with("va_"));
     assert_eq!(artifact.backend, "lean4");
 }
@@ -448,6 +463,160 @@ fn real_lean_relative_workspace_path_verifies() {
         "stdout={}\nstderr={}",
         artifact.stdout, artifact.stderr
     );
+}
+
+/// The expanded allowlist prefixes must really exist in the vendored Mathlib
+/// checkout, so allowing them cannot point at non-existent modules.
+#[test]
+fn expanded_mathlib_allowlist_modules_exist() {
+    if !config().mathlib_available() {
+        eprintln!("skipping: Mathlib is not available in the Lean workspace");
+        return;
+    }
+    let mathlib = workspace().join(".lake").join("packages").join("mathlib");
+    for prefix in [
+        "Mathlib.Combinatorics",
+        "Mathlib.LinearAlgebra",
+        "Mathlib.Topology",
+        "Mathlib.Order",
+    ] {
+        let module_dir = mathlib.join(prefix.replace('.', "/"));
+        assert!(
+            module_dir.is_dir(),
+            "allowlisted {prefix} is missing from {:?}",
+            mathlib
+        );
+        assert!(mathmind_lean::scanner::is_allowed_import(prefix, true));
+        // The allowlist still requires Mathlib to be available.
+        assert!(!mathmind_lean::scanner::is_allowed_import(prefix, false));
+    }
+}
+
+/// W22-L-03: `LeanConfig::max_memory_mb` reaches Lean as `-M`, so a cap far
+/// below Mathlib's import footprint makes the run fail instead of exhausting
+/// the host, and the failure is diagnosed as `memory_limit`.
+#[test]
+fn real_lean_memory_cap_is_enforced_and_diagnosed() {
+    require_lean!();
+    if !config().mathlib_available() {
+        eprintln!("skipping: Mathlib is not available in the Lean workspace");
+        return;
+    }
+    let mut config = config();
+    // Mathlib's baseline import footprint is hundreds of MiB.
+    config.max_memory_mb = 256;
+    let artifact = verify_lean_code(
+        &request(
+            "import Mathlib.Data.Nat.Basic\ntheorem memory_capped : True := trivial\n",
+            "memory_capped",
+            "True",
+        ),
+        &config,
+    )
+    .unwrap();
+    assert!(!artifact.verified);
+    let categories = diagnosed_categories(&artifact.stderr, &artifact.stdout);
+    assert!(
+        categories.contains(&LeanErrorCategory::MemoryLimit),
+        "categories={categories:?}\nstderr={}\nstdout={}",
+        artifact.stderr,
+        artifact.stdout
+    );
+}
+
+#[test]
+fn real_lean_diagnoses_type_mismatch() {
+    require_lean!();
+    let artifact = verify_lean_code(
+        &request("theorem bad_type : 1 = 2 := rfl\n", "bad_type", "1 = 2"),
+        &config(),
+    )
+    .unwrap();
+    assert_ne!(artifact.exit_code, 0);
+    assert!(!artifact.verified);
+    let categories = diagnosed_categories(&artifact.stderr, &artifact.stdout);
+    assert!(
+        categories.contains(&LeanErrorCategory::TypeMismatch),
+        "categories={categories:?}\nstderr={}\nstdout={}",
+        artifact.stderr,
+        artifact.stdout
+    );
+}
+
+#[test]
+fn real_lean_diagnoses_unsolved_goals() {
+    require_lean!();
+    let artifact = verify_lean_code(
+        &request(
+            "theorem unfinished : 1 = 2 := by\n  skip\n",
+            "unfinished",
+            "1 = 2",
+        ),
+        &config(),
+    )
+    .unwrap();
+    assert_ne!(artifact.exit_code, 0);
+    assert!(!artifact.verified);
+    let categories = diagnosed_categories(&artifact.stderr, &artifact.stdout);
+    assert!(
+        categories.contains(&LeanErrorCategory::UnsolvedGoals),
+        "categories={categories:?}\nstderr={}\nstdout={}",
+        artifact.stderr,
+        artifact.stdout
+    );
+}
+
+/// A Stage-1 rejection is a security failure and must be diagnosed as such.
+#[test]
+fn security_rejection_is_diagnosed() {
+    let artifact = verify_lean_code(
+        &request(
+            "theorem rejected : True := by\n  sorry\n",
+            "rejected",
+            "True",
+        ),
+        &config(),
+    )
+    .unwrap();
+    assert!(!artifact.verified);
+    assert!(artifact.has_sorry);
+    let categories = diagnosed_categories(&artifact.stderr, &artifact.stdout);
+    assert!(
+        categories.contains(&LeanErrorCategory::SecurityRejected),
+        "categories={categories:?}\nstderr={}",
+        artifact.stderr
+    );
+}
+
+/// The sealed wrapper is only produced by a passing audit; the DTO views
+/// round-trip and a rejected audit yields `None`.
+#[test]
+fn real_lean_seals_only_verified_artifacts() {
+    require_lean!();
+    let sealed = VerifiedArtifact::verify(
+        &request(
+            "theorem sealed_true : True := trivial\n",
+            "sealed_true",
+            "True",
+        ),
+        &config(),
+    )
+    .unwrap()
+    .expect("a passing audit must seal");
+    assert!(sealed.as_dto().verified);
+    let dto = sealed.as_dto().clone();
+    assert_eq!(sealed.into_dto(), dto);
+
+    let rejected = VerifiedArtifact::verify(
+        &request(
+            "theorem sealed_true : True := trivial\n",
+            "sealed_true",
+            "1 = 1",
+        ),
+        &config(),
+    )
+    .unwrap();
+    assert!(rejected.is_none(), "a mismatched statement must not seal");
 }
 
 #[test]
