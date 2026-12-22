@@ -2429,7 +2429,7 @@ fn matrix_search(state: &mut AttackState, bounds: &SearchBounds) {
 // Minimization
 // ---------------------------------------------------------------------------
 
-fn shrink_candidates(value: &BigRational) -> Vec<BigRational> {
+fn shrink_candidates(value: &BigRational, domain: SearchDomain) -> Vec<BigRational> {
     let mut out = Vec::new();
     if value.is_integer() {
         out.push(BigRational::zero());
@@ -2481,6 +2481,14 @@ fn shrink_candidates(value: &BigRational) -> Vec<BigRational> {
         out.push(BigRational::zero());
         out.extend(halvings.into_iter().rev());
     }
+    // Domain guard: shrinking must never leave the searched domain.
+    // (Regression: a naturals witness for `n^3 <= n^2 + 10n` shrank to
+    // n = -1 via the opposite-sign candidates — an invalid witness.)
+    out.retain(|candidate| match domain {
+        SearchDomain::Naturals => candidate.is_integer() && !candidate.is_negative(),
+        SearchDomain::Integers => candidate.is_integer(),
+        _ => true,
+    });
     out
 }
 
@@ -2595,7 +2603,7 @@ impl AttackState {
         'rounds: for _ in 0..8 {
             let mut improved = false;
             for variable in binding.keys().cloned().collect::<Vec<_>>() {
-                for candidate_value in shrink_candidates(&current[&variable]) {
+                for candidate_value in shrink_candidates(&current[&variable], self.domain) {
                     if evaluations >= 300 {
                         break 'rounds;
                     }
@@ -2768,7 +2776,7 @@ impl AttackState {
                 let matrix = current[variable].clone();
                 for row in 0..matrix.len() {
                     for column in 0..matrix[row].len() {
-                        for candidate in shrink_candidates(&matrix[row][column]) {
+                        for candidate in shrink_candidates(&matrix[row][column], self.domain) {
                             if evaluations >= 300 {
                                 break 'entries;
                             }
@@ -3622,6 +3630,24 @@ mod tests {
         assert_eq!(
             witness.assignment,
             WitnessPayload::Scalar(BTreeMap::from([("n".to_owned(), BigRational::one())]))
+        );
+    }
+
+    #[test]
+    fn naturals_witness_shrinking_never_leaves_the_domain() {
+        // Regression (Evolution Wave 4 negative control): the minimal
+        // naturals witness for n^3 <= n^2 + 10n is n = 4. Shrinking must
+        // not accept the opposite-sign candidate n = -1, which violates
+        // the inequality over Z but is not a natural number.
+        let result = attack("n^3 <= n^2 + 10*n", SearchDomain::Naturals);
+        assert_eq!(result.verdict, CounterexampleVerdict::CounterexampleFound);
+        let witness = result.minimal_counterexample.unwrap();
+        assert_eq!(
+            witness.assignment,
+            WitnessPayload::Scalar(BTreeMap::from([(
+                "n".to_owned(),
+                BigRational::from_integer(BigInt::from(4))
+            )]))
         );
     }
 
