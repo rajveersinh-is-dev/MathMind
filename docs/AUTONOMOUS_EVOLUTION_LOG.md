@@ -113,3 +113,57 @@ parity) rather than weakening assertions.
 5. Doc drift: test counts (165 recorded vs 174 collected), version `0.1.0` vs `0.2.0` docs; carried ledger Mediums/Lows.
 
 **Status: complete.** Commits: see git log (no push without instruction).
+
+## Wave 2 — Python parity, differential harness, research-graph detection
+
+**Objectives:** masterplan Wave 2. Wave 1 commits pushed first
+(`79917c5`, `d95a532`, `2babd1c` → origin/main verified).
+
+**Files modified:**
+- `backend/mathmind/engines/invariant.py` — exact monomial-coefficient
+  polynomial invariants mirroring Rust (`_exact_polynomial_null_vectors`,
+  same caps `4096` terms / `200_000` entries, same metadata keys);
+  Vandermonde fallback retained. Test in
+  `tests/mathematical/test_engines_a_to_d.py`.
+- `backend/mathmind/verification/proof_attempts.py` (new) — Python
+  mirror of Rust `verify_result_candidates`: full artifact contract
+  (`artifact_contract_violations`), bare-header tactic attempts
+  (`omega`/`simp`/`decide`), VERIFIED downgrade guard, last-failed
+  artifact returned. `backend/mathmind/orchestrator/engine.py` — opt-in
+  `verify_with_lean` stage (default off; artifacts persisted via
+  repository when attached; step status recomputed). Tests:
+  `tests/unit/test_proof_attempts.py` (7 fake-verifier contract tests +
+  1 real-Lean omega promotion, all passing).
+- `tests/differential/test_rust_python_parity.py` (new) — Rust MCP
+  stdio vs Python engines over shared cases (rotation invariant,
+  rational fallback, structure-equivalence status). Skips honestly
+  when the binary is missing/stale (`MATHMIND_RUST_MCP_BIN` override).
+- `rust/crates/mathmind-knowledge/src/repository.rs` (+`lib.rs` exports)
+  and `backend/mathmind/knowledge/repository.py` —
+  `detect_contradictions()`: hard (VERIFIED+REFUTED) / soft
+  (REFUTED+unverified) groups by canonical form, plus exact dedup-key
+  collision groups. Tests in both suites.
+
+**Independent review findings (self-adversarial):** request-construction
+validation in Python proof attempts sat outside the try (oversized
+skeleton would crash the stage) — moved inside. Detector duplicate
+semantics refined to the exact dedup key after finding
+`knowledge_dedup_duplicate_groups` precedent (legitimate
+create-version rows must not be flagged).
+
+**Tests executed (final gate, 2026-12-22):**
+| Check | Result |
+|---|---|
+| `cargo fmt --check` / clippy (knowledge, all targets) | clean |
+| `cargo test --workspace` | **631 passed, 0 failed** |
+| `pytest -q` (with fresh Rust binary for differential) | **187 passed** (338 s) |
+| Ruff | clean |
+| Frontend typecheck / Vitest / build | pass (rerun) |
+
+**Remaining / Wave 3 priorities:** orchestration session
+checkpoint/resume; assumption-change invalidation in the research
+graph; contextual/Thompson strategy selection (offline replay first);
+evaluation expansion (multi-seed CIs, negative controls, ablations);
+version/test-count doc drift; carried ledger Mediums/Lows.
+
+**Status: complete.**

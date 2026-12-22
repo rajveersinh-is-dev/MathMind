@@ -138,6 +138,13 @@ and fixed: universe-suffixed axiom names (`Classical.choice.{u}`,
 Python parity for items 1 and 3 is explicitly carried into Wave 2.
 
 ### Wave 2 — research graph reasoning + differential parity
+**Status (2026-12-22): Done except assumption-change invalidation
+(carried to Wave 3).** Python exact invariants + proof attempts landed
+(parity with Wave 1 Rust); differential harness
+(`tests/differential/`) compares Rust MCP vs Python engines;
+`detect_contradictions()` added in both knowledge stores (hard/soft
+groups by canonical form + exact dedup-key collisions). Gate: Rust
+631 passed, Python 187 passed.
 - Contradiction/duplicate detection over knowledge DAG (same
   canonical form with REFUTED vs VERIFIED; assumption-change
   invalidation); Python/Rust differential test harness over shared

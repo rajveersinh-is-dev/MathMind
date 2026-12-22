@@ -338,3 +338,12 @@ Scope: `rust/crates/mathmind-engines` (`invariant.rs`, `representation.rs`), `ru
 - **`E1-01` axiom-parse defect fixed (both implementations)**: universe annotations (`Classical.choice.{u}`, `sorryAx.{u}`) are stripped at parse time; previously choice-dependent proofs were falsely rejected and synthetic-sorry artifacts reported `has_sorry=false`.
 - **`C6-R-H-01`/`C6-R-H-02` closed** (evidence in `docs/ISSUE_LEDGER.md`, Evolution Wave 1): artifacts verified committed/published at `0c7b572`; cancellation regression rewritten to cancel the main audit run deterministically (content-identified, isolated workspace).
 - **Verification**: Rust `630 passed` (workspace, gnu toolchain on this host), clippy/fmt clean; Python `174 passed`, Ruff clean; frontend typecheck/15 Vitest/build pass. Python parity for exact invariants/proof attempts carried to Evolution Wave 2.
+
+---
+
+## Evolution Wave 2 — Python Parity, Differential Harness, Contradiction Detection (2026-12-22)
+
+- **Python parity**: exact polynomial invariants (mirrors the Rust monomial-nullspace method and metadata) and proof-attempt verification (`verification/proof_attempts.py`; opt-in `verify_with_lean` in `AdaptiveOrchestrator`, default off, artifacts persisted when a repository is attached).
+- **Differential harness**: `tests/differential/test_rust_python_parity.py` runs shared cases through Python engines and the Rust MCP stdio server, comparing epistemic status and key candidates; skips honestly when no fresh Rust binary is available.
+- **Research graph**: `detect_contradictions()` in both knowledge stores (Rust + Python) — hard/soft canonical-form conflict groups and exact dedup-key collision groups.
+- **Verification**: Rust `631 passed`; Python `187 passed` (including differential tests against a fresh binary); Ruff/clippy/fmt clean; frontend pass. Wave 1 commits pushed to `origin/main` at the start of this wave.
