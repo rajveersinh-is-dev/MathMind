@@ -660,9 +660,52 @@ class KnowledgeRepository:
             for (fingerprint, canonical, tier, version), item_ids in by_dedup_key.items()
             if len(item_ids) > 1
         ]
+
+        # Stale dependents: BFS backwards over DEPENDS_ON/DERIVED_FROM
+        # edges from every hard-contradicted item (soft groups do not
+        # stale dependents). Mirror of the Rust detector.
+        stale_dependents: list[dict[str, Any]] = []
+        hard_ids = {
+            item_id
+            for group in contradictions
+            if group["severity"] == "hard"
+            for item_id in (*group["verified_ids"], *group["refuted_ids"])
+        }
+        if hard_ids:
+            dep_stmt = select(
+                KnowledgeDependencyModel.source_id,
+                KnowledgeDependencyModel.target_id,
+            ).where(
+                KnowledgeDependencyModel.relation_type.in_(
+                    ["DEPENDS_ON", "DERIVED_FROM"]
+                )
+            )
+            dependents_of: dict[str, list[str]] = {}
+            for source_id, target_id in self.session.execute(dep_stmt).all():
+                dependents_of.setdefault(target_id, []).append(source_id)
+            for targets in dependents_of.values():
+                targets.sort()
+            visited = set(hard_ids)
+            queue: list[tuple[str, int]] = [(item_id, 0) for item_id in sorted(hard_ids)]
+            while queue:
+                current, depth = queue.pop(0)
+                for dependent in dependents_of.get(current, []):
+                    if dependent not in visited:
+                        visited.add(dependent)
+                        stale_dependents.append(
+                            {
+                                "item_id": dependent,
+                                "via_item_id": current,
+                                "depth": depth + 1,
+                            }
+                        )
+                        queue.append((dependent, depth + 1))
+            stale_dependents.sort(key=lambda e: (e["depth"], e["item_id"]))
+
         return {
             "contradictions": contradictions,
             "duplicate_groups": duplicate_groups,
+            "stale_dependents": stale_dependents,
             "items_scanned": items_scanned,
         }
 

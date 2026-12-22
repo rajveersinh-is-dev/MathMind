@@ -341,9 +341,38 @@ def test_detect_contradictions_hard_and_soft(
         )
     )
 
+    # Stale-dependent chain onto the hard-contradicted verified item.
+    dependent = repo.create_item(
+        KnowledgeCreateRequest(
+            title="Dependent claim",
+            domain="naturals",
+            tier=KnowledgeTier.CANDIDATE_KNOWLEDGE,
+            verification_status=VerificationStatus.CANDIDATE,
+            statement_text="dependent on the Nat identity",
+            reproducibility=sample_reproducibility,
+        )
+    )
+    repo.add_dependency(dependent.id, verified.id, "DEPENDS_ON", {})
+    grandchild = repo.create_item(
+        KnowledgeCreateRequest(
+            title="Grandchild claim",
+            domain="naturals",
+            tier=KnowledgeTier.CANDIDATE_KNOWLEDGE,
+            verification_status=VerificationStatus.CANDIDATE,
+            statement_text="depends on the dependent",
+            reproducibility=sample_reproducibility,
+        )
+    )
+    repo.add_dependency(grandchild.id, dependent.id, "DERIVED_FROM", {})
+
     report = repo.detect_contradictions()
-    assert report["items_scanned"] == 5
+    assert report["items_scanned"] == 7
     assert report["duplicate_groups"] == []
+    stale = report["stale_dependents"]
+    assert [entry["item_id"] for entry in stale] == [dependent.id, grandchild.id]
+    assert stale[0]["depth"] == 1 and stale[0]["via_item_id"] == verified.id
+    assert stale[1]["depth"] == 2 and stale[1]["via_item_id"] == dependent.id
+    assert all(entry["item_id"] != candidate.id for entry in stale)
     hard = next(g for g in report["contradictions"] if g["severity"] == "hard")
     assert hard["verified_ids"] == [verified.id]
     assert hard["refuted_ids"] == [refuted_same.id]

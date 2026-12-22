@@ -1495,8 +1495,40 @@ fn detect_contradictions_groups_hard_and_soft_conflicts() {
     repo.create_item(&candidate_request("a + b = b + a"))
         .unwrap();
 
+    // Stale dependents: a chain depending on the hard-contradicted item.
+    let dependent = repo
+        .create_item(&candidate_request("dependent on the Nat identity"))
+        .unwrap();
+    repo.add_dependency(&dependent.id, &verified.id, "DEPENDS_ON", JsonMap::new())
+        .unwrap();
+    let grandchild = repo
+        .create_item(&candidate_request("depends on the dependent"))
+        .unwrap();
+    repo.add_dependency(
+        &grandchild.id,
+        &dependent.id,
+        "DERIVED_FROM",
+        JsonMap::new(),
+    )
+    .unwrap();
+
     let report = repo.detect_contradictions().unwrap();
-    assert_eq!(report.items_scanned, 5);
+    assert_eq!(report.items_scanned, 7);
+    let stale_ids: Vec<&str> = report
+        .stale_dependents
+        .iter()
+        .map(|entry| entry.item_id.as_str())
+        .collect();
+    assert_eq!(
+        stale_ids,
+        vec![dependent.id.as_str(), grandchild.id.as_str()]
+    );
+    assert_eq!(report.stale_dependents[0].depth, 1);
+    assert_eq!(report.stale_dependents[0].via_item_id, verified.id);
+    assert_eq!(report.stale_dependents[1].depth, 2);
+    assert_eq!(report.stale_dependents[1].via_item_id, dependent.id);
+    // Soft-conflict items are reported but do not stale dependents.
+    assert!(!stale_ids.contains(&candidate.id.as_str()));
     assert!(
         report.duplicate_groups.is_empty(),
         "{:?}",

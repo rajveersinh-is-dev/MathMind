@@ -944,11 +944,26 @@ pub struct DuplicateGroup {
     pub item_ids: Vec<String>,
 }
 
+/// An item whose epistemic basis is undermined by a hard contradiction
+/// in something it (transitively) depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StaleDependent {
+    /// The dependent item that should be re-examined.
+    pub item_id: String,
+    /// The contradicted item it depends on (directly or transitively).
+    pub via_item_id: String,
+    /// Dependency distance from the contradicted item (1 = direct).
+    pub depth: u32,
+}
+
 /// Result of [`KnowledgeRepository::detect_contradictions`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ContradictionReport {
     pub contradictions: Vec<ContradictionGroup>,
     pub duplicate_groups: Vec<DuplicateGroup>,
+    /// Items depending (transitively, via DEPENDS_ON/DERIVED_FROM) on a
+    /// hard-contradicted item. Soft conflicts do not stale dependents.
+    pub stale_dependents: Vec<StaleDependent>,
     pub items_scanned: usize,
 }
 
@@ -1442,7 +1457,7 @@ impl KnowledgeRepository {
                     .push(id);
             }
         }
-        let contradictions = by_canonical
+        let contradictions: Vec<ContradictionGroup> = by_canonical
             .into_iter()
             .filter_map(
                 |(canonical_form, (verified_ids, refuted_ids, unverified_ids))| {
@@ -1479,9 +1494,62 @@ impl KnowledgeRepository {
                 })
             })
             .collect();
+        // Stale dependents: BFS backwards over DEPENDS_ON/DERIVED_FROM
+        // edges from every hard-contradicted item.
+        let mut hard_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for group in &contradictions {
+            if group.severity == "hard" {
+                hard_ids.extend(group.verified_ids.iter().cloned());
+                hard_ids.extend(group.refuted_ids.iter().cloned());
+            }
+        }
+        let mut stale_dependents: Vec<StaleDependent> = Vec::new();
+        if !hard_ids.is_empty() {
+            let mut dependents_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            {
+                let mut dep_stmt = self.conn.prepare(
+                    "SELECT source_id, target_id FROM knowledge_dependencies \
+                     WHERE relation_type IN ('DEPENDS_ON', 'DERIVED_FROM')",
+                )?;
+                let dep_rows = dep_stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for dep_row in dep_rows {
+                    let (source_id, target_id) = dep_row?;
+                    dependents_of.entry(target_id).or_default().push(source_id);
+                }
+            }
+            for targets in dependents_of.values_mut() {
+                targets.sort();
+                targets.dedup();
+            }
+            let mut visited: std::collections::BTreeSet<String> = hard_ids.clone();
+            let mut queue: VecDeque<(String, u32)> =
+                hard_ids.iter().map(|id| (id.clone(), 0)).collect();
+            while let Some((current, depth)) = queue.pop_front() {
+                if let Some(dependents) = dependents_of.get(&current) {
+                    for dependent in dependents {
+                        if visited.insert(dependent.clone()) {
+                            stale_dependents.push(StaleDependent {
+                                item_id: dependent.clone(),
+                                via_item_id: current.clone(),
+                                depth: depth + 1,
+                            });
+                            queue.push_back((dependent.clone(), depth + 1));
+                        }
+                    }
+                }
+            }
+            stale_dependents.sort_by(|left, right| {
+                left.depth
+                    .cmp(&right.depth)
+                    .then_with(|| left.item_id.cmp(&right.item_id))
+            });
+        }
         Ok(ContradictionReport {
             contradictions,
             duplicate_groups,
+            stale_dependents,
             items_scanned,
         })
     }
