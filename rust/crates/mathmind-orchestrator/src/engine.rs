@@ -1389,6 +1389,43 @@ fn record_lean_diagnostics(
     );
 }
 
+/// Tactics tried, in order, to complete a bare theorem-header candidate
+/// (a skeleton with no proof term). Every attempt is gated by the full
+/// Lean artifact contract in [`artifact_contract_violations`]; a tactic
+/// "success" without a passing kernel artifact never promotes a
+/// candidate. `ring` is deliberately excluded: the bundled workspace is
+/// core-only and `ring` is unavailable there (verified empirically —
+/// it fails elaboration and surfaces a synthetic `sorryAx`).
+const PROOF_ATTEMPT_TACTICS: [&str; 3] = ["omega", "simp", "decide"];
+
+/// Expected statement for a bare-header proof attempt, taken from the
+/// candidate's own header: everything after `theorem <name>` (the
+/// binder groups plus `: body`, or just `body` when there are no
+/// binders). The Lean verifier's binder-header rewrite turns the
+/// binder form into a `forall` for its clean-context comparison.
+/// Returns `None` when no usable header follows the theorem name, in
+/// which case the caller falls back to the canonical expected text.
+fn bare_header_expected_statement(lean_source: &str, theorem_name: &str) -> Option<String> {
+    let mut search_from = 0usize;
+    while let Some(relative) = lean_source[search_from..].find("theorem") {
+        let idx = search_from + relative;
+        let after_keyword = lean_source[idx + "theorem".len()..].trim_start();
+        if let Some(after_name) = after_keyword.strip_prefix(theorem_name) {
+            let separator_ok = after_name
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || c == '(' || c == ':');
+            if separator_ok {
+                let tail = after_name.trim();
+                let expected = tail.strip_prefix(':').map_or(tail, str::trim);
+                return (!expected.is_empty()).then(|| expected.to_owned());
+            }
+        }
+        search_from = idx + "theorem".len();
+    }
+    None
+}
+
 fn verify_result_candidates(
     result: &mut OperatorResult,
     verifier: &dyn CancellableLeanVerifier,
@@ -1453,80 +1490,159 @@ fn verify_result_candidates(
             ));
             continue;
         };
-        let expected_statement = if candidate.canonical_form.trim().is_empty() {
+        let canonical_expected = if candidate.canonical_form.trim().is_empty() {
             candidate.expression.clone()
         } else {
             candidate.canonical_form.clone()
         };
-        let request = LeanVerifyRequest {
-            lean_source,
-            theorem_name: theorem_name.clone(),
-            expected_statement: expected_statement.clone(),
-            knowledge_item_id: None,
-            timeout_s: remaining.min(lean_timeout_s).clamp(0.5, 120.0),
+        // Proof-attempt v1: a bare theorem header (skeleton with no proof
+        // term) is completed with each bounded tactic in turn; every
+        // attempt must still pass the full artifact contract below
+        // before a candidate is promoted. Complete proofs keep the
+        // single-attempt path with the canonical expected statement.
+        let bare_header = !lean_source.contains(":=");
+        let attempts: Vec<(Option<&'static str>, String, String)> = if bare_header {
+            match bare_header_expected_statement(&lean_source, &theorem_name) {
+                Some(header_expected) => PROOF_ATTEMPT_TACTICS
+                    .iter()
+                    .map(|tactic| {
+                        (
+                            Some(*tactic),
+                            format!("{lean_source} := by {tactic}"),
+                            header_expected.clone(),
+                        )
+                    })
+                    .collect(),
+                None => vec![(None, lean_source.clone(), canonical_expected)],
+            }
+        } else {
+            vec![(None, lean_source.clone(), canonical_expected)]
         };
-        match verifier.verify_with_cancellation(&request, cancellation) {
-            Ok(artifact) => {
-                let violations =
-                    artifact_contract_violations(&artifact, &theorem_name, &expected_statement);
-                if violations.is_empty() {
-                    candidate.verification_status = VerificationStatus::Verified;
-                    candidate
-                        .metadata
-                        .insert("artifact_id".to_owned(), json!(artifact.id));
-                    candidate
-                        .metadata
-                        .insert("theorem_name".to_owned(), json!(theorem_name));
-                    verified_any = true;
-                    new_evidence.push(EvidenceItem {
-                        kind: "lean_kernel_verification".to_owned(),
-                        description: format!(
-                            "Lean 4 kernel check passed for theorem '{theorem_name}' (axioms: {:?}).",
-                            artifact.axioms_used
-                        ),
-                        symbolic_check: Some(true),
-                        numerical_trials: None,
-                        counterexample: None,
-                        data: json_map(vec![
-                            ("artifact_id", json!(artifact.id)),
-                            ("theorem_name", json!(theorem_name)),
-                            ("axioms_used", json!(artifact.axioms_used)),
-                            ("statement_matched", json!(artifact.statement_matched)),
-                            ("unintended_axioms", json!(artifact.unintended_axioms)),
-                        ]),
-                    });
-                } else {
+        let mut attempt_failures: Vec<String> = Vec::new();
+        let mut last_failed_artifact: Option<VerificationArtifactDTO> = None;
+        for (tactic, attempt_source, expected_statement) in attempts {
+            if let Some(token) = cancellation {
+                if token.is_cancelled() {
+                    new_limitations
+                        .push("Lean verification stopped: orchestration was cancelled.".to_owned());
+                    break;
+                }
+            }
+            let attempt_remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64();
+            if attempt_remaining <= 0.5 {
+                new_limitations
+                    .push("Lean verification stopped: wall-time budget exhausted.".to_owned());
+                break;
+            }
+            let request = LeanVerifyRequest {
+                lean_source: attempt_source,
+                theorem_name: theorem_name.clone(),
+                expected_statement: expected_statement.clone(),
+                knowledge_item_id: None,
+                timeout_s: attempt_remaining.min(lean_timeout_s).clamp(0.5, 120.0),
+            };
+            match verifier.verify_with_cancellation(&request, cancellation) {
+                Ok(artifact) => {
+                    let violations =
+                        artifact_contract_violations(&artifact, &theorem_name, &expected_statement);
+                    if violations.is_empty() {
+                        candidate.verification_status = VerificationStatus::Verified;
+                        candidate
+                            .metadata
+                            .insert("artifact_id".to_owned(), json!(artifact.id));
+                        candidate
+                            .metadata
+                            .insert("theorem_name".to_owned(), json!(theorem_name));
+                        if let Some(tactic) = tactic {
+                            candidate
+                                .metadata
+                                .insert("proof_tactic".to_owned(), json!(tactic));
+                        }
+                        verified_any = true;
+                        let tactic_note = match tactic {
+                            Some(tactic) => {
+                                format!(" Proof completed by attempted tactic '{tactic}'.")
+                            }
+                            None => String::new(),
+                        };
+                        new_evidence.push(EvidenceItem {
+                            kind: "lean_kernel_verification".to_owned(),
+                            description: format!(
+                                "Lean 4 kernel check passed for theorem '{theorem_name}' (axioms: {:?}).{tactic_note}",
+                                artifact.axioms_used
+                            ),
+                            symbolic_check: Some(true),
+                            numerical_trials: None,
+                            counterexample: None,
+                            data: json_map(vec![
+                                ("artifact_id", json!(artifact.id)),
+                                ("theorem_name", json!(theorem_name)),
+                                ("axioms_used", json!(artifact.axioms_used)),
+                                ("statement_matched", json!(artifact.statement_matched)),
+                                ("unintended_axioms", json!(artifact.unintended_axioms)),
+                            ]),
+                        });
+                        artifacts.push(artifact);
+                        last_failed_artifact = None;
+                        break;
+                    }
+                    if let Some(tactic) = tactic {
+                        attempt_failures
+                            .push(format!("{tactic} rejected: {}", violations.join(", ")));
+                        last_failed_artifact = Some(artifact);
+                    } else {
+                        new_limitations.push(format!(
+                            "Lean verification rejected '{theorem_name}': {}.",
+                            violations.join(", ")
+                        ));
+                        // The artifact carries Lean's raw streams even when the
+                        // audit rejected it, so real repair hints can be derived.
+                        record_lean_diagnostics(
+                            &theorem_name,
+                            &artifact.stderr,
+                            &artifact.stdout,
+                            candidate,
+                            &mut new_limitations,
+                        );
+                        artifacts.push(artifact);
+                        break;
+                    }
+                }
+                Err(error) => {
                     new_limitations.push(format!(
-                        "Lean verification rejected '{theorem_name}': {}.",
-                        violations.join(", ")
+                        "Lean verification of '{theorem_name}' could not run: {error}"
                     ));
-                    // The artifact carries Lean's raw streams even when the
-                    // audit rejected it, so real repair hints can be derived.
+                    // The verifier error carries no raw streams; its message is
+                    // the only Lean-shaped text available, so diagnose it as
+                    // stderr (it recognizes e.g. timeout and workspace failures).
                     record_lean_diagnostics(
                         &theorem_name,
-                        &artifact.stderr,
-                        &artifact.stdout,
+                        &error.to_string(),
+                        "",
                         candidate,
                         &mut new_limitations,
                     );
+                    break;
                 }
-                artifacts.push(artifact);
             }
-            Err(error) => {
-                new_limitations.push(format!(
-                    "Lean verification of '{theorem_name}' could not run: {error}"
-                ));
-                // The verifier error carries no raw streams; its message is
-                // the only Lean-shaped text available, so diagnose it as
-                // stderr (it recognizes e.g. timeout and workspace failures).
-                record_lean_diagnostics(
-                    &theorem_name,
-                    &error.to_string(),
-                    "",
-                    candidate,
-                    &mut new_limitations,
-                );
-            }
+        }
+        if let Some(artifact) = last_failed_artifact.take() {
+            new_limitations.push(format!(
+                "Proof attempts for '{theorem_name}' failed: {}",
+                attempt_failures.join("; ")
+            ));
+            record_lean_diagnostics(
+                &theorem_name,
+                &artifact.stderr,
+                &artifact.stdout,
+                candidate,
+                &mut new_limitations,
+            );
+            // Keep the last failed attempt's artifact for inspection,
+            // matching the complete-proof rejection path.
+            artifacts.push(artifact);
         }
     }
 

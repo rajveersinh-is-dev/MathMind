@@ -571,11 +571,14 @@ fn rejected_lean_artifacts_never_promote() {
             .iter()
             .all(|candidate| candidate.verification_status != VerificationStatus::Verified)
     );
+    // Bare-header lemma candidates now go through proof attempts; the
+    // rejection is recorded per attempted tactic instead of one line.
     assert!(
-        result
-            .limitations()
-            .iter()
-            .any(|limitation| limitation.contains("Lean verification rejected"))
+        result.limitations().iter().any(|limitation| {
+            limitation.contains("Proof attempts for") && limitation.contains("omega rejected")
+        }),
+        "{:?}",
+        result.limitations()
     );
 }
 

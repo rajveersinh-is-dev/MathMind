@@ -1,8 +1,9 @@
 //! Module C: invariant discovery.
 //!
 //! Discovers exact and empirical invariants across discrete transition and
-//! recurrence systems (rational linear nullspace, degree-2/3 polynomial
-//! Vandermonde nullspace, modular congruences), matrices, graphs, and
+//! recurrence systems (rational linear nullspace, exact degree-2/3
+//! polynomial monomial nullspace with a trajectory Vandermonde fallback,
+//! modular congruences), matrices, graphs, and
 //! algebraic expressions. Candidates are validated symbolically and probed on
 //! bounded counterexamples, holding conditions are inferred, and Lean-4-ready
 //! statement skeletons are emitted tagged strictly `CANDIDATE` or
@@ -152,6 +153,76 @@ fn monomial_basis(vars: &[String], max_degree: u8) -> Vec<Expr> {
         }
     }
     basis
+}
+
+/// Exact polynomial-invariant coefficient vectors over `basis`.
+///
+/// For a candidate `Q(x) = sum_i c_i m_i(x)` whose `m_i` are the monomial
+/// basis, `Q(Tx) - Q(x)` is a polynomial whose monomial coefficients are
+/// linear forms in `c`. Solving that coefficient system over the
+/// rationals yields invariants that hold *symbolically for every state*
+/// — strictly stronger than the trajectory (Vandermonde) ansatz, which
+/// only samples states. Returns `None` (caller falls back) when a
+/// transition is not a polynomial in the state variables, a basis entry
+/// is not a single monomial, composition exceeds the polynomial term
+/// cap, or the equation system exceeds the entry budget.
+/// The returned count is the number of scalar equations solved.
+fn exact_polynomial_invariant_vectors(
+    var_names: &[String],
+    transition_map: &BTreeMap<String, Expr>,
+    basis: &[Expr],
+) -> Option<(Vec<Vec<BigRational>>, usize)> {
+    let mut transition_polys: Vec<Poly> = Vec::with_capacity(var_names.len());
+    for name in var_names {
+        transition_polys.push(Poly::from_expr(&transition_map[name], var_names)?);
+    }
+    let mut diffs: Vec<Poly> = Vec::with_capacity(basis.len());
+    for monomial in basis {
+        let basis_poly = Poly::from_expr(monomial, var_names)?;
+        // The basis is monomials by construction; refuse anything else
+        // rather than composing a sum incorrectly.
+        if basis_poly.len() != 1 {
+            return None;
+        }
+        let mut composed = Poly::constant(BigRational::one(), var_names);
+        for (exponents, _) in basis_poly.terms() {
+            for (position, &exponent) in exponents.iter().enumerate() {
+                for _ in 0..exponent {
+                    composed = composed.mul(&transition_polys[position])?;
+                }
+            }
+        }
+        diffs.push(composed.sub(&basis_poly));
+    }
+    let mut monomial_index: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
+    for diff in &diffs {
+        for (exponents, _) in diff.terms() {
+            let next = monomial_index.len();
+            monomial_index.entry(exponents.to_vec()).or_insert(next);
+        }
+    }
+    let equation_count = monomial_index.len();
+    if equation_count.saturating_mul(basis.len()) > MAX_LINEAR_ANSATZ_ENTRIES {
+        return None;
+    }
+    if equation_count == 0 {
+        // Identity transition: every basis monomial is invariant.
+        let vectors = (0..basis.len())
+            .map(|index| {
+                let mut vector = vec![BigRational::zero(); basis.len()];
+                vector[index] = BigRational::one();
+                vector
+            })
+            .collect();
+        return Some((vectors, 0));
+    }
+    let mut matrix = vec![vec![BigRational::zero(); basis.len()]; equation_count];
+    for (column, diff) in diffs.iter().enumerate() {
+        for (exponents, coefficient) in diff.terms() {
+            matrix[monomial_index[exponents]][column] = coefficient.clone();
+        }
+    }
+    Some((linalg::nullspace(&matrix), equation_count))
 }
 
 fn expression_is_zero(expr: &Expr) -> bool {
@@ -1143,36 +1214,55 @@ fn discover_transition_invariants(
         );
     }
 
-    // 2. Degree-2/3 polynomial ansatz via Vandermonde nullspace.
+    // 2. Degree-2/3 polynomial ansatz. Polynomial transitions use the
+    // exact monomial-coefficient nullspace (invariants hold for every
+    // state); anything else falls back to the trajectory Vandermonde
+    // ansatz, whose survivors are only probe-checked.
     let max_degree = input.max_degree.min(3);
     if max_degree >= 2 && var_names.len() <= 5 {
         let basis = monomial_basis(&var_names, max_degree);
-        let mut rows: Vec<Vec<BigRational>> = Vec::new();
-        for trajectory in &trajectories {
-            for window in trajectory.windows(2) {
-                let (Some(previous), Some(next)) = (
-                    map_state_to_point(&window[0]),
-                    map_state_to_point(&window[1]),
-                ) else {
-                    continue;
+        let exact = exact_polynomial_invariant_vectors(&var_names, &transition_map, &basis);
+        let (polynomial_null_vectors, ansatz_kind, ansatz_trials): (
+            Vec<Vec<BigRational>>,
+            &str,
+            u64,
+        ) = match &exact {
+            Some((vectors, equation_count)) => (
+                vectors.clone(),
+                "exact_monomial_nullspace",
+                *equation_count as u64,
+            ),
+            None => {
+                let mut rows: Vec<Vec<BigRational>> = Vec::new();
+                for trajectory in &trajectories {
+                    for window in trajectory.windows(2) {
+                        let (Some(previous), Some(next)) = (
+                            map_state_to_point(&window[0]),
+                            map_state_to_point(&window[1]),
+                        ) else {
+                            continue;
+                        };
+                        let row: Vec<BigRational> = basis
+                            .iter()
+                            .map(|monomial| {
+                                let at_next = crate::support::eval_at(monomial, &next)
+                                    .unwrap_or_else(BigRational::zero);
+                                let at_previous = crate::support::eval_at(monomial, &previous)
+                                    .unwrap_or_else(BigRational::zero);
+                                at_next - at_previous
+                            })
+                            .collect();
+                        rows.push(row);
+                    }
+                }
+                let trials = rows.len() as u64;
+                let vectors = if rows.is_empty() {
+                    Vec::new()
+                } else {
+                    linalg::nullspace(&rows)
                 };
-                let row: Vec<BigRational> = basis
-                    .iter()
-                    .map(|monomial| {
-                        let at_next = crate::support::eval_at(monomial, &next)
-                            .unwrap_or_else(BigRational::zero);
-                        let at_previous = crate::support::eval_at(monomial, &previous)
-                            .unwrap_or_else(BigRational::zero);
-                        at_next - at_previous
-                    })
-                    .collect();
-                rows.push(row);
+                (vectors, "vandermonde_polynomial_nullspace", trials)
             }
-        }
-        let polynomial_null_vectors = if rows.is_empty() {
-            Vec::new()
-        } else {
-            linalg::nullspace(&rows)
         };
         let mut degree_count = 0;
         for vector in polynomial_null_vectors.iter().take(16) {
@@ -1260,18 +1350,21 @@ fn discover_transition_invariants(
                     None,
                 ),
                 json_map([
-                    ("kind", json!("vandermonde_polynomial_nullspace")),
+                    ("kind", json!(ansatz_kind)),
                     ("max_degree", json!(max_degree)),
+                    ("basis_size", json!(basis.len())),
+                    ("ansatz_equations_or_rows", json!(ansatz_trials)),
+                    ("nullity", json!(polynomial_null_vectors.len())),
                 ]),
             );
             collector.evidence(
-                "vandermonde_nullspace",
+                ansatz_kind,
                 format!(
-                    "Vandermonde nullspace degree<={max_degree} invariant '{invariant}': \
-                     symbolic_check={is_symbolic}"
+                    "Polynomial ansatz ({ansatz_kind}) degree<={max_degree} invariant \
+                     '{invariant}': symbolic_check={is_symbolic}"
                 ),
                 Some(is_symbolic),
-                Some(rows.len() as u64),
+                Some(ansatz_trials),
                 None,
                 BTreeMap::new(),
             );
@@ -2153,13 +2246,82 @@ mod tests {
             &[("x", 1), ("y", 0)],
         ))
         .unwrap();
-        let energy = result.candidates.iter().find(|candidate| {
-            candidate.metadata["kind"] == json!("vandermonde_polynomial_nullspace")
-        });
+        let energy = result
+            .candidates
+            .iter()
+            .find(|candidate| candidate.metadata["kind"] == json!("exact_monomial_nullspace"));
         let energy = energy.expect("expected a polynomial invariant");
         assert!(energy.expression.contains("x^2"), "{}", energy.expression);
         assert!(energy.expression.contains("y^2"), "{}", energy.expression);
         assert_eq!(energy.verification_status, VerificationStatus::Candidate);
+    }
+
+    #[test]
+    fn exact_polynomial_invariants_hold_symbolically_at_degree_three() {
+        // Rotation in (x, y) with a frozen z: x^2+y^2 and z*(x^2+y^2) are
+        // exact degree-2/3 invariants of this polynomial transition.
+        let result = discover_invariants(&DiscoverInvariantsInput {
+            max_degree: 3,
+            ..transition_input(
+                &[("x", "y"), ("y", "-x"), ("z", "z")],
+                &[("x", 1), ("y", 2), ("z", 3)],
+            )
+        })
+        .unwrap();
+        let exact: Vec<_> = result
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.metadata["kind"] == json!("exact_monomial_nullspace"))
+            .collect();
+        assert!(!exact.is_empty(), "{:?}", result.candidates);
+        // Exact-nullspace survivors are symbolic identities, so they are
+        // CANDIDATE (never EXPERIMENTAL) and carry derivation metadata.
+        assert!(
+            exact
+                .iter()
+                .all(|candidate| candidate.verification_status == VerificationStatus::Candidate),
+            "{exact:?}"
+        );
+        assert!(
+            exact
+                .iter()
+                .all(|candidate| candidate.metadata["basis_size"].is_number())
+        );
+        assert!(exact.iter().any(|candidate| {
+            candidate.expression.contains("x^2") && candidate.expression.contains("y^2")
+        }));
+    }
+
+    #[test]
+    fn exact_polynomial_path_falls_back_for_rational_transitions() {
+        // x -> 1/x is not a polynomial transition, so the exact path must
+        // abstain (no exact-kind candidates) and the caller must not fail.
+        let result = discover_invariants(&transition_input(&[("x", "1/x")], &[("x", 1)])).unwrap();
+        assert!(
+            result
+                .candidates
+                .iter()
+                .all(|candidate| candidate.metadata["kind"] != json!("exact_monomial_nullspace")),
+            "{:?}",
+            result.candidates
+        );
+    }
+
+    #[test]
+    fn exact_polynomial_identity_transition_keeps_every_monomial() {
+        let result = discover_invariants(&transition_input(
+            &[("x", "x"), ("y", "y")],
+            &[("x", 2), ("y", 3)],
+        ))
+        .unwrap();
+        assert!(
+            result.candidates.iter().any(|candidate| {
+                candidate.metadata["kind"] == json!("exact_monomial_nullspace")
+                    && candidate.expression.contains("x^2")
+            }),
+            "{:?}",
+            result.candidates
+        );
     }
 
     #[test]

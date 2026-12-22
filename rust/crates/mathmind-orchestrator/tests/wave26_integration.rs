@@ -221,6 +221,70 @@ fn orchestration_fts5_knowledge_and_lean_diagnostic_hints() {
 }
 
 #[test]
+fn proof_attempts_complete_bare_skeletons_only_through_kernel_gate() {
+    // Bare theorem headers (no proof term) are completed with bounded
+    // tactic attempts, but promotion still requires a passing kernel
+    // artifact: an omega-provable identity verifies, a false one does not.
+    let mut orchestrator = ReasoningOrchestrator::new()
+        .with_config(OrchestratorConfig {
+            verify_with_lean: false,
+            ..Default::default()
+        })
+        .with_cancellable_lean_verifier(Box::new(
+            LeanBackendVerifier::new(LeanConfig::new(workspace())).with_max_memory_mb(Some(512)),
+        ));
+    let bare_candidate = |id: &str, name: &str, statement: &str| CandidateResult {
+        id: id.to_owned(),
+        title: "Bare skeleton candidate".to_owned(),
+        domain: "algebra".to_owned(),
+        expression: statement.to_owned(),
+        canonical_form: statement.to_owned(),
+        score: 0.5,
+        verification_status: VerificationStatus::Candidate,
+        holding_conditions: Vec::new(),
+        formalizable_lean: Some(format!("theorem {name} (a b : Int) : {statement}")),
+        metadata: JsonMap::new(),
+    };
+
+    let mut ok_result = OperatorResult::new(
+        OperatorKind::GenerateIntermediateLemmas,
+        output_with(vec![bare_candidate(
+            "pa-ok",
+            "wave26_retry_ok",
+            "a + b = b + a",
+        )]),
+    );
+    let artifacts = orchestrator
+        .verify_operator_result(&mut ok_result, 60.0)
+        .expect("proof attempt runs");
+    assert!(artifacts.iter().any(|artifact| artifact.verified));
+    let candidate = &ok_result.candidates()[0];
+    assert_eq!(candidate.verification_status, VerificationStatus::Verified);
+    assert_eq!(candidate.metadata["proof_tactic"], json!("omega"));
+
+    let mut bad_result = OperatorResult::new(
+        OperatorKind::GenerateIntermediateLemmas,
+        output_with(vec![bare_candidate("pa-bad", "wave26_retry_bad", "a = b")]),
+    );
+    let artifacts = orchestrator
+        .verify_operator_result(&mut bad_result, 60.0)
+        .expect("proof attempts run");
+    assert!(artifacts.iter().all(|artifact| !artifact.verified));
+    assert_ne!(
+        bad_result.candidates()[0].verification_status,
+        VerificationStatus::Verified
+    );
+    assert!(
+        bad_result
+            .limitations()
+            .iter()
+            .any(|line| line.contains("Proof attempts for 'wave26_retry_bad' failed")),
+        "{:?}",
+        bad_result.limitations()
+    );
+}
+
+#[test]
 fn lean_backend_forwards_memory_cap_and_seals_only_passing_audits() {
     // LeanConfig.max_memory_mb is forwarded, defaulting to the backend value.
     let mut config = LeanConfig::new(workspace());

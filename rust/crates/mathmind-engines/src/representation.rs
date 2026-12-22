@@ -1715,14 +1715,35 @@ pub fn discover_representations(
                 "Normalize equation to lhs - rhs = 0",
             );
             let children = expand_expression_node(&normalized, &residual, &mut graph, false);
-            if depth_limit > 1 {
-                for (child, child_expr, form_name, relation) in children {
+            // Same depth-limited BFS as the expression domain (the
+            // normalized residual counts as depth 0, so max_depth=2
+            // reproduces the previous two-level behaviour and larger
+            // depths now genuinely search deeper, bounded by the node cap).
+            let mut queue: VecDeque<(String, Expr, usize)> = VecDeque::new();
+            for (child, child_expr, form_name, relation) in children {
+                if relation == RELATION_EQUIVALENT
+                    && form_name != "symmetric_elementary_basis"
+                    && form_name != "quadratic_form_diagonal"
+                    && graph.node_count() < MAX_REPRESENTATION_NODES
+                {
+                    queue.push_back((child.fingerprint, child_expr, 1));
+                }
+            }
+            while let Some((fingerprint, expr, depth)) = queue.pop_front() {
+                if depth >= depth_limit || graph.node_count() >= MAX_REPRESENTATION_NODES {
+                    continue;
+                }
+                let Some(node) = graph.node(&fingerprint).cloned() else {
+                    continue;
+                };
+                let grandchildren = expand_expression_node(&node, &expr, &mut graph, false);
+                for (child, child_expr, form_name, relation) in grandchildren {
                     if relation == RELATION_EQUIVALENT
                         && form_name != "symmetric_elementary_basis"
                         && form_name != "quadratic_form_diagonal"
                         && graph.node_count() < MAX_REPRESENTATION_NODES
                     {
-                        let _ = expand_expression_node(&child, &child_expr, &mut graph, false);
+                        queue.push_back((child.fingerprint, child_expr, depth + 1));
                     }
                 }
             }
@@ -2389,6 +2410,26 @@ mod tests {
                 .iter()
                 .any(|edge| edge.transform_name == "normalized_equation")
         );
+    }
+
+    #[test]
+    fn equation_domain_depth_is_uniform_and_bounded() {
+        // The equation domain now uses the same depth-limited BFS as the
+        // expression domain: deeper limits never shrink the graph, and
+        // the node cap always terminates the search.
+        let counts: Vec<usize> = [1usize, 2, 6]
+            .iter()
+            .map(|&depth| {
+                search("x^2 - 1 = 0", depth as u8)
+                    .representation_graph
+                    .node_count()
+            })
+            .collect();
+        assert!(
+            counts[0] <= counts[1] && counts[1] <= counts[2],
+            "{counts:?}"
+        );
+        assert!(counts[2] <= MAX_REPRESENTATION_NODES, "{counts:?}");
     }
 
     #[test]
