@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mathmind"
-version = "0.1.0"
+version = "0.2.0"
 description = "MathMind: Algorithmic Mathematical Reasoning Augmentation Engine with Persistent Knowledge Memory and Lean 4 Verification"
 requires-python = ">=3.12,<3.16"
 dependencies = [

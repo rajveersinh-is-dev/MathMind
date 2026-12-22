@@ -5,11 +5,32 @@ All notable changes to MathMind are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Version note.** `0.1.0` is the version declared by `pyproject.toml` and the Rust crates
-> (`mathmind-mcp --version` reports `mathmind-mcp 0.1.0`). No annotated git tag exists in this
-> checkout, so the `0.1.0` heading records the shipped version string, not a tag date.
+> **Version note.** `0.2.0` is declared by `pyproject.toml`, the Rust workspace
+> (`rust/Cargo.toml`), and `frontend/package.json` (Evolution Wave 5 aligned the
+> previously drifted manifests). No annotated git tag exists in this checkout, so
+> version headings record shipped version strings, not tag dates. The `0.1.0`
+> heading below remains the historical record of the first shipped version.
 
 ## [Unreleased] - 0.2.0
+
+### Evolution waves 1–5 (2026-12-21/22)
+
+- Exact monomial-coefficient polynomial invariants (Rust + Python parity) with
+  derivation metadata, replacing the trajectory-sampled ansatz for polynomial
+  transitions.
+- Universe-suffix axiom parsing fix (`Classical.choice.{u}`/`sorryAx.{u}`) in
+  both Lean verifiers, and proof-attempt verification (bounded
+  `omega`/`simp`/`decide` completions of bare skeletons, kernel-gated) in the
+  Rust and Python orchestrators.
+- Uniform `max_depth` representation search for equation domains.
+- `detect_contradictions()` in both knowledge stores: hard/soft canonical-form
+  conflicts, exact dedup-key collisions, and stale-dependent invalidation.
+- Orchestration checkpoint/resume (fingerprint-bound, MCP-accessible) and
+  opt-in seeded Thompson sampling (Rust + Python).
+- Rust/Python differential test harness over MCP stdio.
+- Negative-controls evaluation dataset with multi-seed Config C statistics and
+  false-verification accounting; domain-aware counterexample shrinking fix
+  (invalid naturals witness).
 
 ### Added
 
