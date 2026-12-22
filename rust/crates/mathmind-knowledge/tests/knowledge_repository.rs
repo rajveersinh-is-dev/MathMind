@@ -1454,3 +1454,70 @@ fn signed_bundle_roundtrips_and_rejects_tampering() {
         .unwrap_err();
     assert_domain_code(&error, "VALIDATION_ERROR");
 }
+
+// ---------------------------------------------------------------------------
+// Contradiction / duplicate detection (Evolution Wave 2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn detect_contradictions_groups_hard_and_soft_conflicts() {
+    let mut repo = repo();
+
+    // Hard: the same canonical claim is both VERIFIED and REFUTED.
+    let good = artifact("va_contra", "forall (n : Nat), n + 0 = n");
+    repo.save_verification_artifact(&good).unwrap();
+    let verified = repo
+        .create_item(&verified_request(
+            "forall (n : Nat), n + 0 = n",
+            &good.id,
+            None,
+        ))
+        .unwrap();
+    let refuted_same = repo
+        .create_item(&base_request(
+            KnowledgeTier::RejectedOrInvalidResults,
+            VerificationStatus::Refuted,
+            "forall (n : Nat), n + 0 = n",
+        ))
+        .unwrap();
+
+    // Soft: REFUTED coexists with an unverified CANDIDATE for one claim.
+    let candidate = repo.create_item(&candidate_request("x^2 > x")).unwrap();
+    let refuted_other = repo
+        .create_item(&base_request(
+            KnowledgeTier::RejectedOrInvalidResults,
+            VerificationStatus::Refuted,
+            "x^2 > x",
+        ))
+        .unwrap();
+
+    // A consistent claim reports nothing.
+    repo.create_item(&candidate_request("a + b = b + a"))
+        .unwrap();
+
+    let report = repo.detect_contradictions().unwrap();
+    assert_eq!(report.items_scanned, 5);
+    assert!(
+        report.duplicate_groups.is_empty(),
+        "{:?}",
+        report.duplicate_groups
+    );
+
+    let hard = report
+        .contradictions
+        .iter()
+        .find(|group| group.severity == "hard")
+        .expect("hard VERIFIED+REFUTED group");
+    assert_eq!(hard.verified_ids, vec![verified.id.clone()]);
+    assert_eq!(hard.refuted_ids, vec![refuted_same.id.clone()]);
+    assert!(hard.unverified_ids.is_empty());
+
+    let soft = report
+        .contradictions
+        .iter()
+        .find(|group| group.severity == "soft")
+        .expect("soft REFUTED+CANDIDATE group");
+    assert_eq!(soft.refuted_ids, vec![refuted_other.id.clone()]);
+    assert_eq!(soft.unverified_ids, vec![candidate.id.clone()]);
+    assert!(soft.verified_ids.is_empty());
+}

@@ -584,6 +584,88 @@ class KnowledgeRepository:
         rows = self.session.execute(stmt).scalars().all()
         return [_item_to_dto(r) for r in rows]
 
+    def detect_contradictions(self) -> dict[str, Any]:
+        """Detect epistemic contradictions and exact dedup-key collisions.
+
+        Mirror of the Rust ``detect_contradictions``: groups by stored
+        canonical form; ``hard`` = VERIFIED + REFUTED coexist for one
+        canonical claim, ``soft`` = REFUTED coexists with
+        CANDIDATE/EXPERIMENTAL. Duplicate groups share the full dedup
+        key ``(structural_fingerprint, canonical_form, tier, version)``
+        — impossible through current write paths, so any hit is a
+        legacy/import artifact. Grouping is by stored canonical text,
+        not semantic equivalence.
+        """
+        stmt = select(
+            KnowledgeItemModel.id,
+            KnowledgeItemModel.canonical_form,
+            KnowledgeItemModel.structural_fingerprint,
+            KnowledgeItemModel.tier,
+            KnowledgeItemModel.version,
+            KnowledgeItemModel.verification_status,
+        ).order_by(
+            KnowledgeItemModel.canonical_form,
+            KnowledgeItemModel.structural_fingerprint,
+            KnowledgeItemModel.tier,
+            KnowledgeItemModel.version,
+            KnowledgeItemModel.id,
+        )
+        by_canonical: dict[str, tuple[list[str], list[str], list[str]]] = {}
+        by_dedup_key: dict[tuple[str, str, str, int], list[str]] = {}
+        items_scanned = 0
+        for item_id, canonical, fingerprint, tier, version, status in self.session.execute(stmt).all():
+            items_scanned += 1
+            canonical_key = (canonical or "").strip()
+            if canonical_key:
+                verified_ids, refuted_ids, unverified_ids = by_canonical.setdefault(
+                    canonical_key, ([], [], [])
+                )
+                if status == VerificationStatus.VERIFIED.value:
+                    verified_ids.append(item_id)
+                elif status == VerificationStatus.REFUTED.value:
+                    refuted_ids.append(item_id)
+                else:
+                    unverified_ids.append(item_id)
+            if fingerprint and str(fingerprint).strip():
+                key = (str(fingerprint), canonical or "", str(tier), int(version or 0))
+                by_dedup_key.setdefault(key, []).append(item_id)
+
+        contradictions: list[dict[str, Any]] = []
+        for canonical_form, (verified_ids, refuted_ids, unverified_ids) in by_canonical.items():
+            if not refuted_ids:
+                continue
+            if verified_ids:
+                severity = "hard"
+            elif unverified_ids:
+                severity = "soft"
+            else:
+                continue
+            contradictions.append(
+                {
+                    "canonical_form": canonical_form,
+                    "severity": severity,
+                    "verified_ids": verified_ids,
+                    "refuted_ids": refuted_ids,
+                    "unverified_ids": unverified_ids,
+                }
+            )
+        duplicate_groups = [
+            {
+                "structural_fingerprint": fingerprint,
+                "canonical_form": canonical,
+                "tier": tier,
+                "version": version,
+                "item_ids": item_ids,
+            }
+            for (fingerprint, canonical, tier, version), item_ids in by_dedup_key.items()
+            if len(item_ids) > 1
+        ]
+        return {
+            "contradictions": contradictions,
+            "duplicate_groups": duplicate_groups,
+            "items_scanned": items_scanned,
+        }
+
     # ------------------------------------------------------------------
     # Cycle-Guarded DAG Dependency Traversal
     # ------------------------------------------------------------------

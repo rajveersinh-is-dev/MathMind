@@ -278,3 +278,75 @@ def test_export_checksum_and_import_reverification_downgrade(
             assert stored.payload.get("downgraded_from") == KnowledgeTier.VERIFIED_KNOWLEDGE.value
     finally:
         eng2.dispose()
+
+
+def test_detect_contradictions_hard_and_soft(
+    repo: KnowledgeRepository,
+    sample_reproducibility: ReproducibilityMetadata,
+) -> None:
+    stmt = "forall (n : Nat), n + 0 = n"
+    good_art = repo.save_verification_artifact(_passing_artifact("va_contra_py"))
+    verified = repo.create_item(
+        KnowledgeCreateRequest(
+            title="Verified claim",
+            domain="naturals",
+            tier=KnowledgeTier.VERIFIED_KNOWLEDGE,
+            verification_status=VerificationStatus.VERIFIED,
+            statement_text=stmt,
+            reproducibility=sample_reproducibility,
+            verification_artifact_id=good_art.id,
+        )
+    )
+    refuted_same = repo.create_item(
+        KnowledgeCreateRequest(
+            title="Refuted same claim",
+            domain="naturals",
+            tier=KnowledgeTier.REJECTED_OR_INVALID_RESULTS,
+            verification_status=VerificationStatus.REFUTED,
+            statement_text=stmt,
+            canonical_form=stmt,
+            reproducibility=sample_reproducibility,
+        )
+    )
+    candidate = repo.create_item(
+        KnowledgeCreateRequest(
+            title="Candidate claim",
+            domain="integers",
+            tier=KnowledgeTier.CANDIDATE_KNOWLEDGE,
+            verification_status=VerificationStatus.CANDIDATE,
+            statement_text="x^2 > x",
+            canonical_form="x^2 > x",
+            reproducibility=sample_reproducibility,
+        )
+    )
+    refuted_other = repo.create_item(
+        KnowledgeCreateRequest(
+            title="Refuted other claim",
+            domain="integers",
+            tier=KnowledgeTier.REJECTED_OR_INVALID_RESULTS,
+            verification_status=VerificationStatus.REFUTED,
+            statement_text="x^2 > x",
+            canonical_form="x^2 > x",
+            reproducibility=sample_reproducibility,
+        )
+    )
+    repo.create_item(
+        KnowledgeCreateRequest(
+            title="Consistent claim",
+            domain="algebra",
+            tier=KnowledgeTier.CANDIDATE_KNOWLEDGE,
+            verification_status=VerificationStatus.CANDIDATE,
+            statement_text="a + b = b + a",
+            reproducibility=sample_reproducibility,
+        )
+    )
+
+    report = repo.detect_contradictions()
+    assert report["items_scanned"] == 5
+    assert report["duplicate_groups"] == []
+    hard = next(g for g in report["contradictions"] if g["severity"] == "hard")
+    assert hard["verified_ids"] == [verified.id]
+    assert hard["refuted_ids"] == [refuted_same.id]
+    soft = next(g for g in report["contradictions"] if g["severity"] == "soft")
+    assert soft["refuted_ids"] == [refuted_other.id]
+    assert soft["unverified_ids"] == [candidate.id]

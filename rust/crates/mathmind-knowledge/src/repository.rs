@@ -14,6 +14,7 @@ use mathmind_core::{
     VerificationArtifactDTO, VerificationStatus, is_tier_compatible_with_status,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -916,6 +917,41 @@ fn bundle_reverification_request(
 // Repository
 // ---------------------------------------------------------------------------
 
+/// One canonical claim carrying mutually incompatible epistemic states.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContradictionGroup {
+    /// Stored canonical form shared by the grouped items.
+    pub canonical_form: String,
+    /// `"hard"` (VERIFIED + REFUTED coexist) or `"soft"` (REFUTED +
+    /// CANDIDATE/EXPERIMENTAL coexist).
+    pub severity: String,
+    /// Item ids with VERIFIED status.
+    pub verified_ids: Vec<String>,
+    /// Item ids with REFUTED status.
+    pub refuted_ids: Vec<String>,
+    /// Item ids with any other (unverified) status.
+    pub unverified_ids: Vec<String>,
+}
+
+/// Items colliding on the full dedup key — a legacy/import artifact,
+/// since current write paths enforce uniqueness of this key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicateGroup {
+    pub structural_fingerprint: String,
+    pub canonical_form: String,
+    pub tier: String,
+    pub version: u64,
+    pub item_ids: Vec<String>,
+}
+
+/// Result of [`KnowledgeRepository::detect_contradictions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContradictionReport {
+    pub contradictions: Vec<ContradictionGroup>,
+    pub duplicate_groups: Vec<DuplicateGroup>,
+    pub items_scanned: usize,
+}
+
 /// Transactional repository enforcing epistemic separation, versioning, DAG
 /// retrieval, hybrid search, and export/import.
 pub struct KnowledgeRepository {
@@ -1352,6 +1388,102 @@ impl KnowledgeRepository {
             map_item_row,
         )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Detect epistemic contradictions and exact dedup-key collisions.
+    ///
+    /// A *contradiction* group shares one canonical form across
+    /// incompatible verification states: `hard` when VERIFIED and
+    /// REFUTED items coexist, `soft` when REFUTED coexists with
+    /// CANDIDATE/EXPERIMENTAL items. A *duplicate* group shares the
+    /// full dedup key `(structural_fingerprint, canonical_form, tier,
+    /// version)` — impossible through the current write paths (unique
+    /// index), so any hit is a legacy/import artifact worth auditing.
+    /// Grouping is by stored canonical text, not semantic equivalence.
+    pub fn detect_contradictions(&self) -> Result<ContradictionReport> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, canonical_form, structural_fingerprint, tier, version, \
+             verification_status FROM knowledge_items \
+             ORDER BY canonical_form, structural_fingerprint, tier, version, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut by_canonical: BTreeMap<String, (Vec<String>, Vec<String>, Vec<String>)> =
+            BTreeMap::new();
+        let mut by_dedup_key: BTreeMap<(String, String, String, i64), Vec<String>> =
+            BTreeMap::new();
+        let mut items_scanned = 0usize;
+        for row in rows {
+            let (id, canonical, fingerprint, tier, version, status) = row?;
+            items_scanned += 1;
+            let canonical_key = canonical.trim().to_owned();
+            if !canonical_key.is_empty() {
+                let entry = by_canonical.entry(canonical_key).or_default();
+                if status == VerificationStatus::Verified.as_str() {
+                    entry.0.push(id.clone());
+                } else if status == VerificationStatus::Refuted.as_str() {
+                    entry.1.push(id.clone());
+                } else {
+                    entry.2.push(id.clone());
+                }
+            }
+            if !fingerprint.trim().is_empty() {
+                by_dedup_key
+                    .entry((fingerprint, canonical, tier, version))
+                    .or_default()
+                    .push(id);
+            }
+        }
+        let contradictions = by_canonical
+            .into_iter()
+            .filter_map(
+                |(canonical_form, (verified_ids, refuted_ids, unverified_ids))| {
+                    if refuted_ids.is_empty() {
+                        return None;
+                    }
+                    let severity = if verified_ids.is_empty() {
+                        if unverified_ids.is_empty() {
+                            return None;
+                        }
+                        "soft"
+                    } else {
+                        "hard"
+                    };
+                    Some(ContradictionGroup {
+                        canonical_form,
+                        severity: severity.to_owned(),
+                        verified_ids,
+                        refuted_ids,
+                        unverified_ids,
+                    })
+                },
+            )
+            .collect();
+        let duplicate_groups = by_dedup_key
+            .into_iter()
+            .filter_map(|((fingerprint, canonical, tier, version), item_ids)| {
+                (item_ids.len() > 1).then_some(DuplicateGroup {
+                    structural_fingerprint: fingerprint,
+                    canonical_form: canonical,
+                    tier,
+                    version: u64::try_from(version).unwrap_or(0),
+                    item_ids,
+                })
+            })
+            .collect();
+        Ok(ContradictionReport {
+            contradictions,
+            duplicate_groups,
+            items_scanned,
+        })
     }
 
     // ------------------------------------------------------------------

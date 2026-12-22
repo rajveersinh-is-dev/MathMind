@@ -45,7 +45,8 @@ pub use fts::{
 };
 pub use hmac::{constant_time_eq, decode_sha256_hex, hmac_sha256, hmac_sha256_hex};
 pub use repository::{
-    KnowledgeRepository, LeanVerifier, compute_bundle_checksum, statement_matches_claim,
+    ContradictionGroup, ContradictionReport, DuplicateGroup, KnowledgeRepository, LeanVerifier,
+    compute_bundle_checksum, statement_matches_claim,
 };
 pub use similarity::{
     HybridScoreInput, compute_hybrid_score, compute_structural_fingerprint, cosine_similarity,
