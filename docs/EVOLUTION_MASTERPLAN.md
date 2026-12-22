@@ -161,6 +161,13 @@ Gate: Rust 635 passed, Python 188 passed.
   compared against UCB1 on telemetry replay.
 
 ### Wave 4 — evaluation expansion
+**Status (2026-12-22): Done (core).** Negative-controls dataset
+(5 tasks) + `--seeds` multi-seed Config C with CIs and
+false-verification accounting; live run 5/5, 0/10 false verifications.
+The controls immediately found a real bug — Rust naturals witness
+shrinking could leave the domain (n=−1) — fixed with a regression
+test. Held-out template split and component ablations remain
+carried items (evidence-first: the harness now exists to run them).
 - Multi-seed benchmark runs with CIs; negative controls (false
   conjectures that must be refuted; invalid inputs); held-out split
   generated from templates disjoint from `public_core`; ablation of

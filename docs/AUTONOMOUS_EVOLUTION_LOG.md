@@ -210,3 +210,53 @@ negative controls, ablations); Python Thompson parity; workbench
 evidence views; doc drift (counts, versions); carried Mediums/Lows.
 
 **Status: complete.**
+
+## Wave 4 — Evaluation expansion + domain-validity bugfix
+
+**Objectives:** masterplan Wave 4. Scope narrowed by evidence to:
+negative-controls dataset, multi-seed Config C statistics with
+false-verification accounting, and whatever real defects the new
+controls expose.
+
+**Delivered:**
+- `benchmarks/datasets/negative_controls.json` — 5 adversarial tasks:
+  three false conjectures requiring exact minimal witnesses
+  (`2^n+1` prime → n=3; `n^3<=n^2+10n` → n=4; `x^2>=3x` → x=1) and
+  two false Lean proofs that must be rejected (sorry proof of False;
+  unprovable `a = a+1` by omega). All witnesses hand-checked.
+- `benchmarks/eval_harness.py` — `summarize_multiseed()` (mean,
+  sample std, 95% CI half-width, per-task pass rates,
+  false-verification count/rate) + `--seeds` CLI running Config C
+  per seed. Pure aggregation, unit-tested.
+- **Bug found by the new controls (fixed):** Rust counterexample
+  witness *shrinking* accepted opposite-sign candidates with no
+  domain filter, producing an **invalid naturals witness (n=−1)** for
+  `n^3 <= n^2 + 10n` (Python correctly returned n=4). Fix:
+  domain-aware shrink candidates (Naturals ≥0 integers, Integers
+  integers) in `counterexample.rs`, + regression test
+  `naturals_witness_shrinking_never_leaves_the_domain`. Python shrink
+  is same-sign only, so unaffected (noted minimization parity gap:
+  Python cannot shrink +5→−1→+1).
+- **Criteria correction (documented):** a failed `omega` proof of a
+  false statement surfaces in the artifact as synthetic `sorryAx`
+  (`has_sorry=true`) with a clean source scan — Lean error recovery,
+  not a gate failure. The `nc_verify_false` criteria now assert
+  exactly that observable trio.
+
+**Live evidence (rebuilt binary, Config C, seeds 1+2):**
+`exact 5/5 (1.000) | refute 1.000 | verify 1.000 | kernel 0/2 |
+false-verifications 0/10`, 22.9 s. Before the fix the same run was
+3/5 with the invalid n=−1 witness.
+
+**Gate (2026-12-22):** fmt clean; Rust **636 passed**; Python
+**190 passed** (5 new harness tests; 3 differential tests skip
+honestly without `MATHMIND_RUST_MCP_BIN`); Ruff clean; frontend
+typecheck/Vitest/build pass.
+
+**Remaining / Wave 5 candidates:** Python Thompson parity; ablation
+runs (disable invariant/proof-attempt components under Config C);
+workbench evidence views (checkpoints, detector reports);
+doc/version drift (0.1.0 vs 0.2.0, stale counts 152/165 vs current);
+carried ledger Mediums/Lows.
+
+**Status: complete.**

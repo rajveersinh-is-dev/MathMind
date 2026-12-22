@@ -452,3 +452,9 @@ Dispositions below combine the Wave 9 documentation-sync dispositions with the W
 - **Checkpoint/resume**: `OrchestrationCheckpoint` shared Rust/Python type + MCP `checkpoint` argument (sync/async); fingerprint-bound resume without re-executing completed calls; per-step sink snapshots for crash recovery.
 - **Thompson sampling** (Rust, opt-in): seeded Beta-posterior operator selection beside default UCB1; Python parity recorded as open gap.
 - **Gate**: Rust **635 passed**, Python **188 passed**, fmt/clippy/Ruff clean, differential green against rebuilt release binary.
+
+### Evolution Wave 4 (2026-12-22) — negative controls, multi-seed stats, domain-shrink bugfix
+- **Dataset**: `benchmarks/datasets/negative_controls.json` (3 false conjectures with exact minimal witnesses; 2 false Lean proofs that must be rejected). **Harness**: `--seeds` multi-seed Config C + `summarize_multiseed()` (mean/std/95% CI, per-task pass rates, false-verification count/rate).
+- **Bug found & fixed (`E4-01`, High)**: Rust counterexample shrinking ignored the searched domain and emitted an invalid naturals witness (n=−1 for `n^3 <= n^2 + 10n`). Domain-aware shrink candidates + regression test. Live rerun: **5/5, 0 false verifications / 10 outcomes** (seeds 1,2).
+- **Criteria truthfulness**: failed-`omega` artifacts carry synthetic `sorryAx` (`has_sorry=true`, clean source scan) — asserted as the correct rejection observable.
+- **Gate**: Rust **636 passed**, Python **190 passed**, fmt/Ruff clean, frontend pass. Ablations + held-out template split remain carried.

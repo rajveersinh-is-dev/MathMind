@@ -356,3 +356,12 @@ Scope: `rust/crates/mathmind-engines` (`invariant.rs`, `representation.rs`), `ru
 - **Checkpoint/resume**: `OrchestrationCheckpoint` in Rust core + Python schemas; fingerprint-bound resume in both orchestrators plus MCP `checkpoint` argument; per-step sink snapshots (`with_checkpoint_sink` / `checkpoint_sink=`).
 - **Thompson sampling (Rust, opt-in)**: seeded Beta-posterior scoring in `LearningLayer` (`BanditStrategy::Thompson`), MCP `strategy` argument; UCB1 remains default. Python parity is a recorded open gap.
 - **Verification**: Rust `635 passed`; Python `188 passed`; Ruff/clippy/fmt clean; differential green against rebuilt release binary.
+
+---
+
+## Evolution Wave 4 — Negative Controls, Multi-Seed Stats, Domain-Shrink Bugfix (2026-12-22)
+
+- **Negative controls**: `benchmarks/datasets/negative_controls.json` — false conjectures requiring exact minimal witnesses and false Lean proofs requiring rejection. Live Config C (seeds 1,2): **5/5 pass, 0 false verifications**.
+- **Multi-seed harness**: `--seeds` runs Config C per seed; `summarize_multiseed()` reports mean/std/95% CI, per-task pass rates, and false-verification rate.
+- **Bugfix (`E4-01`)**: Rust counterexample shrinking could leave the searched domain (invalid naturals witness n=−1); shrink candidates are now domain-filtered, with a regression test.
+- **Verification**: Rust `636 passed`; Python `190 passed`; Ruff/fmt clean; frontend pass.
