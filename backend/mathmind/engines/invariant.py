@@ -1,7 +1,8 @@
 """Module C: Invariant Discovery Engine.
 
 Discovers exact and empirical invariants across discrete transition/recurrence
-systems (linear nullspace, degree-2/3 polynomial Vandermonde nullspace, modular
+systems (linear nullspace, exact degree-2/3 polynomial monomial nullspace
+with a trajectory Vandermonde fallback, modular
 congruences), matrices, graphs, and algebraic expressions. Validates candidates
 symbolically and numerically, runs bounded counterexample probes, infers
 holding conditions, and emits Lean-4-ready statement skeletons tagged strictly
@@ -246,6 +247,64 @@ def _monomial_basis(vars_syms: list[sp.Symbol], max_degree: int) -> list[sp.Expr
             if len(basis) >= 64:
                 return basis
     return basis
+
+
+def _exact_polynomial_null_vectors(
+    vars_syms: list[sp.Symbol],
+    transition_map: dict[sp.Symbol, sp.Expr],
+    basis: list[sp.Expr],
+) -> tuple[list[list[sp.Expr]], int] | None:
+    """Exact polynomial-invariant coefficient vectors over ``basis``.
+
+    Mirror of the Rust ``exact_polynomial_invariant_vectors``: for
+    ``Q(x) = sum_i c_i m_i(x)``, the monomial coefficients of
+    ``Q(Tx) - Q(x)`` are linear forms in ``c``; solving over the
+    rationals yields invariants holding for every state, unlike the
+    trajectory (Vandermonde) ansatz. Returns ``None`` (caller falls
+    back) for non-polynomial transitions, term/entry budget overflow.
+    The returned count is the number of scalar equations solved.
+    """
+    try:
+        transition_polys: list[sp.Poly] = []
+        for s in vars_syms:
+            transition_polys.append(sp.Poly(transition_map[s], *vars_syms))
+        diffs: list[sp.Poly] = []
+        for monomial in basis:
+            basis_poly = sp.Poly(monomial, *vars_syms)
+            if len(basis_poly.terms()) != 1:
+                return None
+            composed = sp.Poly(1, *vars_syms)
+            for position, exponent in enumerate(basis_poly.monoms()[0]):
+                for _ in range(int(exponent)):
+                    composed = composed * transition_polys[position]
+                    if len(composed.terms()) > 4096:
+                        return None
+            diffs.append(composed - basis_poly)
+
+        monomial_index: dict[tuple[int, ...], int] = {}
+        for diff in diffs:
+            for monom, _coeff in diff.terms():
+                monomial_index.setdefault(tuple(int(e) for e in monom), len(monomial_index))
+        equation_count = len(monomial_index)
+        if equation_count * max(1, len(basis)) > 200_000:
+            return None
+        if equation_count == 0:
+            vectors = [
+                [sp.Integer(1) if j == i else sp.Integer(0) for j in range(len(basis))]
+                for i in range(len(basis))
+            ]
+            return vectors, 0
+        matrix_rows: list[list[sp.Expr]] = [
+            [sp.Integer(0)] * len(basis) for _ in range(equation_count)
+        ]
+        for column, diff in enumerate(diffs):
+            for monom, coeff in diff.terms():
+                row = monomial_index[tuple(int(e) for e in monom)]
+                matrix_rows[row][column] = coeff
+        vectors = [list(v) for v in sp.Matrix(matrix_rows).nullspace()]
+        return vectors, equation_count
+    except Exception:
+        return None
 
 
 def _infer_holding_conditions(
@@ -505,50 +564,62 @@ def _discover_transition_invariants(
             )
         )
 
-    # 2. Degree-2/3 Polynomial Ansatz via Vandermonde Matrix Nullspace
+    # 2. Degree-2/3 Polynomial Ansatz. Polynomial transitions use the exact
+    # monomial-coefficient nullspace (invariants hold for every state);
+    # anything else falls back to the trajectory Vandermonde ansatz, whose
+    # survivors are only probe-checked.
     max_deg = min(int(inp.max_degree), 3)
     if max_deg >= 2 and len(vars_syms) <= 5:
         basis = _monomial_basis(vars_syms, max_deg)
-        # Build Vandermonde difference matrix across all trajectories
-        v_rows: list[list[float]] = []
-        v_sym_rows: list[list[sp.Expr]] = []
-        exact_possible = True
-        for traj in trajectories:
-            for t in range(len(traj) - 1):
-                row_sym = []
-                row_flt = []
-                for mon in basis:
-                    try:
-                        val_curr = mon.subs(traj[t], simultaneous=True)
-                        val_next = mon.subs(traj[t + 1], simultaneous=True)
-                        diff_m = val_next - val_curr
-                        row_sym.append(diff_m)
-                        row_flt.append(float(diff_m.evalf()))
-                    except Exception:
-                        exact_possible = False
-                        break
-                if len(row_flt) == len(basis):
-                    v_rows.append(row_flt)
-                    if exact_possible and len(v_sym_rows) < len(basis) + 8:
-                        v_sym_rows.append(row_sym)
-
+        exact_result = _exact_polynomial_null_vectors(vars_syms, transition_map, basis)
         poly_null_vecs: list[list[sp.Expr]] = []
-        if exact_possible and v_sym_rows:
-            try:
-                V_mat = sp.Matrix(v_sym_rows)
-                poly_null_vecs = [list(v) for v in V_mat.nullspace()]
-            except Exception:
-                poly_null_vecs = []
-        elif v_rows:
-            try:
-                arr = np.asarray(v_rows, dtype=float)
-                _, svals, vh = np.linalg.svd(arr, full_matrices=True)
-                tol = 1e-8 * max(arr.shape) * (svals[0] if len(svals) else 1.0)
-                rank = int(np.sum(svals > tol))
-                for row in vh[rank:]:
-                    poly_null_vecs.append([sp.nsimplify(float(x), tolerance=1e-7) for x in row])
-            except Exception:
-                poly_null_vecs = []
+        ansatz_trials = 0
+        if exact_result is not None:
+            poly_null_vecs, ansatz_trials = exact_result
+            ansatz_kind = "exact_monomial_nullspace"
+        else:
+            ansatz_kind = "vandermonde_polynomial_nullspace"
+            # Build Vandermonde difference matrix across all trajectories
+            v_rows: list[list[float]] = []
+            v_sym_rows: list[list[sp.Expr]] = []
+            exact_possible = True
+            for traj in trajectories:
+                for t in range(len(traj) - 1):
+                    row_sym = []
+                    row_flt = []
+                    for mon in basis:
+                        try:
+                            val_curr = mon.subs(traj[t], simultaneous=True)
+                            val_next = mon.subs(traj[t + 1], simultaneous=True)
+                            diff_m = val_next - val_curr
+                            row_sym.append(diff_m)
+                            row_flt.append(float(diff_m.evalf()))
+                        except Exception:
+                            exact_possible = False
+                            break
+                    if len(row_flt) == len(basis):
+                        v_rows.append(row_flt)
+                        if exact_possible and len(v_sym_rows) < len(basis) + 8:
+                            v_sym_rows.append(row_sym)
+            ansatz_trials = len(v_rows)
+            if exact_possible and v_sym_rows:
+                try:
+                    V_mat = sp.Matrix(v_sym_rows)
+                    poly_null_vecs = [list(v) for v in V_mat.nullspace()]
+                except Exception:
+                    poly_null_vecs = []
+            elif v_rows:
+                try:
+                    arr = np.asarray(v_rows, dtype=float)
+                    _, svals, vh = np.linalg.svd(arr, full_matrices=True)
+                    tol = 1e-8 * max(arr.shape) * (svals[0] if len(svals) else 1.0)
+                    rank = int(np.sum(svals > tol))
+                    for row in vh[rank:]:
+                        poly_null_vecs.append(
+                            [sp.nsimplify(float(x), tolerance=1e-7) for x in row]
+                        )
+                except Exception:
+                    poly_null_vecs = []
 
         # Keep genuinely nonlinear polynomial invariants (degree >= 2)
         deg2_count = 0
@@ -600,14 +671,20 @@ def _discover_transition_invariants(
                 score=0.92 if is_sym else 0.6,
                 holding=holding,
                 lean_stmt=_lean_invariant_skeleton(f"inv_poly_{deg2_count}", vars_syms, inv_expr, transition_map),
-                meta={"kind": "vandermonde_polynomial_nullspace", "max_degree": max_deg},
+                meta={
+                    "kind": ansatz_kind,
+                    "max_degree": max_deg,
+                    "basis_size": len(basis),
+                    "ansatz_equations_or_rows": ansatz_trials,
+                    "nullity": len(poly_null_vecs),
+                },
             )
             evidence.append(
                 EvidenceItem(
-                    kind="vandermonde_nullspace",
-                    description=f"Vandermonde nullspace degree<={max_deg} invariant '{inv_expr}': symbolic_check={is_sym}",
+                    kind=ansatz_kind,
+                    description=f"Polynomial ansatz ({ansatz_kind}) degree<={max_deg} invariant '{inv_expr}': symbolic_check={is_sym}",
                     symbolic_check=is_sym,
-                    numerical_trials=len(v_rows),
+                    numerical_trials=ansatz_trials,
                 )
             )
 

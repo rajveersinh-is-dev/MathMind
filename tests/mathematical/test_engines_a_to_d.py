@@ -199,6 +199,37 @@ def test_module_c_linear_degree2_modular_matrix_and_graph_invariants() -> None:
     assert graph_res.verification_status != VerificationStatus.VERIFIED
 
 
+def test_module_c_exact_polynomial_invariants_and_rational_fallback() -> None:
+    # Polynomial rotation x'=y, y'=-x: x^2+y^2 is an exact monomial-nullspace
+    # invariant (symbolic identity), tagged CANDIDATE with derivation metadata.
+    res = discover_invariants(
+        {
+            "system_type": "transition",
+            "transitions": {"x": "y", "y": "-x"},
+            "initial_state": {"x": 1, "y": 0},
+            "max_degree": 3,
+        }
+    )
+    exact = [c for c in res.candidates if c.metadata.get("kind") == "exact_monomial_nullspace"]
+    assert exact, [c.metadata.get("kind") for c in res.candidates]
+    assert all(c.verification_status == VerificationStatus.CANDIDATE for c in exact)
+    assert all(isinstance(c.metadata.get("basis_size"), int) for c in exact)
+    assert any("x**2" in c.canonical_form and "y**2" in c.canonical_form for c in exact)
+
+    # Rational transition x -> 1/x is not polynomial: exact path abstains.
+    fallback = discover_invariants(
+        {
+            "system_type": "transition",
+            "transitions": {"x": "1/x"},
+            "initial_state": {"x": 1},
+            "max_degree": 2,
+        }
+    )
+    assert all(
+        c.metadata.get("kind") != "exact_monomial_nullspace" for c in fallback.candidates
+    )
+
+
 # ---------------------------------------------------------------------------
 # Module D: Cross-Domain Analogy Engine
 # ---------------------------------------------------------------------------

@@ -7,6 +7,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from sqlalchemy.orm import Session
@@ -458,11 +459,20 @@ class AdaptiveOrchestrator:
         repository: KnowledgeRepository | None = None,
         learning_layer: LearningLayer | None = None,
         execution_mode: Literal["subprocess", "in_process"] | None = None,
+        lean_workspace: str | Path | None = None,
+        verify_with_lean: bool = False,
+        lean_timeout_s: float = 30.0,
     ) -> None:
         self.session = session or (repository.session if repository is not None else None)
         self.repository = repository or (KnowledgeRepository(self.session) if self.session is not None else None)
         self.learning_layer = learning_layer or LearningLayer(self.session)
         self.execution_mode = execution_mode
+        # Opt-in Lean promotion stage (parity with the Rust
+        # ``verify_operator_result`` path). Off by default: existing
+        # behaviour and epistemic labelling are unchanged.
+        self.lean_workspace = lean_workspace
+        self.verify_with_lean = verify_with_lean
+        self.lean_timeout_s = lean_timeout_s
 
     def _query_knowledge_memory(self, problem: dict[str, Any], goal: str | None) -> list[dict[str, Any]]:
         if self.repository is None:
@@ -619,6 +629,65 @@ class AdaptiveOrchestrator:
             )
             _update_context_from_output(chosen_op, op_output, ctx)
 
+        # Optional Lean promotion stage: verify formalizable candidates
+        # (completing bare skeletons with bounded proof attempts). Only a
+        # full passing kernel artifact promotes a candidate to VERIFIED.
+        if self.verify_with_lean:
+            from mathmind.verification.proof_attempts import (
+                verify_candidates_with_proof_attempts,
+            )
+
+            verified_steps: list[OrchestrationStep] = []
+            for step in steps:
+                new_candidates, artifacts, new_limitations, new_evidence = (
+                    verify_candidates_with_proof_attempts(
+                        list(step.output.candidates),
+                        timeout_s=self.lean_timeout_s,
+                        lean_workspace=self.lean_workspace,
+                        cancellation_token=cancellation_token,
+                    )
+                )
+                extra_limitations = list(new_limitations)
+                if self.repository is not None:
+                    for artifact in artifacts:
+                        try:
+                            self.repository.save_verification_artifact(artifact)
+                        except Exception as exc:  # persistence must not fail the run
+                            extra_limitations.append(
+                                f"Verification artifact {artifact.id} could not be "
+                                f"persisted: {exc}"
+                            )
+                cand_statuses = [c.verification_status for c in new_candidates]
+                if VerificationStatus.REFUTED in cand_statuses:
+                    step_status = VerificationStatus.REFUTED
+                elif VerificationStatus.VERIFIED in cand_statuses:
+                    step_status = VerificationStatus.VERIFIED
+                elif VerificationStatus.CANDIDATE in cand_statuses:
+                    step_status = VerificationStatus.CANDIDATE
+                elif VerificationStatus.EXPERIMENTAL in cand_statuses:
+                    step_status = VerificationStatus.EXPERIMENTAL
+                else:
+                    step_status = step.output.verification_status
+                new_output = step.output.model_copy(
+                    update={
+                        "candidates": new_candidates,
+                        "verification_status": step_status,
+                        "known_limitations": [
+                            *step.output.known_limitations,
+                            *extra_limitations,
+                        ],
+                        "evidence": [*step.output.evidence, *new_evidence],
+                    }
+                )
+                new_repro = new_output.reproducibility.model_copy(
+                    update={"verification_status": step_status}
+                )
+                new_output = new_output.model_copy(update={"reproducibility": new_repro})
+                verified_steps.append(
+                    step.model_copy(update={"output": new_output})
+                )
+            steps = verified_steps
+
         # Compute final epistemic status (never VERIFIED unless Lean-verified step returned VERIFIED)
         statuses = [s.output.verification_status for s in steps]
         if VerificationStatus.REFUTED in statuses:
@@ -692,6 +761,9 @@ def orchestrate_reasoning(
     learning_layer: LearningLayer | None = None,
     cancellation_token: CancellationToken | None = None,
     execution_mode: Literal["subprocess", "in_process"] | None = None,
+    lean_workspace: str | Path | None = None,
+    verify_with_lean: bool = False,
+    lean_timeout_s: float = 30.0,
 ) -> OrchestrateResponse:
     """Functional entrypoint for adaptive multi-step reasoning orchestration."""
     orch = AdaptiveOrchestrator(
@@ -699,5 +771,8 @@ def orchestrate_reasoning(
         repository=repository,
         learning_layer=learning_layer,
         execution_mode=execution_mode,
+        lean_workspace=lean_workspace,
+        verify_with_lean=verify_with_lean,
+        lean_timeout_s=lean_timeout_s,
     )
     return orch.orchestrate(request, cancellation_token=cancellation_token)
