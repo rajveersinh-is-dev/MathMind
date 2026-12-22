@@ -588,6 +588,13 @@ def _parse_axioms_output(stdout: str, theorem_name: str) -> tuple[bool, list[str
     if match.group(1) is None:
         return True, []
     raw_items = [item.strip() for item in match.group(1).split(",") if item.strip()]
+    # The audit prints with ``pp.universes true``, so universe-polymorphic
+    # constants appear as e.g. ``Classical.choice.{u}`` / ``sorryAx.{u}``.
+    # Strip the trailing ``.{...}`` annotation so exact-name comparisons
+    # against the standard axiom set (and the ``sorryAx`` check) are sound.
+    # Declared names cannot contain ``.{`` and ``axiom`` declarations are
+    # rejected by the scanner, so this cannot forge an axiom.
+    raw_items = [re.sub(r"\.\{[^}]*\}$", "", item) for item in raw_items]
     return True, raw_items
 
 

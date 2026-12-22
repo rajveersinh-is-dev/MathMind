@@ -520,6 +520,19 @@ def test_lean_audit_tail_and_exact_axiom_name_parsing() -> None:
     assert _parse_axioms_output(spoofed, "bar") == (False, [])
     assert _parse_axioms_output(spoofed, "Foo.bar") == (True, [])
 
+    # Universe annotations (audit prints use pp.universes) are stripped so
+    # standard-axiom allowlisting and sorryAx detection stay exact.
+    universe_stdout = (
+        "'t' depends on axioms: [propext, Classical.choice.{u}, Quot.sound.{u}]\n"
+    )
+    assert _parse_axioms_output(universe_stdout, "t") == (
+        True,
+        ["propext", "Classical.choice", "Quot.sound"],
+    )
+    assert _parse_axioms_output(
+        "'t' depends on axioms: [sorryAx.{u}]\n", "t"
+    ) == (True, ["sorryAx"])
+
 
 @pytest.mark.parametrize(
     "theorem_name",
@@ -1110,11 +1123,14 @@ def test_c2t04_cancelled_lean_check_stops_and_cleans_tmp_checks(
     workspace.mkdir()
     tmp_dir = (workspace / ".tmp_checks").resolve()
 
-    # Record the temp files created by this run and cancel only once such a
-    # file exists and _run_lean_process has actually been entered: no
-    # wall-clock guess is involved.
+    # Record the temp files created by this run and cancel only once the
+    # *main audit* run has actually been entered — identified by content
+    # (its file embeds the submitted slowFib source), not by call order,
+    # so the fast #check_failure provenance probe can never satisfy the
+    # trigger. No wall-clock guess is involved.
     created: set[str] = set()
-    run_started = threading.Event()
+    audit_files: set[str] = set()
+    audit_started = threading.Event()
     real_run = lean_backend._run_lean_process
 
     def recording_run(*args: Any, **kwargs: Any) -> tuple[int, str, str]:
@@ -1122,9 +1138,17 @@ def test_c2t04_cancelled_lean_check_stops_and_cleans_tmp_checks(
             {p.name for p in tmp_dir.glob("*.lean")} if tmp_dir.exists() else set()
         )
         new_files = current - created
-        if new_files:
-            created.update(new_files)
-            run_started.set()
+        created.update(new_files)
+        for name in new_files:
+            try:
+                text = (tmp_dir / name).read_text(
+                    encoding="utf-8", errors="ignore"
+                )
+            except OSError:
+                continue
+            if "slowFib 36" in text:
+                audit_files.add(name)
+                audit_started.set()
         return real_run(*args, **kwargs)
 
     monkeypatch.setattr(lean_backend, "_run_lean_process", recording_run)
@@ -1138,12 +1162,13 @@ def test_c2t04_cancelled_lean_check_stops_and_cleans_tmp_checks(
     )
     token = CancellationToken()
 
-    def _cancel_once_running() -> None:
-        if run_started.wait(timeout=30.0):
+    def _cancel_once_audit_running() -> None:
+        if audit_started.wait(timeout=30.0):
             token.cancel("cancelled by regression test")
 
-    canceller = threading.Thread(target=_cancel_once_running, daemon=True)
+    canceller = threading.Thread(target=_cancel_once_audit_running, daemon=True)
     canceller.start()
+    started_at = time.monotonic()
     try:
         with pytest.raises(CancelledError):
             verify_lean_code(
@@ -1158,10 +1183,15 @@ def test_c2t04_cancelled_lean_check_stops_and_cleans_tmp_checks(
             )
     finally:
         canceller.join(timeout=30.0)
+    elapsed = time.monotonic() - started_at
 
-    assert created, (
-        "expected a temporary Lean file to exist while the check was running"
+    assert audit_files, (
+        "expected the main audit Lean file to be observed while running; "
+        "cancelling during the provenance probe does not exercise this test"
     )
+    # Without cancellation the slowFib decide would run to the 60 s timeout,
+    # so finishing well inside it proves the audit run itself was stopped.
+    assert elapsed < 30.0, f"cancelled audit took {elapsed:.1f}s (timeout is 60s)"
     remaining = {p.name for p in tmp_dir.glob("*.lean")} if tmp_dir.exists() else set()
     leaked = created & remaining
     assert not leaked, (

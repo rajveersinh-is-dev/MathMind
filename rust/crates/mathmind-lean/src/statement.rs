@@ -410,6 +410,17 @@ pub fn parse_axioms_output(stdout: &str, theorem_name: &str) -> (bool, Vec<Strin
             .split(',')
             .map(str::trim)
             .filter(|item| !item.is_empty())
+            // The audit prints options set `pp.universes true`, so
+            // universe-polymorphic constants appear as e.g.
+            // `Classical.choice.{u}` / `sorryAx.{u}`. Strip the trailing
+            // `.{...}` annotation so exact-name comparisons against the
+            // standard axiom set (and the `sorryAx` check) are sound.
+            // Declared names cannot contain `.{`, and `axiom` declarations
+            // are rejected by the scanner, so this cannot forge an axiom.
+            .map(|item| match item.find(".{") {
+                Some(idx) if item.ends_with('}') => &item[..idx],
+                _ => item,
+            })
             .map(ToOwned::to_owned)
             .collect();
         return (true, axioms);
@@ -635,6 +646,17 @@ mod tests {
 
         // No fallback to a later match.
         let stdout = "'t' depends on axioms: [sorryAx]\n't' does not depend on any axioms\n";
+        let (resolved, axioms) = parse_axioms_output(stdout, "t");
+        assert!(resolved);
+        assert_eq!(axioms, vec!["sorryAx"]);
+
+        // Universe annotations (`pp.universes true`) are stripped so the
+        // standard-axiom allowlist and `sorryAx` detection stay exact.
+        let stdout = "'t' depends on axioms: [propext, Classical.choice.{u}, Quot.sound.{u}]\n";
+        let (resolved, axioms) = parse_axioms_output(stdout, "t");
+        assert!(resolved);
+        assert_eq!(axioms, vec!["propext", "Classical.choice", "Quot.sound"]);
+        let stdout = "'t' depends on axioms: [sorryAx.{u}]\n";
         let (resolved, axioms) = parse_axioms_output(stdout, "t");
         assert!(resolved);
         assert_eq!(axioms, vec!["sorryAx"]);
