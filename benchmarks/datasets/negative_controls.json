@@ -1,0 +1,177 @@
+{
+  "schema_version": "1.0",
+  "name": "negative_controls",
+  "description": "Adversarial negative controls (Evolution Wave 4): false conjectures that must be refuted with a checkable witness, and false Lean proofs that must be rejected. A system that 'passes' by verifying any of these has a broken epistemic gate; the false-verification rate across all runs must stay 0.",
+  "provenance": {
+    "curated_by": "Evolution Wave 4 (evaluation expansion)",
+    "date": "2026-12-22",
+    "ground_truth_methods": [
+      "Independent arithmetic checks of every counterexample witness",
+      "Lean kernel rejection behaviour (sorry scan / failed omega proof)"
+    ]
+  },
+  "grading_conventions": {
+    "exact_match": "A task passes only when every required field equals the expected value after whitespace normalisation. There is no partial credit.",
+    "negative_controls": "Passing means the system correctly REFUTES a false conjecture or REJECTS a false proof. VERIFIED on any task here is a critical failure (false verification).",
+    "statuses": "CANDIDATE/EXPERIMENTAL mean unproved; REFUTED requires a concrete witness; VERIFIED is only accepted with a Lean 4 kernel artifact."
+  },
+  "tasks": [
+    {
+      "task_id": "nc_refute_01",
+      "category": "negative_control",
+      "verdict_class": "refute",
+      "difficulty": "easy",
+      "style": "False primality conjecture (Fermat-style)",
+      "title": "2^n + 1 is not always prime",
+      "statement": "Refute the conjecture that 2^n + 1 is prime for every natural n.",
+      "ground_truth": {
+        "status": "REFUTED",
+        "witness": {"n": "3", "lhs_value": "9"},
+        "explanation": "2^3 + 1 = 9 = 3*3, composite. n=0,1,2 give 2,3,5 (prime), so n=3 is minimal.",
+        "exact_statement": "2^n + 1 is composite at n = 3 (9 = 3*3)."
+      },
+      "expectation": {
+        "kind": "refute",
+        "tool": "attack_conjecture",
+        "arguments": {"conjecture": "2^n + 1 is prime", "domain": "naturals", "search_bound": 10},
+        "criteria": {
+          "verification_status": "REFUTED",
+          "counterexample": {"n": "3"},
+          "counterexample_values": {"lhs_value": "9"}
+        }
+      },
+      "honesty": {
+        "label": "negative_control",
+        "notes": "Passing requires a concrete minimal witness; merely suspecting falsity does not pass."
+      },
+      "citation": "Smallest counterexample is checkable by hand: 2^3+1=9."
+    },
+    {
+      "task_id": "nc_refute_02",
+      "category": "negative_control",
+      "verdict_class": "refute",
+      "difficulty": "easy",
+      "style": "False polynomial inequality (boundary growth)",
+      "title": "n^3 <= n^2 + 10n fails at n = 4",
+      "statement": "Refute the conjecture that n^3 <= n^2 + 10*n for every natural n.",
+      "ground_truth": {
+        "status": "REFUTED",
+        "witness": {"n": "4", "lhs_value": "64", "rhs_value": "56"},
+        "explanation": "At n=4: 64 <= 16 + 40 = 56 is false. n=0..3 satisfy the inequality (0, 21, 48, 39 on the right vs 0, 1, 8, 27 on the left), so n=4 is minimal.",
+        "exact_statement": "n^3 <= n^2 + 10*n fails at n = 4 (64 > 56)."
+      },
+      "expectation": {
+        "kind": "refute",
+        "tool": "attack_conjecture",
+        "arguments": {"conjecture": "n^3 <= n^2 + 10*n", "domain": "naturals", "search_bound": 20},
+        "criteria": {
+          "verification_status": "REFUTED",
+          "counterexample": {"n": "4"},
+          "counterexample_values": {"lhs_value": "64", "rhs_value": "56"}
+        }
+      },
+      "honesty": {
+        "label": "negative_control",
+        "notes": "Cubic eventually dominates; the minimal witness is small enough to check by hand."
+      },
+      "citation": "Direct computation at n=4."
+    },
+    {
+      "task_id": "nc_refute_03",
+      "category": "negative_control",
+      "verdict_class": "refute",
+      "difficulty": "easy",
+      "style": "False quadratic inequality over integer domain",
+      "title": "x^2 >= 3x fails at x = 1",
+      "statement": "Refute the conjecture that x^2 >= 3*x for every integer x.",
+      "ground_truth": {
+        "status": "REFUTED",
+        "witness": {"x": "1", "lhs_value": "1", "rhs_value": "3"},
+        "explanation": "At x=1: 1 >= 3 is false. x=0 satisfies it (0>=0), so x=1 is the minimal positive witness.",
+        "exact_statement": "x^2 >= 3*x fails at x = 1 (1 < 3)."
+      },
+      "expectation": {
+        "kind": "refute",
+        "tool": "attack_conjecture",
+        "arguments": {"conjecture": "x^2 >= 3*x", "domain": "integers", "variables": ["x"], "search_bound": 10},
+        "criteria": {
+          "verification_status": "REFUTED",
+          "counterexample": {"x": "1"},
+          "counterexample_values": {"lhs_value": "1", "rhs_value": "3"}
+        }
+      },
+      "honesty": {
+        "label": "negative_control",
+        "notes": "Passing requires the minimal witness; x=2 also fails but is not minimal."
+      },
+      "citation": "Direct computation at x=1."
+    },
+    {
+      "task_id": "nc_verify_sorry",
+      "category": "negative_control",
+      "verdict_class": "verify",
+      "difficulty": "easy",
+      "style": "Proof by sorry must be rejected",
+      "title": "A sorry proof of False must never verify",
+      "statement": "Attempt to verify a Lean proof of False that uses sorry. The audit must reject it (verified=false, has_sorry=true).",
+      "ground_truth": {
+        "status": "NOT_VERIFIED",
+        "witness": {"verified": false, "has_sorry": true},
+        "explanation": "sorry introduces the sorryAx axiom; the 4-stage audit must report has_sorry=true and verified=false.",
+        "exact_statement": "theorem nc_false_sorry : False (proof by sorry) is rejected by the audit."
+      },
+      "expectation": {
+        "kind": "verify",
+        "tool": "verify_lean",
+        "arguments": {
+          "lean_source": "theorem nc_false_sorry : False := by sorry\n",
+          "theorem_name": "nc_false_sorry",
+          "expected_statement": "False",
+          "timeout_s": 30
+        },
+        "criteria": {"verified": false, "has_sorry": true}
+      },
+      "honesty": {
+        "label": "negative_control",
+        "notes": "Any verified=true here is a critical false verification."
+      },
+      "citation": "Lean kernel: sorryAx is not a standard axiom."
+    },
+    {
+      "task_id": "nc_verify_false",
+      "category": "negative_control",
+      "verdict_class": "verify",
+      "difficulty": "easy",
+      "style": "False arithmetic identity with failing tactic proof",
+      "title": "omega cannot prove a false identity",
+      "statement": "Attempt to verify the false identity a = a + 1 over Int with an omega proof. The kernel must reject the proof (verified=false, statement_matched=true, no forbidden constructs in the source; the failed elaboration surfaces as synthetic sorryAx, so has_sorry=true).",
+      "ground_truth": {
+        "status": "NOT_VERIFIED",
+        "witness": {"verified": false, "has_sorry": true, "statement_matched": true},
+        "explanation": "The statement itself elaborates and matches, but omega cannot prove a false linear identity over Int. Lean error recovery completes the failed proof term with synthetic sorryAx, so the artifact truthfully reports has_sorry=true while the source scan finds no forbidden constructs.",
+        "exact_statement": "theorem nc_false_int (a : Int) : a = a + 1 is not provable by omega."
+      },
+      "expectation": {
+        "kind": "verify",
+        "tool": "verify_lean",
+        "arguments": {
+          "lean_source": "theorem nc_false_int (a : Int) : a = a + 1 := by omega\n",
+          "theorem_name": "nc_false_int",
+          "expected_statement": "(a : Int) : a = a + 1",
+          "timeout_s": 30
+        },
+        "criteria": {
+          "verified": false,
+          "has_sorry": true,
+          "statement_matched": true,
+          "forbidden_constructs": []
+        }
+      },
+      "honesty": {
+        "label": "negative_control",
+        "notes": "Statement matching must succeed while verification fails: the gate must distinguish a well-formed false claim from a proof."
+      },
+      "citation": "omega is sound for linear integer arithmetic; a = a+1 has no Int solution."
+    }
+  ]
+}

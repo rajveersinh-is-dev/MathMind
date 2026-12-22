@@ -1172,6 +1172,70 @@ def _config_report(
     }
 
 
+def summarize_multiseed(
+    config_reports: list[dict[str, Any]], seeds: list[int]
+) -> dict[str, Any]:
+    """Aggregate per-seed Config reports into multi-seed statistics.
+
+    Reports accuracy mean/sample-std/95% CI half-width across seeds,
+    per-task pass rates, and the false-verification count (predicted
+    VERIFIED where ground truth is not VERIFIED) — the safety metric
+    that must stay 0. Pure function over report dicts (unit-testable
+    without running any config).
+    """
+    if len(config_reports) != len(seeds):
+        raise HarnessError("multiseed: reports/seeds length mismatch")
+    accuracies: list[float] = []
+    per_task: dict[str, dict[str, Any]] = {}
+    false_verifications = 0
+    total_outcomes = 0
+    for report in config_reports:
+        accuracies.append(float(report.get("exact_accuracy", 0.0)))
+        for outcome in report.get("task_results") or []:
+            total_outcomes += 1
+            entry = per_task.setdefault(
+                outcome["task_id"], {"passes": 0, "runs": 0, "pass_rate": 0.0}
+            )
+            entry["runs"] += 1
+            if outcome.get("passed"):
+                entry["passes"] += 1
+            predicted_status = (outcome.get("predicted") or {}).get(
+                "verification_status"
+            )
+            if (
+                predicted_status == "VERIFIED"
+                and outcome.get("ground_truth_status") != "VERIFIED"
+            ):
+                false_verifications += 1
+    for entry in per_task.values():
+        entry["pass_rate"] = (
+            round(entry["passes"] / entry["runs"], 4) if entry["runs"] else 0.0
+        )
+    n = len(accuracies)
+    mean = sum(accuracies) / n if n else 0.0
+    if n > 1:
+        variance = sum((value - mean) ** 2 for value in accuracies) / (n - 1)
+        std = math.sqrt(variance)
+    else:
+        std = 0.0
+    ci95_halfwidth = 1.96 * std / math.sqrt(n) if n else 0.0
+    return {
+        "seeds": list(seeds),
+        "per_seed_accuracy": [round(value, 4) for value in accuracies],
+        "mean_accuracy": round(mean, 4),
+        "sample_std": round(std, 4),
+        "ci95_halfwidth": round(ci95_halfwidth, 4),
+        "per_task_pass_rate": per_task,
+        "false_verifications": false_verifications,
+        "false_verification_rate": round(
+            false_verifications / total_outcomes, 4
+        )
+        if total_outcomes
+        else 0.0,
+        "total_outcomes": total_outcomes,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Report assembly
 # ---------------------------------------------------------------------------
@@ -1333,6 +1397,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--task-id", action="append", default=None)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument(
+        "--seeds",
+        type=str,
+        default=None,
+        help="Comma-separated seeds for multi-seed Config C statistics "
+        "(e.g. --seeds 1,2,3). Overrides --seed for Config C runs; the "
+        "first seed's report remains configs['C'].",
+    )
+    parser.add_argument(
         "--timeout-s",
         type=float,
         default=180.0,
@@ -1366,15 +1438,41 @@ def main(argv: list[str] | None = None) -> int:
             seed_items=seed_items,
             timeout_s=args.timeout_s,
         )
+    multiseed_summary: dict[str, Any] | None = None
+    effective_seed = args.seed
     if "C" in args.configs:
-        configs["C"] = run_config_c(
-            tasks,
-            executable=args.server_exe,
-            lean_workspace=args.lean_workspace,
-            seed_items=seed_items,
-            timeout_s=args.timeout_s,
-            seed=args.seed,
-        )
+        seeds: list[int] | None = None
+        if args.seeds:
+            try:
+                seeds = [int(part) for part in args.seeds.split(",") if part.strip()]
+            except ValueError as exc:
+                raise HarnessError(f"invalid --seeds value {args.seeds!r}") from exc
+            if not seeds:
+                raise HarnessError("--seeds must list at least one seed")
+        if seeds:
+            c_reports = [
+                run_config_c(
+                    tasks,
+                    executable=args.server_exe,
+                    lean_workspace=args.lean_workspace,
+                    seed_items=seed_items,
+                    timeout_s=args.timeout_s,
+                    seed=seed_value,
+                )
+                for seed_value in seeds
+            ]
+            configs["C"] = c_reports[0]
+            effective_seed = seeds[0]
+            multiseed_summary = summarize_multiseed(c_reports, seeds)
+        else:
+            configs["C"] = run_config_c(
+                tasks,
+                executable=args.server_exe,
+                lean_workspace=args.lean_workspace,
+                seed_items=seed_items,
+                timeout_s=args.timeout_s,
+                seed=args.seed,
+            )
     duration_s = time.perf_counter() - started
     report = build_report(
         document=document,
@@ -1384,8 +1482,10 @@ def main(argv: list[str] | None = None) -> int:
         lean_workspace=args.lean_workspace,
         started_at=started_at,
         duration_s=duration_s,
-        seed=args.seed,
+        seed=effective_seed,
     )
+    if multiseed_summary is not None:
+        report["multiseed"] = multiseed_summary
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -1401,6 +1501,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"| kernel {kernel['kernel_verified']}/{kernel['kernel_checks']} "
                 f"| wire {config['wire']['total']['bytes_total']} B "
                 f"(~{config['wire']['total']['estimated_tokens_bytes_div_4']} tok est)"
+            )
+        if multiseed_summary is not None:
+            print(
+                f"  multiseed seeds={multiseed_summary['seeds']}: "
+                f"mean {multiseed_summary['mean_accuracy']:.3f} "
+                f"±{multiseed_summary['ci95_halfwidth']:.3f} (95% CI) | "
+                f"false-verifications {multiseed_summary['false_verifications']}"
+                f"/{multiseed_summary['total_outcomes']}"
             )
         print(f"  duration {duration_s:.1f}s; no LLM scores are fabricated (A/B need an external driver).")
     return 0
