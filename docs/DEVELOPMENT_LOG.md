@@ -365,3 +365,11 @@ Scope: `rust/crates/mathmind-engines` (`invariant.rs`, `representation.rs`), `ru
 - **Multi-seed harness**: `--seeds` runs Config C per seed; `summarize_multiseed()` reports mean/std/95% CI, per-task pass rates, and false-verification rate.
 - **Bugfix (`E4-01`)**: Rust counterexample shrinking could leave the searched domain (invalid naturals witness n=−1); shrink candidates are now domain-filtered, with a regression test.
 - **Verification**: Rust `636 passed`; Python `190 passed`; Ruff/fmt clean; frontend pass.
+
+---
+
+## Evolution Wave 5 — Python Thompson Parity, Version Sync (2026-12-22)
+
+- **Python Thompson parity**: seeded splitmix64 + Beta posterior sampling in `LearningLayer` (`strategy="thompson"`), orchestrator wiring, structural differential case (Rust MCP vs Python both emit `thompson_sample` factors; no unearned VERIFIED).
+- **Version sync**: all manifests aligned at `0.2.0` (verified via `mathmind-mcp --version`); CHANGELOG rewritten version note + Evolution Waves 1–5 summary; FINAL_REPORT/LIMITATIONS current-state counts updated (Python 192, Rust 636).
+- **Verification**: Rust `636 passed`; Python `192 passed, 4 skipped`; Ruff/fmt clean; frontend pass; differential 4/4 with rebuilt 0.2.0 binary.

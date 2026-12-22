@@ -174,6 +174,12 @@ carried items (evidence-first: the harness now exists to run them).
   Wave-1 components.
 
 ### Wave 5 — workbench evidence views
+**Status (2026-12-22): Done (core), workbench views carried.** Python
+Thompson parity landed (seeded splitmix64/Beta, orchestrator wiring);
+differential scoring-parity case added; version drift closed
+(manifests 0.2.0, verified via `--version`); FINAL_REPORT/LIMITATIONS
+counts synced. Gate: Rust 636, Python 192 passed (4 honest skips).
+Workbench evidence views move to Wave 6.
 - Surface proof-attempt artifacts, exact-invariant derivation records,
   and representation-graph depth provenance in existing views
   (functionality over decoration).

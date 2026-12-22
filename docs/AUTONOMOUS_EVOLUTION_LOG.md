@@ -260,3 +260,34 @@ doc/version drift (0.1.0 vs 0.2.0, stale counts 152/165 vs current);
 carried ledger Mediums/Lows.
 
 **Status: complete.**
+
+## Wave 5 — Python Thompson parity, differential scoring case, version sync
+
+**Delivered:**
+- **Python Thompson parity**: `LearningLayer(strategy="thompson", seed=...)`
+  with seeded splitmix64 + Marsaglia–Tsang Beta sampler mirroring the
+  Rust stream semantics; `thompson_sample` factors; orchestrator
+  `strategy`/`strategy_seed` wiring. Closes the Wave-3 parity gap.
+- **Differential scoring case**: `strategy: "thompson"` through both
+  MCP surfaces; structural parity asserted (thompson_sample factors
+  present, no unearned VERIFIED). 4/4 differential tests pass against
+  a rebuilt 0.2.0 binary.
+- **Version sync**: manifests aligned `0.1.0 → 0.2.0`
+  (`rust/Cargo.toml`, `pyproject.toml`, `frontend/package.json`);
+  `mathmind-mcp --version` verified `0.2.0`; CHANGELOG version note
+  rewritten; FINAL_REPORT/LIMITATIONS current-state figures updated
+  (Python 192 passed incl. 4 honest differential skips without env
+  override; Rust 636 passed).
+
+**Gate (2026-12-22):** fmt clean; Rust **636 passed**; Python
+**192 passed, 4 skipped** (differential honest-skip without fresh
+binary; 4/4 pass with `MATHMIND_RUST_MCP_BIN`); Ruff clean; frontend
+typecheck/Vitest/build pass; release binary rebuilt (`0.2.0`).
+
+**Remaining / Wave 6:** component ablations under Config C
+(disable exact-invariant / proof-attempt paths, measure deltas);
+held-out template split; workbench evidence views; carried
+Mediums/Lows (`ARCH-09/10`, `C2T-17`, `C3-R-M-03/05/06/07`, `C4T-03`,
+`C6T-02`–`09`).
+
+**Status: complete.**

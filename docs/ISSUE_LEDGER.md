@@ -458,3 +458,9 @@ Dispositions below combine the Wave 9 documentation-sync dispositions with the W
 - **Bug found & fixed (`E4-01`, High)**: Rust counterexample shrinking ignored the searched domain and emitted an invalid naturals witness (n=−1 for `n^3 <= n^2 + 10n`). Domain-aware shrink candidates + regression test. Live rerun: **5/5, 0 false verifications / 10 outcomes** (seeds 1,2).
 - **Criteria truthfulness**: failed-`omega` artifacts carry synthetic `sorryAx` (`has_sorry=true`, clean source scan) — asserted as the correct rejection observable.
 - **Gate**: Rust **636 passed**, Python **190 passed**, fmt/Ruff clean, frontend pass. Ablations + held-out template split remain carried.
+
+### Evolution Wave 5 (2026-12-22) — Python Thompson parity, scoring differential, version sync
+- **Python Thompson parity landed** (`LearningLayer(strategy="thompson")`, seeded splitmix64/Beta mirroring Rust; orchestrator wiring) — closes the Wave-3 recorded parity gap. Differential harness gained a structural scoring-parity case (4/4 pass with rebuilt binary).
+- **Version drift closed**: `rust/Cargo.toml`, `pyproject.toml`, `frontend/package.json` aligned at **0.2.0** (verified `mathmind-mcp --version` → `mathmind-mcp 0.2.0`); CHANGELOG version note + Unreleased 0.2.0 evolution summary added; FINAL_REPORT/LIMITATIONS current-state counts synced (the 165/152 figures are now clearly marked history). Test-count drift Low is closed for Python (192) — Rust count is 636.
+- **Gate**: Rust **636 passed**, Python **192 passed, 4 skipped** (honest differential skips without `MATHMIND_RUST_MCP_BIN`), fmt/Ruff clean, frontend pass.
+- **Still open**: ablations + held-out split (Wave 6), workbench evidence views, carried Mediums/Lows.
