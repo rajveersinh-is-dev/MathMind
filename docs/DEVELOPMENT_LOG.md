@@ -325,3 +325,16 @@ Scope: `.claude-plugin/plugin.json`, `SECURITY.md`, `LIMITATIONS.md`, `FINAL_REP
 - `C6-R-M-02` (stale full-suite count): current-state figures updated to **165** across `FINAL_REPORT.md`, `LIMITATIONS.md`, `docs/ISSUE_LEDGER.md` and this log, citing the Cycle-6 technical review (382.58 s), release audit (387.44 s) and test run (`1 failed, 164 passed`, 376.42 s). The 140 and 152 figures are kept only as marked history.
 - `C6T-01` (Mathlib import-policy documentation): `SECURITY.md` and `LIMITATIONS.md` now state that rejecting `Mathlib.Tactic`/`Meta` is a lexical import filter, not a tactic-closure boundary; permitted Mathlib modules can transitively provide tactics, and the Stage-1 deny-list plus the axiom audit are the actual enforcement boundary.
 - `C6-R-H-01` and `C6-R-H-02` remain open; they are outside this wave's scope.
+
+---
+
+## Evolution Wave 1 — Exact Invariants, Proof Attempts, Axiom-Parse Fix (2026-12-21/22)
+
+Scope: `rust/crates/mathmind-engines` (`invariant.rs`, `representation.rs`), `rust/crates/mathmind-lean` (`statement.rs`), `rust/crates/mathmind-orchestrator` (`engine.rs`, tests), `backend/mathmind/verification/lean_backend.py`, `tests/regression/test_wave2_repairs.py`, plus `docs/EVOLUTION_MASTERPLAN.md` / `docs/AUTONOMOUS_EVOLUTION_LOG.md` (new). Note: this "Evolution Wave 1" is distinct from the historical Wave 1 review cycle above.
+
+- **Exact polynomial invariants**: polynomial transition systems now solve the monomial-coefficient system for `Q(Tx) − Q(x) = 0` over ℚ directly (degree ≤ `max_degree`), emitting symbolically-valid invariants with derivation metadata; non-polynomial transitions fall back to the existing trajectory Vandermonde ansatz.
+- **Uniform representation depth**: the equation domain uses the same depth-limited BFS as expression domains (previously hard-coded to two levels).
+- **Proof-attempt v1 (Rust)**: in `verify_operator_result`, bare theorem-header candidates are completed with bounded tactic attempts (`omega`, `simp`, `decide`; `ring` excluded — unavailable in the core-only workspace) and promoted only on a full passing Lean artifact. Complete-proof candidates are unchanged.
+- **`E1-01` axiom-parse defect fixed (both implementations)**: universe annotations (`Classical.choice.{u}`, `sorryAx.{u}`) are stripped at parse time; previously choice-dependent proofs were falsely rejected and synthetic-sorry artifacts reported `has_sorry=false`.
+- **`C6-R-H-01`/`C6-R-H-02` closed** (evidence in `docs/ISSUE_LEDGER.md`, Evolution Wave 1): artifacts verified committed/published at `0c7b572`; cancellation regression rewritten to cancel the main audit run deterministically (content-identified, isolated workspace).
+- **Verification**: Rust `630 passed` (workspace, gnu toolchain on this host), clippy/fmt clean; Python `174 passed`, Ruff clean; frontend typecheck/15 Vitest/build pass. Python parity for exact invariants/proof attempts carried to Evolution Wave 2.
