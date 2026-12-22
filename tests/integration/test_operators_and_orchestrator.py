@@ -198,3 +198,94 @@ def test_orchestration_checkpoint_resume_and_sink(db_session: Session) -> None:
         assert "fingerprint" in str(exc)
     else:
         raise AssertionError("mismatched checkpoint must be rejected")
+
+
+def test_python_thompson_sampling_seeded_replay_and_preference() -> None:
+    from mathmind.core.schemas import LearningTelemetryResponse, OperatorLearningStat
+
+    def telemetry() -> LearningTelemetryResponse:
+        now = "2026-12-22T00:00:00Z"
+        return LearningTelemetryResponse(
+            total_executions=20,
+            stats=[
+                OperatorLearningStat(
+                    operator_name="good_op",
+                    problem_class="general",
+                    trials=10,
+                    successes=9,
+                    verified_yields=0,
+                    refutations=0,
+                    avg_duration_ms=0.0,
+                    avg_cost_score=0.0,
+                    success_rate=0.9,
+                    ucb_preview_score=0.0,
+                    last_updated=now,
+                ),
+                OperatorLearningStat(
+                    operator_name="bad_op",
+                    problem_class="general",
+                    trials=10,
+                    successes=1,
+                    verified_yields=0,
+                    refutations=0,
+                    avg_duration_ms=0.0,
+                    avg_cost_score=0.0,
+                    success_rate=0.1,
+                    ucb_preview_score=0.0,
+                    last_updated=now,
+                ),
+            ],
+        )
+
+    tel = telemetry()
+    layer = LearningLayer(None, strategy="thompson", seed=42)
+    good, factors = layer.score_operator("general", "good_op", 0.5, telemetry=tel)
+    bad, _ = layer.score_operator("general", "bad_op", 0.5, telemetry=tel)
+    assert good > bad, (good, bad)
+    names = {f.factor for f in factors}
+    assert "thompson_sample" in names and "ucb_exploration" not in names
+
+    replay = LearningLayer(None, strategy="thompson", seed=42)
+    good_replay, _ = replay.score_operator("general", "good_op", 0.5, telemetry=tel)
+    assert good == good_replay
+
+    # Default remains UCB1 with the frozen factor set.
+    ucb = LearningLayer(None)
+    _score, ucb_factors = ucb.score_operator("general", "good_op", 0.5, telemetry=tel)
+    assert {f.factor for f in ucb_factors} >= {
+        "domain_fit",
+        "empirical_success_rate",
+        "ucb_exploration",
+        "cost_penalty",
+    }
+
+    # Seeded Beta posterior mean tracks Beta(10, 2) ~= 0.833.
+    draws_layer = LearningLayer(None, strategy="thompson", seed=7)
+    draws = [draws_layer._rng.beta(10.0, 2.0) for _ in range(400)]
+    mean = sum(draws) / len(draws)
+    assert 0.7 < mean < 0.95, mean
+
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError):
+        LearningLayer(None, strategy="bogus")  # type: ignore[arg-type]
+
+
+def test_orchestrator_strategy_wiring_uses_thompson_factors(db_session: Session) -> None:
+    repo = KnowledgeRepository(db_session)
+    req = OrchestrateRequest(
+        problem={"expression": "x^2 - 1", "domain": "expression"},
+        max_steps=1,
+        seed=20261215,
+    )
+    resp = orchestrate_reasoning(
+        req,
+        session=db_session,
+        repository=repo,
+        execution_mode="in_process",
+        strategy="thompson",
+        strategy_seed=20261215,
+    )
+    assert resp.steps
+    factor_names = {sf.factor for sf in resp.steps[0].rationale_breakdown}
+    assert "thompson_sample" in factor_names

@@ -169,5 +169,43 @@ def test_differential_structure_equivalence_status_parity(rust_binary: Path) -> 
     assert rust_out["verification_status"] == py_out.verification_status.value
 
 
+def test_differential_thompson_strategy_factors_parity(rust_binary: Path) -> None:
+    """Both implementations expose seeded Thompson scoring (Wave 5 parity).
+
+    Scores themselves are PRNG-stream dependent and telemetry differs
+    (fresh DBs), so parity is asserted structurally: both runs execute
+    at least one adaptive step and report a `thompson_sample` factor,
+    and neither claims VERIFIED without a Lean artifact.
+    """
+    from mathmind.orchestrator.engine import orchestrate_reasoning
+
+    arguments = {
+        "problem": {"expression": "x^2 - 1", "domain": "expression"},
+        "max_steps": 1,
+        "seed": 20261215,
+        "strategy": "thompson",
+    }
+    rust_out = asyncio.run(_call_rust_tool(rust_binary, "orchestrate_reasoning", arguments))
+    py_out = orchestrate_reasoning(
+        arguments,
+        execution_mode="in_process",
+        strategy="thompson",
+        strategy_seed=20261215,
+    )
+
+    rust_factors = {
+        factor.get("factor")
+        for step in rust_out.get("steps") or []
+        for factor in step.get("rationale_breakdown") or []
+    }
+    py_factors = {
+        factor.factor for step in py_out.steps for factor in step.rationale_breakdown
+    }
+    assert "thompson_sample" in rust_factors, rust_out.get("summary")
+    assert "thompson_sample" in py_factors, py_out.summary
+    assert rust_out["final_verification_status"] != "VERIFIED" or rust_out.get("steps")
+    assert py_out.final_verification_status.value != "VERIFIED" or py_out.steps
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

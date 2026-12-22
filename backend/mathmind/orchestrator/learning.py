@@ -1,10 +1,17 @@
-"""Interpretable empirical Learning Layer backed by real SQLite operator_executions telemetry."""
+"""Interpretable empirical Learning Layer backed by real SQLite operator_executions telemetry.
+
+Default strategy is UCB1 (frozen historical behaviour). Thompson
+sampling (Beta-Bernoulli posterior draws from a seeded splitmix64
+PRNG) is opt-in via ``strategy="thompson"`` and mirrors the Rust
+``BanditStrategy::Thompson`` semantics, including replay stability
+for identical (seed, telemetry) sequences.
+"""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -23,6 +30,57 @@ from mathmind.knowledge.repository import KnowledgeRepository
 DEFAULT_EXPLORATION_C = 0.35
 DEFAULT_COST_WEIGHT = 0.15
 DEFAULT_DURATION_SCALE_MS = 5000.0
+
+_STRATEGIES = ("ucb1", "thompson")
+_RNG_SEED_XOR = 0x9E3779B97F4A7C15
+_MASK64 = (1 << 64) - 1
+
+
+class _SplitMix64:
+    """Deterministic splitmix64 PRNG (mirrors the Rust Thompson stream)."""
+
+    def __init__(self, state: int) -> None:
+        self._state = state & _MASK64
+
+    def next_u64(self) -> int:
+        self._state = (self._state + 0x9E3779B97F4A7C15) & _MASK64
+        state = self._state
+        state = ((state ^ (state >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+        state = ((state ^ (state >> 27)) * 0x94D049BB133111EB) & _MASK64
+        return (state ^ (state >> 31)) & _MASK64
+
+    def random(self) -> float:
+        return (self.next_u64() >> 11) * (1.0 / 9007199254740992.0)
+
+    def gauss(self) -> float:
+        u1 = max(self.random(), 5e-324)
+        u2 = self.random()
+        return math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
+
+    def gamma(self, shape: float) -> float:
+        """Marsaglia-Tsang Gamma(shape, 1) draw."""
+        if shape < 1.0:
+            u = max(self.random(), 5e-324)
+            return self.gamma(shape + 1.0) * (u ** (1.0 / shape))
+        d = shape - 1.0 / 3.0
+        c = 1.0 / math.sqrt(9.0 * d)
+        while True:
+            x = self.gauss()
+            v = 1.0 + c * x
+            if v <= 0.0:
+                continue
+            v = v * v * v
+            u = self.random()
+            if u < 1.0 - 0.0331 * (x * x) * (x * x):
+                return d * v
+            if math.log(u) < 0.5 * x * x + d * (1.0 - v + math.log(v)):
+                return d * v
+
+    def beta(self, alpha: float, beta_param: float) -> float:
+        x = self.gamma(alpha)
+        y = self.gamma(beta_param)
+        total = x + y
+        return max(0.0, min(1.0, x / total)) if total > 0.0 else 0.5
 
 
 @dataclass(frozen=True)
@@ -45,11 +103,19 @@ class LearningLayer:
         exploration_c: float = DEFAULT_EXPLORATION_C,
         cost_weight: float = DEFAULT_COST_WEIGHT,
         duration_scale_ms: float = DEFAULT_DURATION_SCALE_MS,
+        strategy: Literal["ucb1", "thompson"] = "ucb1",
+        seed: int = 0,
     ) -> None:
+        if strategy not in _STRATEGIES:
+            raise ValueError(
+                f"unknown strategy {strategy!r} (expected 'ucb1' or 'thompson')"
+            )
         self.session = session
         self.exploration_c = float(exploration_c)
         self.cost_weight = float(cost_weight)
         self.duration_scale_ms = max(1.0, float(duration_scale_ms))
+        self.strategy = strategy
+        self._rng = _SplitMix64(_RNG_SEED_XOR ^ ((int(seed) * _RNG_SEED_XOR) & _MASK64))
 
     def record_execution(
         self,
@@ -177,10 +243,12 @@ class LearningLayer:
             op_runs = st.trials
             emp_success = st.success_rate
             avg_dur = st.avg_duration_ms
+            successes = st.successes
         else:
             op_runs = 0
             emp_success = 0.0
             avg_dur = 0.0
+            successes = 0
 
         ucb_term = (
             self.exploration_c * math.sqrt(math.log(total_runs + 1.0) / (op_runs + 1.0))
@@ -189,6 +257,39 @@ class LearningLayer:
         )
         norm_ms = min(1.0, max(0.0, avg_dur / self.duration_scale_ms))
         cost_penalty = self.cost_weight * norm_ms
+
+        if self.strategy == "thompson":
+            alpha = float(successes) + 1.0
+            beta_param = max(0.0, float(op_runs - successes)) + 1.0
+            sample = self._rng.beta(alpha, beta_param)
+            total_score = round(float(domain_fit) + sample - cost_penalty, 6)
+            factors = [
+                ScoreFactor(
+                    factor="domain_fit",
+                    value=round(float(domain_fit), 6),
+                    weight=1.0,
+                    explanation=f"Structural compatibility of '{operator_name}' with problem class '{problem_class}'.",
+                ),
+                ScoreFactor(
+                    factor="thompson_sample",
+                    value=round(sample, 6),
+                    weight=1.0,
+                    explanation=(
+                        f"Thompson posterior sample from Beta(successes+1={alpha:.0}, "
+                        f"failures+1={beta_param:.0}) over {op_runs} recorded execution(s) "
+                        f"in '{problem_class}' (seeded PRNG, replay-stable)."
+                    ),
+                ),
+                ScoreFactor(
+                    factor="cost_penalty",
+                    value=round(-cost_penalty, 6),
+                    weight=self.cost_weight,
+                    explanation=(
+                        f"Normalized latency penalty (-{self.cost_weight}*min(1, {avg_dur:.1f}/{self.duration_scale_ms:.0f}ms))."
+                    ),
+                ),
+            ]
+            return total_score, factors
 
         total_score = round(
             float(domain_fit) + emp_success + ucb_term - cost_penalty,

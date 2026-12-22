@@ -504,10 +504,19 @@ class AdaptiveOrchestrator:
         verify_with_lean: bool = False,
         lean_timeout_s: float = 30.0,
         checkpoint_sink: Any | None = None,
+        strategy: Literal["ucb1", "thompson"] | None = None,
+        strategy_seed: int = 0,
     ) -> None:
         self.session = session or (repository.session if repository is not None else None)
         self.repository = repository or (KnowledgeRepository(self.session) if self.session is not None else None)
-        self.learning_layer = learning_layer or LearningLayer(self.session)
+        if learning_layer is not None:
+            self.learning_layer = learning_layer
+        elif strategy is not None:
+            self.learning_layer = LearningLayer(
+                self.session, strategy=strategy, seed=strategy_seed
+            )
+        else:
+            self.learning_layer = LearningLayer(self.session)
         self.execution_mode = execution_mode
         # Opt-in Lean promotion stage (parity with the Rust
         # ``verify_operator_result`` path). Off by default: existing
@@ -852,6 +861,8 @@ def orchestrate_reasoning(
     verify_with_lean: bool = False,
     lean_timeout_s: float = 30.0,
     checkpoint_sink: Any | None = None,
+    strategy: Literal["ucb1", "thompson"] | None = None,
+    strategy_seed: int = 0,
 ) -> OrchestrateResponse:
     """Functional entrypoint for adaptive multi-step reasoning orchestration."""
     orch = AdaptiveOrchestrator(
@@ -863,5 +874,7 @@ def orchestrate_reasoning(
         verify_with_lean=verify_with_lean,
         lean_timeout_s=lean_timeout_s,
         checkpoint_sink=checkpoint_sink,
+        strategy=strategy,
+        strategy_seed=strategy_seed,
     )
     return orch.orchestrate(request, cancellation_token=cancellation_token)
