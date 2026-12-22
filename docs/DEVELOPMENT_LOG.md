@@ -347,3 +347,12 @@ Scope: `rust/crates/mathmind-engines` (`invariant.rs`, `representation.rs`), `ru
 - **Differential harness**: `tests/differential/test_rust_python_parity.py` runs shared cases through Python engines and the Rust MCP stdio server, comparing epistemic status and key candidates; skips honestly when no fresh Rust binary is available.
 - **Research graph**: `detect_contradictions()` in both knowledge stores (Rust + Python) — hard/soft canonical-form conflict groups and exact dedup-key collision groups.
 - **Verification**: Rust `631 passed`; Python `187 passed` (including differential tests against a fresh binary); Ruff/clippy/fmt clean; frontend pass. Wave 1 commits pushed to `origin/main` at the start of this wave.
+
+---
+
+## Evolution Wave 3 — Stale Dependents, Checkpoint/Resume, Thompson Sampling (2026-12-22)
+
+- **Stale dependents**: both `detect_contradictions()` implementations BFS over DEPENDS_ON/DERIVED_FROM from hard-contradicted items and report `stale_dependents` (item, via, depth). Reporting only — no silent status mutation.
+- **Checkpoint/resume**: `OrchestrationCheckpoint` in Rust core + Python schemas; fingerprint-bound resume in both orchestrators plus MCP `checkpoint` argument; per-step sink snapshots (`with_checkpoint_sink` / `checkpoint_sink=`).
+- **Thompson sampling (Rust, opt-in)**: seeded Beta-posterior scoring in `LearningLayer` (`BanditStrategy::Thompson`), MCP `strategy` argument; UCB1 remains default. Python parity is a recorded open gap.
+- **Verification**: Rust `635 passed`; Python `188 passed`; Ruff/clippy/fmt clean; differential green against rebuilt release binary.

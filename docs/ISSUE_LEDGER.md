@@ -446,3 +446,9 @@ Dispositions below combine the Wave 9 documentation-sync dispositions with the W
 - **Research graph**: `detect_contradictions()` in both knowledge stores — hard (VERIFIED+REFUTED) and soft (REFUTED+unverified) canonical-form groups, plus exact dedup-key collision groups. Assumption-change invalidation remains open (Wave 3).
 - **Gate**: Rust **631 passed**, Python **187 passed**, Ruff/clippy/fmt clean, frontend pass. Wave 1 commits pushed at wave start.
 - **Still open**: carried Mediums/Lows above (counts now 187 Python / 631 Rust vs 165 recorded in some current-state docs — drift tracked, Low).
+
+### Evolution Wave 3 (2026-12-22) — stale dependents, checkpoint/resume, Thompson sampling
+- **Stale dependents**: `detect_contradictions()` (both stores) now BFS-traverses DEPENDS_ON/DERIVED_FROM edges from hard-contradicted items and reports `stale_dependents` with via-item and depth; soft conflicts do not stale. This closes the Wave-2-carried assumption-change invalidation item at detector level (no silent tier/status mutation — reporting only).
+- **Checkpoint/resume**: `OrchestrationCheckpoint` shared Rust/Python type + MCP `checkpoint` argument (sync/async); fingerprint-bound resume without re-executing completed calls; per-step sink snapshots for crash recovery.
+- **Thompson sampling** (Rust, opt-in): seeded Beta-posterior operator selection beside default UCB1; Python parity recorded as open gap.
+- **Gate**: Rust **635 passed**, Python **188 passed**, fmt/clippy/Ruff clean, differential green against rebuilt release binary.

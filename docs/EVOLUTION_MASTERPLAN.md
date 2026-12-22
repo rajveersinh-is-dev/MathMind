@@ -151,6 +151,11 @@ groups by canonical form + exact dedup-key collisions). Gate: Rust
   operator inputs comparing status + canonical outputs.
 
 ### Wave 3 — adaptive orchestration v2
+**Status (2026-12-22): Done.** Checkpoint/resume in Rust + Python +
+MCP (fingerprint-bound, sink snapshots per step); stale-dependent
+invalidation on hard contradictions (both stores); seeded Thompson
+sampling opt-in in Rust (UCB1 default; Python parity carried).
+Gate: Rust 635 passed, Python 188 passed.
 - Session checkpoint/resume for orchestration (persist step history
   under job id); Thompson-sampling strategy selection behind config,
   compared against UCB1 on telemetry replay.

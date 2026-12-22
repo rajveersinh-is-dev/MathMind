@@ -167,3 +167,46 @@ evaluation expansion (multi-seed CIs, negative controls, ablations);
 version/test-count doc drift; carried ledger Mediums/Lows.
 
 **Status: complete.**
+
+## Wave 3 — Stale dependents, checkpoint/resume, Thompson sampling
+
+**Objectives:** masterplan Wave 3 (adaptive orchestration v2).
+
+**Delivered:**
+- **Stale dependents** (`detect_contradictions`, both stores): BFS over
+  DEPENDS_ON/DERIVED_FROM edges from hard-contradicted items; soft
+  conflicts do not stale dependents. Report gains `stale_dependents`
+  (item, via, depth). Tests both suites (depth-1/depth-2 chain).
+- **Checkpoint/resume** (Rust + Python + MCP): `OrchestrationCheckpoint`
+  (shared core type; version, SHA-256 problem fingerprint over canonical
+  `(problem, goal, seed)` JSON, completed steps, executed signatures,
+  cumulative iterations/output bytes). Responses carry a checkpoint;
+  requests accept one and resume without re-executing completed calls
+  (context re-folded from step outputs, signatures restored, counters
+  carried over; wall budget per invocation). Snapshot sink
+  (`with_checkpoint_sink`) fires after every step for crash recovery.
+  MCP `orchestrate_reasoning` accepts `checkpoint` (sync and async).
+  Fingerprint/version mismatch is rejected. Tests: Rust integration
+  (resume, mismatch, sink) + Python integration mirror.
+- **Thompson sampling** (Rust, opt-in): `BanditStrategy::{Ucb1,Thompson}`
+  in `LearningLayer`; Beta posterior sampling via Marsaglia–Tsang
+  Gamma + splitmix64 seeded PRNG (replay-stable); `thompson_sample`
+  score factors; `ReasoningOrchestrator::with_thompson_sampling`;
+  MCP `strategy: "thompson"` argument. UCB1 remains default.
+  Recorded parity gap: Python LearningLayer stays UCB1-only.
+  Tests: seeded preference, replay stability, Beta posterior mean.
+
+**Adversarial findings fixed in-wave:** AtomicU64 broke
+Clone/PartialEq derives (manual impls, PRNG state excluded from
+equality); type-inference ambiguity in detector collect; two
+unnecessary-parens warnings in MCP wiring.
+
+**Gate (2026-12-22):** fmt/clippy clean; Rust **635 passed**; Python
+**188 passed**; Ruff clean; release binary rebuilt + differential
+green; frontend untouched this wave (last full pass at Wave 2 gate).
+
+**Remaining / Wave 4:** evaluation expansion (multi-seed stats,
+negative controls, ablations); Python Thompson parity; workbench
+evidence views; doc drift (counts, versions); carried Mediums/Lows.
+
+**Status: complete.**
