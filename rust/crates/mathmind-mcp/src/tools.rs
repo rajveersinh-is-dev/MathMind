@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use mathmind_core::schemas::{
     DependencyEdgeInput, DuplicatePolicy, ExecutionEnvironment, JsonMap, KnowledgeCreateRequest,
-    LeanVerifyRequest, OperatorInput, OperatorOutput, ReproducibilityMetadata, ResourceBudget,
-    VerificationArtifactDTO,
+    LeanVerifyRequest, OperatorInput, OperatorOutput, OrchestrationCheckpoint,
+    ReproducibilityMetadata, ResourceBudget, VerificationArtifactDTO,
 };
 use mathmind_core::{KnowledgeTier, VerificationStatus};
 use mathmind_knowledge::dto::KnowledgeSearchRequest;
@@ -643,11 +643,21 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             "max_steps",
             integer_prop("Maximum adaptive reasoning steps (1..=15).", Some(5)),
         ),
+        (
+            "checkpoint",
+            object_prop(
+                "Optional OrchestrationCheckpoint from a previous partial run to resume without re-executing completed steps.",
+            ),
+        ),
     ];
     orchestrate_props.extend(budget_seed());
     orchestrate_props.push((
         "async_mode",
         boolean_prop("Run the orchestration as a tracked background job.", false),
+    ));
+    orchestrate_props.push((
+        "strategy",
+        string_prop("Operator-selection strategy: 'ucb1' (default) or 'thompson'."),
     ));
 
     vec![
@@ -1741,6 +1751,13 @@ fn orchestrate_tool(
     cancellation: Option<&CancellationToken>,
 ) -> Result<Value, ToolError> {
     let problem = required_object(args, "problem")?;
+    let checkpoint = match args.get("checkpoint") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            serde_json::from_value::<OrchestrationCheckpoint>(value.clone())
+                .map_err(|error| ToolError::validation(format!("invalid checkpoint: {error}")))?,
+        ),
+    };
     let request = OrchestrateRequest {
         problem: to_json_map(&problem),
         goal: get_string(args, "goal")?,
@@ -1748,22 +1765,44 @@ fn orchestrate_tool(
             .map_err(|_| ToolError::validation("max_steps is out of range"))?,
         budget: budget_from(args)?,
         seed: seed_from(args),
+        checkpoint,
     };
     request.validate().map_err(orchestrator_tool_error)?;
     let seed = request.seed;
+    let use_thompson = match get_string(args, "strategy")?.as_deref() {
+        None | Some("ucb1") => false,
+        Some("thompson") => true,
+        Some(other) => {
+            return Err(ToolError::validation(format!(
+                "unknown strategy '{other}' (expected 'ucb1' or 'thompson')"
+            )));
+        }
+    };
 
     if async_mode_from(args) {
         runtime
             .jobs()
             .submit("orchestrate_reasoning", move |token| {
-                let mut orchestrator = ReasoningOrchestrator::new().with_seed(seed);
+                let mut orchestrator = if use_thompson {
+                    ReasoningOrchestrator::new()
+                        .with_seed(seed)
+                        .with_thompson_sampling(seed as u64)
+                } else {
+                    ReasoningOrchestrator::new().with_seed(seed)
+                };
                 let response = orchestrator
                     .orchestrate_with_cancellation(&request, Some(&token))
                     .map_err(orchestrator_tool_error)?;
                 Ok(json!(response))
             })
     } else {
-        let mut orchestrator = ReasoningOrchestrator::new().with_seed(seed);
+        let mut orchestrator = if use_thompson {
+            ReasoningOrchestrator::new()
+                .with_seed(seed)
+                .with_thompson_sampling(seed as u64)
+        } else {
+            ReasoningOrchestrator::new().with_seed(seed)
+        };
         let response = orchestrator
             .orchestrate_with_cancellation(&request, cancellation)
             .map_err(orchestrator_tool_error)?;

@@ -9,8 +9,8 @@ use std::time::Duration;
 use mathmind_core::schemas::{
     CandidateResult, ComputationalCost, DuplicatePolicy, ExecutionEnvironment,
     GenerateIntermediateLemmasInput, JsonMap, KnowledgeCreateRequest, LeanVerifyRequest,
-    OperatorOutput, OrchestrateResponse, OrchestrationStep, ParameterValues,
-    RankReasoningPathsInput, ReproducibilityMetadata, ResourceBudget,
+    OperatorOutput, OrchestrateResponse, OrchestrationCheckpoint, OrchestrationStep,
+    ParameterValues, RankReasoningPathsInput, ReproducibilityMetadata, ResourceBudget,
 };
 use mathmind_core::{KnowledgeTier, ProblemClass, VerificationArtifactDTO, VerificationStatus};
 use mathmind_knowledge::{KnowledgeError, KnowledgeRepository, LeanVerifier};
@@ -103,6 +103,7 @@ fn verified_response(artifact_id: &str) -> OrchestrateResponse {
         summary: "verified integration fixture".to_owned(),
         suggested_next_operations: Vec::new(),
         reproducibility: reproducibility(VerificationStatus::Verified),
+        checkpoint: None,
     }
 }
 
@@ -1110,4 +1111,90 @@ fn finding_merge_keys_distinguish_domains_and_statements() {
         merged.metadata["merged_artifact_ids"],
         json!(["artifact-d"])
     );
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint / resume (Evolution Wave 3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn checkpoint_resume_skips_completed_steps_and_rejects_mismatch() {
+    let mut orchestrator = ReasoningOrchestrator::new();
+
+    let mut first = request("x^2 - 1");
+    first.max_steps = 1;
+    let first_response = orchestrator.orchestrate(&first).unwrap();
+    assert_eq!(first_response.steps.len(), 1);
+    let checkpoint = first_response
+        .checkpoint
+        .clone()
+        .expect("checkpoint emitted after completed step");
+    assert_eq!(checkpoint.steps.len(), 1);
+    assert_eq!(checkpoint.executed_signatures.len(), 1);
+
+    let mut resumed = request("x^2 - 1");
+    resumed.max_steps = 3;
+    resumed.checkpoint = Some(checkpoint.clone());
+    let resumed_response = orchestrator.orchestrate(&resumed).unwrap();
+    assert!(
+        resumed_response.steps.len() > 1,
+        "resume should execute additional steps, got {}",
+        resumed_response.steps.len()
+    );
+    // The completed step is carried over verbatim, not re-executed.
+    assert_eq!(
+        resumed_response.steps[0].operator_name,
+        first_response.steps[0].operator_name
+    );
+    assert_eq!(
+        resumed_response.steps[0].output.operation_id,
+        first_response.steps[0].output.operation_id
+    );
+    assert!(
+        resumed_response
+            .summary
+            .contains("Resumed from a checkpoint")
+    );
+    let final_checkpoint = resumed_response
+        .checkpoint
+        .expect("checkpoint emitted on resumed run");
+    assert_eq!(
+        final_checkpoint.executed_signatures.len(),
+        resumed_response.steps.len()
+    );
+    assert!(
+        final_checkpoint
+            .executed_signatures
+            .contains(&checkpoint.executed_signatures[0])
+    );
+
+    // A checkpoint from a different problem must be refused.
+    let mut mismatched = request("y^2 - 1");
+    mismatched.max_steps = 2;
+    mismatched.checkpoint = Some(checkpoint);
+    let error = orchestrator.orchestrate(&mismatched).unwrap_err();
+    assert!(
+        error.to_string().contains("fingerprint"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn checkpoint_sink_receives_snapshot_after_each_step() {
+    let captured: Arc<Mutex<Vec<OrchestrationCheckpoint>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_capture = captured.clone();
+    let mut orchestrator = ReasoningOrchestrator::new().with_checkpoint_sink(Arc::new(
+        move |checkpoint: &OrchestrationCheckpoint| {
+            sink_capture.lock().unwrap().push(checkpoint.clone());
+        },
+    ));
+
+    let mut req = request("x^2 - 1");
+    req.max_steps = 2;
+    let response = orchestrator.orchestrate(&req).unwrap();
+
+    let snapshots = captured.lock().unwrap();
+    assert_eq!(snapshots.len(), response.steps.len());
+    assert_eq!(snapshots.last().unwrap().steps.len(), response.steps.len());
+    assert_eq!(snapshots[0].steps.len(), 1);
 }

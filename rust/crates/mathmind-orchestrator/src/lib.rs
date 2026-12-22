@@ -28,9 +28,9 @@ pub use engine::{
 };
 pub use error::{OrchestratorError, Result};
 pub use learning::{
-    DEFAULT_COST_WEIGHT, DEFAULT_DURATION_SCALE_MS, DEFAULT_EXPLORATION_C, ExecutionTelemetry,
-    LearningLayer, LearningStatsMap, LearningTelemetry, OperatorLearningStat, OperatorStats,
-    compute_cost_score, is_successful_outcome,
+    BanditStrategy, DEFAULT_COST_WEIGHT, DEFAULT_DURATION_SCALE_MS, DEFAULT_EXPLORATION_C,
+    ExecutionTelemetry, LearningLayer, LearningStatsMap, LearningTelemetry, OperatorLearningStat,
+    OperatorStats, compute_cost_score, is_successful_outcome,
 };
 pub use operators::{
     DEFAULT_SEED, KnowledgeHit, OPERATOR_NAMES, OperatorCall, OperatorContext, OperatorKind,

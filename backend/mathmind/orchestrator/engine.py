@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -21,6 +22,7 @@ from mathmind.core.schemas import (
     OperatorOutput,
     OrchestrateRequest,
     OrchestrateResponse,
+    OrchestrationCheckpoint,
     OrchestrationStep,
     ScoreFactor,
     SuggestedOperation,
@@ -140,6 +142,45 @@ def _init_context(
         ctx.boosts["analyze_structure"] = 0.35
 
     return ctx
+
+
+def _checkpoint_fingerprint(problem: dict[str, Any], goal: str | None, seed: int | None) -> str:
+    """SHA-256 over canonical sorted-key JSON of (problem, goal, seed).
+
+    Mirrors the Rust ``checkpoint_problem_fingerprint`` so checkpoints
+    are portable between implementations for JSON-native problems.
+    """
+    canonical = json.dumps(
+        {"goal": goal, "problem": problem, "seed": seed},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _make_checkpoint(
+    req: OrchestrateRequest,
+    steps: list[OrchestrationStep],
+    ctx: _AdaptiveContext,
+    budget_exhausted: bool,
+) -> OrchestrationCheckpoint:
+    iterations_used = sum(
+        max(1, step.output.computational_cost.iterations) for step in steps
+    )
+    output_bytes_used = sum(
+        len(json.dumps(step.output.model_dump(), default=str).encode("utf-8"))
+        for step in steps
+    )
+    return OrchestrationCheckpoint(
+        version=1,
+        problem_fingerprint=_checkpoint_fingerprint(req.problem, req.goal, req.seed),
+        steps=list(steps),
+        executed_signatures=sorted(ctx.executed_signatures),
+        iterations_used=iterations_used,
+        output_bytes_used=output_bytes_used,
+        budget_exhausted=budget_exhausted,
+    )
 
 
 def _is_abstractable_problem(problem: dict[str, Any]) -> bool:
@@ -462,6 +503,7 @@ class AdaptiveOrchestrator:
         lean_workspace: str | Path | None = None,
         verify_with_lean: bool = False,
         lean_timeout_s: float = 30.0,
+        checkpoint_sink: Any | None = None,
     ) -> None:
         self.session = session or (repository.session if repository is not None else None)
         self.repository = repository or (KnowledgeRepository(self.session) if self.session is not None else None)
@@ -473,6 +515,9 @@ class AdaptiveOrchestrator:
         self.lean_workspace = lean_workspace
         self.verify_with_lean = verify_with_lean
         self.lean_timeout_s = lean_timeout_s
+        # Optional callable invoked with an OrchestrationCheckpoint
+        # after every completed step (persist it to resume later).
+        self.checkpoint_sink = checkpoint_sink
 
     def _query_knowledge_memory(self, problem: dict[str, Any], goal: str | None) -> list[dict[str, Any]]:
         if self.repository is None:
@@ -535,7 +580,36 @@ class AdaptiveOrchestrator:
         steps: list[OrchestrationStep] = []
         budget_exhausted = False
 
-        for step_idx in range(req.max_steps):
+        # Resume seeding from a prior partial run's checkpoint.
+        start_step = 0
+        if req.checkpoint is not None:
+            checkpoint = req.checkpoint
+            if checkpoint.version != 1:
+                raise ValueError(
+                    f"unsupported checkpoint version {checkpoint.version} (expected 1)"
+                )
+            expected_fp = _checkpoint_fingerprint(req.problem, req.goal, req.seed)
+            if checkpoint.problem_fingerprint != expected_fp:
+                raise ValueError(
+                    "checkpoint problem fingerprint does not match this request "
+                    "(problem/goal/seed); refusing to mix reasoning traces"
+                )
+            if len(checkpoint.steps) > req.max_steps:
+                raise ValueError(
+                    f"checkpoint holds {len(checkpoint.steps)} completed steps but "
+                    f"max_steps is {req.max_steps}; raise max_steps to resume"
+                )
+            for prior_step in checkpoint.steps:
+                _update_context_from_output(
+                    prior_step.operator_name, prior_step.output, ctx
+                )
+            ctx.executed_signatures.update(
+                (str(op), str(sig)) for op, sig in checkpoint.executed_signatures
+            )
+            steps = list(checkpoint.steps)
+            start_step = len(steps)
+
+        for step_idx in range(start_step, req.max_steps):
             if cancellation_token is not None:
                 cancellation_token.raise_if_cancelled()
 
@@ -629,6 +703,11 @@ class AdaptiveOrchestrator:
             )
             _update_context_from_output(chosen_op, op_output, ctx)
 
+            if self.checkpoint_sink is not None:
+                self.checkpoint_sink(
+                    _make_checkpoint(req, steps, ctx, budget_exhausted)
+                )
+
         # Optional Lean promotion stage: verify formalizable candidates
         # (completing bare skeletons with bounded proof attempts). Only a
         # full passing kernel artifact promotes a candidate to VERIFIED.
@@ -720,9 +799,14 @@ class AdaptiveOrchestrator:
         )
         if budget_exhausted:
             summary += " Stopped early due to cumulative wall-time budget."
+        if start_step > 0:
+            summary += (
+                f" Resumed from a checkpoint with {start_step} prior step(s); "
+                "completed operator calls were not re-executed."
+            )
 
         repro = build_reproducibility_metadata(
-            input_data=req.model_dump(),
+            input_data=req.model_dump(exclude={"checkpoint": {"steps"}}),
             algorithm="adaptive_reasoning_orchestrator",
             algorithm_version="1.0.0",
             parameters={
@@ -750,6 +834,9 @@ class AdaptiveOrchestrator:
             summary=summary,
             suggested_next_operations=suggested_next[:5],
             reproducibility=repro,
+            checkpoint=(
+                _make_checkpoint(req, steps, ctx, budget_exhausted) if steps else None
+            ),
         )
 
 
@@ -764,6 +851,7 @@ def orchestrate_reasoning(
     lean_workspace: str | Path | None = None,
     verify_with_lean: bool = False,
     lean_timeout_s: float = 30.0,
+    checkpoint_sink: Any | None = None,
 ) -> OrchestrateResponse:
     """Functional entrypoint for adaptive multi-step reasoning orchestration."""
     orch = AdaptiveOrchestrator(
@@ -774,5 +862,6 @@ def orchestrate_reasoning(
         lean_workspace=lean_workspace,
         verify_with_lean=verify_with_lean,
         lean_timeout_s=lean_timeout_s,
+        checkpoint_sink=checkpoint_sink,
     )
     return orch.orchestrate(request, cancellation_token=cancellation_token)

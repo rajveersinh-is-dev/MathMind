@@ -292,6 +292,7 @@ class OrchestrateRequest(FrozenModel):
     budget: ResourceBudget = Field(default_factory=ResourceBudget)
     seed: int | None = 20261215
     async_mode: bool = False
+    checkpoint: "OrchestrationCheckpoint | None" = None
 
 
 class OrchestrationStep(FrozenModel):
@@ -299,6 +300,25 @@ class OrchestrationStep(FrozenModel):
     operator_name: str
     rationale_breakdown: list[ScoreFactor]
     output: OperatorOutput
+
+
+class OrchestrationCheckpoint(FrozenModel):
+    """Serializable snapshot of a partially completed orchestration.
+
+    ``problem_fingerprint`` binds the checkpoint to one
+    ``(problem, goal, seed)`` triple; resuming a different problem is
+    rejected. Iteration/output counters are cumulative across resumes;
+    the wall-time budget applies per invocation. (Evolution Wave 3 —
+    mirrors the Rust ``OrchestrationCheckpoint``.)
+    """
+
+    version: int = 1
+    problem_fingerprint: str = Field(max_length=128)
+    steps: list[OrchestrationStep] = Field(default_factory=list)
+    executed_signatures: list[tuple[str, str]] = Field(default_factory=list)
+    iterations_used: int = 0
+    output_bytes_used: int = 0
+    budget_exhausted: bool = False
 
 
 class OrchestrateResponse(FrozenModel):
@@ -309,6 +329,10 @@ class OrchestrateResponse(FrozenModel):
     summary: str
     suggested_next_operations: list[SuggestedOperation] = Field(default_factory=list)
     reproducibility: ReproducibilityMetadata
+    checkpoint: OrchestrationCheckpoint | None = None
+
+
+OrchestrateRequest.model_rebuild()
 
 
 class OperatorLearningStat(FrozenModel):

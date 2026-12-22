@@ -31,6 +31,6 @@ pub use expr::{
 };
 pub use schemas::{
     CandidateResult, EvidenceItem, KnowledgeCreateRequest, KnowledgeItemDTO, LeanVerifyRequest,
-    OperatorOutput, OrchestrateResponse, ReproducibilityMetadata, ResourceBudget,
-    VerificationArtifactDTO,
+    OperatorOutput, OrchestrateResponse, OrchestrationCheckpoint, ReproducibilityMetadata,
+    ResourceBudget, VerificationArtifactDTO,
 };

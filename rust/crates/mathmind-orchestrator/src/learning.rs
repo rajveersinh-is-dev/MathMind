@@ -9,6 +9,7 @@
 //! kernel check).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mathmind_core::schemas::ScoreFactor;
 use mathmind_core::{OperatorOutput, ProblemClass, ReproducibilityMetadata, VerificationStatus};
@@ -24,6 +25,23 @@ pub const DEFAULT_COST_WEIGHT: f64 = 0.15;
 pub const DEFAULT_DURATION_SCALE_MS: f64 = 5000.0;
 /// Upper bound on telemetry rows loaded for one aggregation.
 pub const MAX_TELEMETRY_ROWS: usize = 100_000;
+
+/// Operator-selection strategy for [`LearningLayer::score_operator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BanditStrategy {
+    /// UCB1 with empirical success + exploration bonus - cost (default,
+    /// frozen historical behaviour).
+    #[default]
+    Ucb1,
+    /// Thompson (Beta-Bernoulli posterior) sampling: each score draws
+    /// from Beta(successes+1, trials-successes+1) under a seeded
+    /// deterministic PRNG, so replay with the same seed and telemetry
+    /// sequence reproduces the same choices. Opt-in only.
+    Thompson,
+}
+
+/// Default PRNG state (splitmix64 stream) for Thompson sampling.
+const DEFAULT_RNG_STATE: u64 = 0x9E37_79B9_7F4A_7C15;
 
 fn round6(value: f64) -> f64 {
     if !value.is_finite() {
@@ -234,11 +252,36 @@ impl ExecutionTelemetry {
 }
 
 /// Interpretable UCB1 scoring over recorded operator executions.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct LearningLayer {
     exploration_c: f64,
     cost_weight: f64,
     duration_scale_ms: f64,
+    strategy: BanditStrategy,
+    rng_state: AtomicU64,
+}
+
+// Manual Clone/PartialEq: the atomic PRNG state clones by value and is
+// excluded from equality (configuration + strategy define the layer).
+impl Clone for LearningLayer {
+    fn clone(&self) -> Self {
+        Self {
+            exploration_c: self.exploration_c,
+            cost_weight: self.cost_weight,
+            duration_scale_ms: self.duration_scale_ms,
+            strategy: self.strategy,
+            rng_state: AtomicU64::new(self.rng_state.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl PartialEq for LearningLayer {
+    fn eq(&self, other: &Self) -> bool {
+        self.exploration_c == other.exploration_c
+            && self.cost_weight == other.cost_weight
+            && self.duration_scale_ms == other.duration_scale_ms
+            && self.strategy == other.strategy
+    }
 }
 
 impl Default for LearningLayer {
@@ -247,6 +290,8 @@ impl Default for LearningLayer {
             exploration_c: DEFAULT_EXPLORATION_C,
             cost_weight: DEFAULT_COST_WEIGHT,
             duration_scale_ms: DEFAULT_DURATION_SCALE_MS,
+            strategy: BanditStrategy::Ucb1,
+            rng_state: AtomicU64::new(DEFAULT_RNG_STATE),
         }
     }
 }
@@ -276,6 +321,84 @@ impl LearningLayer {
             } else {
                 DEFAULT_DURATION_SCALE_MS
             },
+            strategy: BanditStrategy::Ucb1,
+            rng_state: AtomicU64::new(DEFAULT_RNG_STATE),
+        }
+    }
+
+    /// Select the bandit strategy (UCB1 by default; Thompson is opt-in)
+    /// and seed its deterministic PRNG stream.
+    #[must_use]
+    pub fn with_strategy_and_seed(mut self, strategy: BanditStrategy, seed: u64) -> Self {
+        self.strategy = strategy;
+        self.rng_state.store(
+            DEFAULT_RNG_STATE ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            Ordering::Relaxed,
+        );
+        self
+    }
+
+    /// The bandit strategy in use.
+    pub fn strategy(&self) -> BanditStrategy {
+        self.strategy
+    }
+
+    /// Next splitmix64 draw (deterministic stream, replay-stable).
+    fn next_u64(&self) -> u64 {
+        let mut state = self
+            .rng_state
+            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        state ^ (state >> 31)
+    }
+
+    /// Uniform draw in [0, 1).
+    fn next_f64(&self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / 9_007_199_254_740_992.0)
+    }
+
+    /// Standard-normal draw via Box-Muller.
+    fn next_normal(&self) -> f64 {
+        let u1 = self.next_f64().max(f64::MIN_POSITIVE);
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    }
+
+    /// Gamma(shape, 1) draw via Marsaglia-Tsang (boost for shape < 1).
+    fn gamma_sample(&self, shape: f64) -> f64 {
+        if shape < 1.0 {
+            let u = self.next_f64().max(f64::MIN_POSITIVE);
+            return self.gamma_sample(shape + 1.0) * u.powf(1.0 / shape);
+        }
+        let d = shape - 1.0 / 3.0;
+        let c = 1.0 / (9.0 * d).sqrt();
+        loop {
+            let x = self.next_normal();
+            let v = 1.0 + c * x;
+            if v <= 0.0 {
+                continue;
+            }
+            let v = v * v * v;
+            let u = self.next_f64();
+            if u < 1.0 - 0.0331 * (x * x) * (x * x) {
+                return d * v;
+            }
+            if u.ln() < 0.5 * x * x + d * (1.0 - v + v.ln()) {
+                return d * v;
+            }
+        }
+    }
+
+    /// Beta(alpha, beta) draw (Thompson posterior sample in [0, 1]).
+    fn beta_sample(&self, alpha: f64, beta: f64) -> f64 {
+        let x = self.gamma_sample(alpha);
+        let y = self.gamma_sample(beta);
+        if x + y <= 0.0 {
+            0.5
+        } else {
+            (x / (x + y)).clamp(0.0, 1.0)
         }
     }
 
@@ -555,6 +678,43 @@ impl LearningLayer {
         } else {
             0.0
         };
+        if self.strategy == BanditStrategy::Thompson {
+            let successes = matching.map_or(0usize, |stat| stat.successes) as f64;
+            let alpha = successes + 1.0;
+            let beta_param = (op_runs as f64 - successes).max(0.0) + 1.0;
+            let sample = self.beta_sample(alpha, beta_param);
+            let total = round6(domain_fit + sample - cost_penalty);
+            let factors = vec![
+                ScoreFactor {
+                    factor: "domain_fit".to_owned(),
+                    value: round6(domain_fit),
+                    weight: 1.0,
+                    explanation: format!(
+                        "Structural compatibility of '{operator_name}' with problem class '{class_name}'."
+                    ),
+                },
+                ScoreFactor {
+                    factor: "thompson_sample".to_owned(),
+                    value: round6(sample),
+                    weight: 1.0,
+                    explanation: format!(
+                        "Thompson posterior sample from Beta(successes+1={alpha:.0}, \
+                         failures+1={beta_param:.0}) over {op_runs} recorded execution(s) \
+                         in '{class_name}' (seeded PRNG, replay-stable)."
+                    ),
+                },
+                ScoreFactor {
+                    factor: "cost_penalty".to_owned(),
+                    value: round6(-cost_penalty),
+                    weight: self.cost_weight,
+                    explanation: format!(
+                        "Normalized latency penalty (-{}*min(1, {avg_duration_ms:.1}/{:.0}ms)).",
+                        self.cost_weight, self.duration_scale_ms
+                    ),
+                },
+            ];
+            return (total, factors);
+        }
         let total_score = round6(domain_fit + empirical_success + ucb_term - cost_penalty);
 
         let factors = vec![
@@ -882,6 +1042,69 @@ mod tests {
         assert!((factors[2].value - round6(expected_ucb)).abs() < 1e-9);
         assert_eq!(factors[3].factor, "cost_penalty");
         assert!((factors[3].value - (-0.075)).abs() < 1e-9);
+    }
+
+    fn stat(operator: &str, trials: usize, successes: usize) -> OperatorLearningStat {
+        OperatorLearningStat {
+            operator_name: operator.to_owned(),
+            problem_class: "general".to_owned(),
+            trials,
+            successes,
+            verified_yields: 0,
+            refutations: 0,
+            avg_duration_ms: 0.0,
+            avg_cost_score: 0.0,
+            success_rate: if trials == 0 {
+                0.0
+            } else {
+                successes as f64 / trials as f64
+            },
+            ucb_preview_score: 0.0,
+            last_updated: String::new(),
+        }
+    }
+
+    #[test]
+    fn thompson_sampling_is_seeded_replay_stable_and_prefers_proven_input() {
+        let telemetry = LearningTelemetry {
+            total_executions: 20,
+            stats: vec![stat("good_op", 10, 9), stat("bad_op", 10, 1)],
+        };
+        let make_layer =
+            || LearningLayer::new().with_strategy_and_seed(BanditStrategy::Thompson, 42);
+        let layer = make_layer();
+        let (good, factors) =
+            layer.score_operator(ProblemClass::General, "good_op", 0.5, &telemetry);
+        let (bad, _) = layer.score_operator(ProblemClass::General, "bad_op", 0.5, &telemetry);
+        assert!(good > bad, "{good} vs {bad}");
+        assert!(
+            factors
+                .iter()
+                .any(|factor| factor.factor == "thompson_sample")
+        );
+        assert!(
+            factors
+                .iter()
+                .all(|factor| factor.factor != "ucb_exploration")
+        );
+
+        // Replay stability: same seed + same telemetry -> same score.
+        let replay = make_layer();
+        let (good_replay, _) =
+            replay.score_operator(ProblemClass::General, "good_op", 0.5, &telemetry);
+        assert_eq!(good, good_replay);
+    }
+
+    #[test]
+    fn beta_sampler_mean_tracks_posterior() {
+        // Beta(10, 2) has mean 10/12 ~= 0.833; seeded draws must land near it.
+        let layer = LearningLayer::new().with_strategy_and_seed(BanditStrategy::Thompson, 7);
+        let draws = 400;
+        let mean: f64 = (0..draws)
+            .map(|_| layer.beta_sample(10.0, 2.0))
+            .sum::<f64>()
+            / draws as f64;
+        assert!((0.7..0.95).contains(&mean), "beta mean {mean}");
     }
 
     #[test]

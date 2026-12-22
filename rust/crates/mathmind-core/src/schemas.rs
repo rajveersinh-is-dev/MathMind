@@ -1065,6 +1065,47 @@ pub struct OrchestrateResponse {
     pub suggested_next_operations: Vec<SuggestedOperation>,
     /// Reproducibility record.
     pub reproducibility: ReproducibilityMetadata,
+    /// Resumable checkpoint of completed steps (Evolution Wave 3).
+    /// `None` when no step completed. Passing it back via the next
+    /// request's checkpoint resumes the loop without re-executing
+    /// completed operator calls.
+    #[serde(default)]
+    pub checkpoint: Option<OrchestrationCheckpoint>,
+}
+
+/// Serializable snapshot of a partially completed orchestration.
+///
+/// `problem_fingerprint` binds the checkpoint to one problem/goal/seed
+/// triple (SHA-256 of the canonical JSON of those fields); resuming
+/// with a different problem is rejected rather than silently mixing
+/// reasoning traces. Iteration/output-byte counters are cumulative
+/// across resumes; the wall-time budget applies per invocation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrchestrationCheckpoint {
+    /// Schema version of this checkpoint format.
+    #[serde(default = "default_checkpoint_version")]
+    pub version: u32,
+    /// SHA-256 hex of canonical `(problem, goal, seed)` JSON.
+    pub problem_fingerprint: String,
+    /// Completed steps, in execution order.
+    pub steps: Vec<OrchestrationStep>,
+    /// `(operator_name, call_signature)` pairs already executed, so
+    /// resumed runs never re-execute the same operator call.
+    #[serde(default)]
+    pub executed_signatures: Vec<(String, String)>,
+    /// Cumulative operator iterations consumed before the checkpoint.
+    #[serde(default)]
+    pub iterations_used: u64,
+    /// Cumulative serialized output bytes before the checkpoint.
+    #[serde(default)]
+    pub output_bytes_used: u64,
+    /// Whether the producing run stopped on a cumulative budget cap.
+    #[serde(default)]
+    pub budget_exhausted: bool,
+}
+
+fn default_checkpoint_version() -> u32 {
+    1
 }
 
 #[cfg(test)]
@@ -1643,6 +1684,7 @@ mod tests {
                 suggested_parameters: JsonMap::new(),
             }],
             reproducibility: sample_reproducibility(),
+            checkpoint: None,
         };
         let encoded = serde_json::to_value(&response).unwrap();
         assert_eq!(encoded["problem_class"], json!("polynomial_algebra"));

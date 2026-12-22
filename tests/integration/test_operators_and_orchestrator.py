@@ -10,7 +10,7 @@ from mathmind.core.schemas import OperatorOutput, OrchestrateRequest
 from mathmind.knowledge.models import OperatorExecutionModel
 from mathmind.knowledge.repository import KnowledgeRepository
 from mathmind.operators.registry import OPERATOR_REGISTRY, invoke_operator, list_operators
-from mathmind.orchestrator.engine import orchestrate_reasoning
+from mathmind.orchestrator.engine import AdaptiveOrchestrator, orchestrate_reasoning
 from mathmind.orchestrator.learning import LearningLayer
 
 
@@ -141,3 +141,60 @@ def test_adaptive_orchestrator_ucb1_and_score_factors(db_session: Session) -> No
     assert tel.total_executions == len(resp.steps)
     assert len(tel.stats) >= 1
     assert all(st.trials >= 1 and st.ucb_preview_score is not None for st in tel.stats)
+
+
+def test_orchestration_checkpoint_resume_and_sink(db_session: Session) -> None:
+    repo = KnowledgeRepository(db_session)
+    snapshots = []
+    orch = AdaptiveOrchestrator(
+        session=db_session,
+        repository=repo,
+        execution_mode="in_process",
+        checkpoint_sink=snapshots.append,
+    )
+    problem = {
+        "title": "Conjecture refutation",
+        "conjecture": "x^2 > x",
+        "domain": "integers",
+        "search_bound": 10,
+    }
+    req1 = OrchestrateRequest(
+        problem=problem,
+        goal="Refute false conjecture and decompose restrictions",
+        max_steps=1,
+        seed=20261215,
+    )
+    resp1 = orch.orchestrate(req1)
+    assert len(resp1.steps) == 1
+    assert resp1.checkpoint is not None
+    assert len(resp1.checkpoint.steps) == 1
+    assert len(snapshots) == 1 and len(snapshots[0].steps) == 1
+
+    req2 = OrchestrateRequest(
+        problem=problem,
+        goal="Refute false conjecture and decompose restrictions",
+        max_steps=3,
+        seed=20261215,
+        checkpoint=resp1.checkpoint,
+    )
+    resp2 = orch.orchestrate(req2)
+    assert len(resp2.steps) > 1
+    # Completed step carried over verbatim, not re-executed.
+    assert resp2.steps[0].output.operation_id == resp1.steps[0].output.operation_id
+    assert "Resumed from a checkpoint" in resp2.summary
+    assert resp2.checkpoint is not None
+    assert len(resp2.checkpoint.executed_signatures) == len(resp2.steps)
+
+    mismatched = OrchestrateRequest(
+        problem={**problem, "conjecture": "n^2 - n + 41 is prime"},
+        goal="Refute false conjecture and decompose restrictions",
+        max_steps=2,
+        seed=20261215,
+        checkpoint=resp1.checkpoint,
+    )
+    try:
+        orch.orchestrate(mismatched)
+    except ValueError as exc:
+        assert "fingerprint" in str(exc)
+    else:
+        raise AssertionError("mismatched checkpoint must be rejected")

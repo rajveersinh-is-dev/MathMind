@@ -16,12 +16,13 @@
 //!   matches their status, so nothing is relabelled across tiers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mathmind_core::schemas::{
     AnalyzeStructureInput, CandidateResult, DuplicatePolicy, EvidenceItem, JsonMap,
-    KnowledgeCreateRequest, OperatorOutput, OrchestrateResponse, OrchestrationStep, ResourceBudget,
-    ScalarValue, ScoreFactor, SuggestedOperation,
+    KnowledgeCreateRequest, OperatorOutput, OrchestrateResponse, OrchestrationCheckpoint,
+    OrchestrationStep, ResourceBudget, ScalarValue, ScoreFactor, SuggestedOperation,
 };
 use mathmind_core::{
     KnowledgeTier, LeanVerifyRequest, MathMindError, ProblemClass, ReproducibilityMetadata,
@@ -36,6 +37,7 @@ use mathmind_lean::{
     VerifiedArtifact, diagnose_lean_error, verify_lean_code, verify_lean_code_with_cancellation,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::classifier::{
     ProblemClassification, classify_problem, compatibility, domain_compatibility,
@@ -79,6 +81,10 @@ pub struct OrchestrateRequest {
     pub budget: ResourceBudget,
     /// Deterministic random seed.
     pub seed: i64,
+    /// Checkpoint from a previous partial run of the same request
+    /// (`problem`/`goal`/`seed` must fingerprint-match), resumed
+    /// without re-executing completed operator calls.
+    pub checkpoint: Option<OrchestrationCheckpoint>,
 }
 
 impl Default for OrchestrateRequest {
@@ -89,7 +95,42 @@ impl Default for OrchestrateRequest {
             max_steps: 5,
             budget: ResourceBudget::default(),
             seed: DEFAULT_SEED,
+            checkpoint: None,
         }
+    }
+}
+
+/// SHA-256 fingerprint binding a checkpoint to one
+/// `(problem, goal, seed)` triple, over canonical sorted-key JSON
+/// (mirrored by the Python implementation).
+fn checkpoint_problem_fingerprint(request: &OrchestrateRequest) -> String {
+    let canonical = serde_json::to_string(&json!({
+        "goal": request.goal,
+        "problem": request.problem,
+        "seed": request.seed,
+    }))
+    .unwrap_or_default();
+    let digest = Sha256::digest(canonical.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Snapshot the resumable state after a step (or at run exit).
+fn orchestration_checkpoint(
+    request: &OrchestrateRequest,
+    steps: &[OrchestrationStep],
+    executed_signatures: &BTreeSet<(String, String)>,
+    iterations_used: u64,
+    output_bytes_used: u64,
+    budget_exhausted: bool,
+) -> OrchestrationCheckpoint {
+    OrchestrationCheckpoint {
+        version: 1,
+        problem_fingerprint: checkpoint_problem_fingerprint(request),
+        steps: steps.to_vec(),
+        executed_signatures: executed_signatures.iter().cloned().collect(),
+        iterations_used,
+        output_bytes_used,
+        budget_exhausted,
     }
 }
 
@@ -127,6 +168,22 @@ impl OrchestrateRequest {
             }
         }
         self.budget.validate()?;
+        if let Some(checkpoint) = &self.checkpoint {
+            if checkpoint.version != 1 {
+                return Err(MathMindError::validation(format!(
+                    "unsupported checkpoint version {} (expected 1)",
+                    checkpoint.version
+                ))
+                .into());
+            }
+            if checkpoint.steps.len() > MAX_ORCHESTRATION_STEPS as usize {
+                return Err(MathMindError::validation(format!(
+                    "checkpoint holds {} steps, more than the maximum {MAX_ORCHESTRATION_STEPS}",
+                    checkpoint.steps.len()
+                ))
+                .into());
+            }
+        }
         Ok(())
     }
 
@@ -138,6 +195,10 @@ impl OrchestrateRequest {
             "max_steps": self.max_steps,
             "budget": self.budget,
             "seed": self.seed,
+            "checkpoint_fingerprint": self
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.problem_fingerprint.clone()),
         })
     }
 }
@@ -334,6 +395,7 @@ pub struct ReasoningOrchestrator {
     lean_verifier: Option<Box<dyn CancellableLeanVerifier>>,
     config: OrchestratorConfig,
     seed: i64,
+    checkpoint_sink: Option<Arc<dyn Fn(&OrchestrationCheckpoint) + Send + Sync>>,
 }
 
 impl Default for ReasoningOrchestrator {
@@ -351,6 +413,7 @@ impl ReasoningOrchestrator {
             lean_verifier: None,
             config: OrchestratorConfig::default(),
             seed: DEFAULT_SEED,
+            checkpoint_sink: None,
         }
     }
 
@@ -363,6 +426,16 @@ impl ReasoningOrchestrator {
     /// Override the learning layer.
     pub fn with_learning(mut self, learning: LearningLayer) -> Self {
         self.learning = learning;
+        self
+    }
+
+    /// Switch operator selection to seeded Thompson sampling
+    /// (opt-in; UCB1 remains the default). The seed makes replays
+    /// with identical telemetry reproduce identical choices.
+    pub fn with_thompson_sampling(mut self, seed: u64) -> Self {
+        self.learning = self
+            .learning
+            .with_strategy_and_seed(crate::learning::BanditStrategy::Thompson, seed);
         self
     }
 
@@ -394,6 +467,19 @@ impl ReasoningOrchestrator {
     /// Override the default seed used by direct operator invocations.
     pub fn with_seed(mut self, seed: i64) -> Self {
         self.seed = seed;
+        self
+    }
+
+    /// Attach a sink invoked with a resumable checkpoint after every
+    /// completed orchestration step. This is what makes a run
+    /// recoverable after cancellation/interruption: persist the latest
+    /// checkpoint and pass it back via
+    /// [`OrchestrateRequest::checkpoint`] on the next invocation.
+    pub fn with_checkpoint_sink(
+        mut self,
+        sink: Arc<dyn Fn(&OrchestrationCheckpoint) + Send + Sync>,
+    ) -> Self {
+        self.checkpoint_sink = Some(sink);
         self
     }
 
@@ -537,16 +623,52 @@ impl ReasoningOrchestrator {
             })
             .collect();
 
-        let mut steps: Vec<OrchestrationStep> = Vec::new();
-        let mut budget_exhausted = false;
         let max_steps = request.max_steps.min(MAX_ORCHESTRATION_STEPS);
+        // Resume seeding: restore completed steps, re-fold their context
+        // effects, and carry cumulative iteration/output counters over.
+        // The wall-time budget applies per invocation; the cumulative
+        // iteration/output caps span the whole logical run.
+        let mut steps: Vec<OrchestrationStep> = Vec::new();
+        let mut iterations_used: u64 = 0;
+        let mut output_bytes_used: u64 = 0;
+        let mut start_step: u32 = 0;
+        if let Some(checkpoint) = &request.checkpoint {
+            if checkpoint.problem_fingerprint != checkpoint_problem_fingerprint(request) {
+                return Err(MathMindError::validation(
+                    "checkpoint problem fingerprint does not match this request \
+                     (problem/goal/seed); refusing to mix reasoning traces",
+                )
+                .into());
+            }
+            if checkpoint.steps.len() > max_steps as usize {
+                return Err(MathMindError::validation(format!(
+                    "checkpoint holds {} completed steps but max_steps is {max_steps}; \
+                     raise max_steps to resume",
+                    checkpoint.steps.len()
+                ))
+                .into());
+            }
+            for step in &checkpoint.steps {
+                let kind = OperatorKind::from_name(&step.operator_name)?;
+                update_context_from_output(kind, &step.output, &mut context);
+            }
+            for (operator_name, signature) in &checkpoint.executed_signatures {
+                context
+                    .executed_signatures
+                    .insert((operator_name.clone(), signature.clone()));
+            }
+            iterations_used = checkpoint.iterations_used;
+            output_bytes_used = checkpoint.output_bytes_used;
+            start_step = checkpoint.steps.len() as u32;
+            steps = checkpoint.steps.clone();
+        }
+        let resumed_from = start_step;
+        let mut budget_exhausted = false;
         // One telemetry load per orchestration: recorded executions are folded
         // in incrementally instead of re-scanning SQLite on every step.
         let mut telemetry = self
             .learning
             .get_telemetry(self.repository.as_ref(), Some(problem_class))?;
-        let mut iterations_used: u64 = 0;
-        let mut output_bytes_used: u64 = 0;
 
         if request.budget.max_wall_time_s <= 0.05 {
             return Err(OrchestratorError::budget_exceeded(
@@ -555,7 +677,7 @@ impl ReasoningOrchestrator {
             ));
         }
 
-        for step_index in 0..max_steps {
+        for step_index in start_step..max_steps {
             check_cancellation(cancellation)?;
             let elapsed = started.elapsed().as_secs_f64();
             let remaining = request.budget.max_wall_time_s - elapsed;
@@ -728,6 +850,20 @@ impl ReasoningOrchestrator {
                 output,
             });
 
+            // Emit a resumable checkpoint after every completed step so
+            // an interrupted run can be resumed from the sink's latest
+            // snapshot instead of losing the reasoning trace.
+            if let Some(sink) = &self.checkpoint_sink {
+                sink(&orchestration_checkpoint(
+                    request,
+                    &steps,
+                    &context.executed_signatures,
+                    iterations_used,
+                    output_bytes_used,
+                    budget_exhausted,
+                ));
+            }
+
             // Wall time is re-checked after the step (including the final one).
             if started.elapsed().as_secs_f64() > request.budget.max_wall_time_s {
                 budget_exhausted = true;
@@ -789,6 +925,11 @@ impl ReasoningOrchestrator {
                 " Stopped early due to the cumulative resource budget (wall time, iterations or output size).",
             );
         }
+        if resumed_from > 0 {
+            summary.push_str(&format!(
+                " Resumed from a checkpoint with {resumed_from} prior step(s); completed operator calls were not re-executed."
+            ));
+        }
 
         let reproducibility = ReproducibilityMetadata {
             input: request.to_json(),
@@ -808,6 +949,7 @@ impl ReasoningOrchestrator {
                 "combined_findings": combined.candidates.len(),
                 "combined_status": combined.status.as_str(),
                 "budget_exhausted": budget_exhausted,
+                "resumed_from_steps": resumed_from,
             }),
             execution_environment: execution_environment(),
             verification_status: final_status,
@@ -816,12 +958,26 @@ impl ReasoningOrchestrator {
             duration_ms: wall_ms,
         };
 
+        let checkpoint = if steps.is_empty() {
+            None
+        } else {
+            Some(orchestration_checkpoint(
+                request,
+                &steps,
+                &context.executed_signatures,
+                iterations_used,
+                output_bytes_used,
+                budget_exhausted,
+            ))
+        };
+
         let response = OrchestrateResponse {
             orchestration_id: orchestration_id(),
             problem_class,
             steps,
             final_verification_status: final_status,
             summary,
+            checkpoint,
             suggested_next_operations: suggested_next,
             reproducibility,
         };
